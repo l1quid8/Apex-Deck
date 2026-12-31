@@ -804,7 +804,7 @@ fn broker_document_key(uid: u32, data_dir: &str, name: &str, trusted: bool) -> R
     }
     // This ledger has typed transitions. Neither generic broker operation
     // may read it, replace a pending match, or rewind a local removal.
-    if matches!(name, alfred_membership::LEDGER | alfred_membership::ROSTER | alfred_membership::INSTALLATION) {
+    if matches!(name, alfred_membership::LEDGER | alfred_membership::ROSTER | alfred_membership::CHECKPOINTS | alfred_membership::INSTALLATION) {
         return Err("Alfred membership requires a device check".into());
     }
     document_key(uid, data_dir, name)
@@ -819,6 +819,7 @@ fn document_key(uid: u32, data_dir: &str, name: &str) -> Result<String, String> 
                 | "alfred-home-jobs-v1.json"
                 | alfred_membership::LEDGER
                 | alfred_membership::ROSTER
+                | alfred_membership::CHECKPOINTS
                 | alfred_membership::INSTALLATION
                 | "computer-enabled.json"
                 | "driver-preview-enabled.json"

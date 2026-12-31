@@ -211,3 +211,188 @@ fn a_reader_cannot_move_between_connections_or_replicas_or_outlive_freshness() {
     home.restart();
     assert!(home.open().start_read(peer, NOW).is_err());
 }
+
+fn mark(node: &mut Node, assistant: Key, id: &str) {
+    let mut r = node.open();
+    r.checkpoint(assistant, NOW)
+        .unwrap()
+        .present(
+            &mut r,
+            BTreeSet::from([id.to_owned()]),
+            |_| Ok(NOW),
+            || Ok(()),
+        )
+        .unwrap();
+}
+
+fn erased(node: &Node) -> bool {
+    let key = document_key(501, FOLDER, CHECKPOINTS).unwrap();
+    node.journal.documents[&key].value == json!({"owner":null, "entries":{}})
+}
+
+#[test]
+fn protected_reader_progress_survives_restart_and_rejects_a_stale_display() {
+    let (mut phone, mut home, mut mac, mut pc) = setup();
+    mac.enroll(&mut phone);
+    renew(&mut phone, &mut home, &mut [&mut mac]);
+    let key = [2; 32];
+    let id = "a".repeat(64);
+    let other = "b".repeat(64);
+    assert!(home.open().checkpoint(key, NOW).is_err());
+    let stale = mac.open().checkpoint(key, NOW).unwrap();
+    mark(&mut mac, key, &id);
+    assert!(stale
+        .present(
+            &mut mac.open(),
+            BTreeSet::new(),
+            |_| Ok(NOW),
+            || panic!("Concurrent read displayed a stale snapshot")
+        )
+        .is_err());
+    mark(&mut mac, [3; 32], &other);
+    mac.restart();
+    pc.catch_up(&mut phone);
+    pc.enroll(&mut phone);
+    renew(&mut phone, &mut home, &mut [&mut mac, &mut pc]);
+    assert!(mac.open().checkpoint(key, NOW).unwrap().contains(&id));
+    assert!(!mac.open().checkpoint(key, NOW).unwrap().contains(&other));
+    assert!(mac
+        .open()
+        .checkpoint([3; 32], NOW)
+        .unwrap()
+        .contains(&other));
+    assert!(!phone.open().checkpoint(key, NOW).unwrap().contains(&id));
+    for trusted in [true, false] {
+        assert!(mac
+            .journal
+            .read_document(501, FOLDER, CHECKPOINTS, trusted)
+            .is_err());
+        assert!(mac
+            .journal
+            .write_document(501, FOLDER, CHECKPOINTS, 2, json!({}), trusted)
+            .is_err());
+    }
+    let saved = document_key(501, FOLDER, CHECKPOINTS).unwrap();
+    mac.journal.documents.get_mut(&saved).unwrap().value = json!({"invalid":true});
+    assert!(mac.open().checkpoint(key, NOW).is_err());
+    // Installed and enrollment Off enter through Membership without pins.
+    mac.journal
+        .alfred_membership(501, FOLDER)
+        .unwrap()
+        .off()
+        .unwrap();
+    mac.restart();
+    assert!(erased(&mac));
+    assert!(mac.open().checkpoint(key, NOW).is_err());
+}
+
+#[test]
+fn reader_progress_does_not_advance_after_display_failure_expiry_or_invalid_ids() {
+    let (mut phone, mut home, mut mac, _) = setup();
+    mac.enroll(&mut phone);
+    renew(&mut phone, &mut home, &mut [&mut mac]);
+    let key = [7; 32];
+    let id = "c".repeat(64);
+    let mut r = mac.open();
+    let ids = BTreeSet::from([id.clone()]);
+    assert!(r
+        .checkpoint(key, NOW)
+        .unwrap()
+        .present(
+            &mut r,
+            BTreeSet::from(["words".into()]),
+            |_| Ok(NOW),
+            || panic!("Invalid ids reached display")
+        )
+        .is_err());
+    let mut calls = 0;
+    assert!(r
+        .checkpoint(key, NOW)
+        .unwrap()
+        .present(
+            &mut r,
+            ids.clone(),
+            |_| {
+                calls += 1;
+                if calls == 1 {
+                    Ok(NOW)
+                } else {
+                    Err("Expired reader".into())
+                }
+            },
+            || Ok(())
+        )
+        .is_err());
+    assert_eq!(calls, 2);
+    assert!(r
+        .checkpoint(key, NOW)
+        .unwrap()
+        .present(&mut r, ids, |_| Ok(NOW), || Err("Display closed".into()))
+        .is_err());
+    assert!(!r.checkpoint(key, NOW).unwrap().contains(&id));
+}
+
+#[test]
+fn interrupted_reader_save_requires_reopen_and_obeys_the_durable_outcome() {
+    use enrollment::Store;
+    for landed in [false, true] {
+        let (mut phone, mut home, mut mac, _) = setup();
+        mac.enroll(&mut phone);
+        renew(&mut phone, &mut home, &mut [&mut mac]);
+        let mut disk = serde_json::to_vec(&mac.journal).unwrap();
+        let key = [2; 32];
+        let id = "a".repeat(64);
+        let owner = public(&mac.key);
+        let mut store = Store::new(Journal::open(&disk, &owner).unwrap(), |j| {
+            if landed {
+                disk = serde_json::to_vec(j).unwrap();
+            }
+            Err("Lost save acknowledgement".into())
+        })
+        .unwrap();
+        let mut displayed = false;
+        let result = store.with_replica(501, FOLDER, mac.roots, mac.site, |r| {
+            r.checkpoint(key, NOW)?.present(
+                r,
+                BTreeSet::from([id.clone()]),
+                |_| Ok(NOW),
+                || {
+                    displayed = true;
+                    Ok(())
+                },
+            )
+        });
+        assert!(displayed && result.is_err());
+        assert!(store
+            .with_replica(501, FOLDER, mac.roots, mac.site, |_| Ok(()))
+            .is_err());
+        drop(store);
+        mac.journal = Journal::open(&disk, &owner).unwrap();
+        assert_eq!(
+            mac.open().checkpoint(key, NOW).unwrap().contains(&id),
+            landed
+        );
+    }
+}
+
+#[test]
+fn removal_discards_the_local_reader_record_and_stopping_retires_the_phone() {
+    let (mut phone, mut home, mut mac, _) = setup();
+    mac.enroll(&mut phone);
+    renew(&mut phone, &mut home, &mut [&mut mac]);
+    let id = "d".repeat(64);
+    mark(&mut phone, [3; 32], &id);
+    mark(&mut mac, [3; 32], &id);
+    let target = phone.open().target(mac.device().service).unwrap();
+    let notice = phone.remove(target).unwrap();
+    let leave = phone.leave(notice);
+    mac.open().apply(leave, NOW).unwrap();
+    mac.restart();
+    assert!(erased(&mac));
+    assert!(!erased(&phone));
+    let notice = phone.remove(Target::Home).unwrap();
+    assert!(erased(&phone));
+    phone.leave(notice);
+    phone.restart();
+    assert!(erased(&phone));
+}

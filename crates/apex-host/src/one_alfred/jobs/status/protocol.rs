@@ -1,8 +1,14 @@
-//! Disposable native status trial. One request and one response per proved
+//! Native read-only status routing. One request and one response per proved
 //! stream. No network input selects a signer, an installation or a policy.
 pub use super::super::{Outcome, Ticket};
+#[cfg(any(test, feature = "test-support"))]
+pub use super::Offer;
 use super::*;
-pub use super::{queue::Home, Offer, Worker};
+pub use super::{
+    discovery::{Located, Resolution, Schedule, Search},
+    queue::Home,
+    Admission, Worker,
+};
 use crate::personal::now;
 
 pub const MAX_FRAME: usize = 16 * 1024;
@@ -44,14 +50,22 @@ impl Current for Channel<'_, '_> {
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 enum Question {
-    // The computer chooses the local resource. Only its hash leaves it.
+    Locate {
+        token: Key,
+    },
+    #[cfg(any(test, feature = "test-support"))]
     Inventory,
-    Work { status: Status, action: Action },
+    Work {
+        status: Status,
+        action: Action,
+    },
 }
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 enum Answer {
+    Located(Option<(Key, Platform)>),
+    #[cfg(any(test, feature = "test-support"))]
     Hint {
         thread: Id,
         operation: Key,
@@ -92,6 +106,8 @@ fn decode<T: serde::de::DeserializeOwned>(bytes: &[u8]) -> Result<T, String> {
 }
 
 pub enum ResultStep {
+    Located(Located),
+    #[cfg(any(test, feature = "test-support"))]
     Offered(Offer),
     Pending,
     Finished(Outcome),
@@ -99,6 +115,7 @@ pub enum ResultStep {
 
 pub struct Dispatch {
     request: Request,
+    search: Option<Search>,
     scope: Scope,
     bytes: Vec<u8>,
 }
@@ -109,6 +126,23 @@ impl Home<'_> {
         channel: &mut Channel<'_, '_>,
         ticket: Option<Ticket>,
     ) -> Result<Dispatch, String> {
+        self.dispatch(channel, ticket, None)
+    }
+
+    pub fn prepare_search(
+        &self,
+        channel: &mut Channel<'_, '_>,
+        search: &Search,
+    ) -> Result<Dispatch, String> {
+        self.dispatch(channel, None, Some(search.clone()))
+    }
+
+    fn dispatch(
+        &self,
+        channel: &mut Channel<'_, '_>,
+        ticket: Option<Ticket>,
+        search: Option<Search>,
+    ) -> Result<Dispatch, String> {
         let scope = channel.home()?;
         if channel.roster.read_home()? != self.owner {
             return Err("Wrong Alfred work queue".into());
@@ -116,8 +150,17 @@ impl Home<'_> {
         let question = if let Some(ticket) = ticket {
             let (status, action) = self.prepare(channel.roster, scope, ticket, now())?;
             Question::Work { status, action }
+        } else if let Some(search) = &search {
+            Question::Locate {
+                token: discovery::token(channel.binding, &search.note.home_id, &search.note.thread),
+            }
         } else {
-            Question::Inventory
+            #[cfg(any(test, feature = "test-support"))]
+            {
+                Question::Inventory
+            }
+            #[cfg(not(any(test, feature = "test-support")))]
+            return Err("Missing signed Alfred status request".into());
         };
         let request = Request {
             binding: channel.binding,
@@ -126,6 +169,7 @@ impl Home<'_> {
         Ok(Dispatch {
             bytes: encode(&request)?,
             request,
+            search,
             scope,
         })
     }
@@ -150,6 +194,14 @@ impl Dispatch {
     ) -> Result<T, String> {
         self.check(home, channel)?;
         match &self.request.question {
+            Question::Locate { .. } => self
+                .search
+                .as_ref()
+                .ok_or("Missing Alfred search")?
+                .with_current(home, channel.roster, channel.peer, self.scope, || {
+                    send(&self.bytes)
+                }),
+            #[cfg(any(test, feature = "test-support"))]
             Question::Inventory => send(&self.bytes),
             Question::Work { status, action } => {
                 let (link, peer, binding) = (channel.link, channel.peer, channel.binding);
@@ -181,6 +233,17 @@ impl Dispatch {
             return Err("Wrong Alfred status response".into());
         }
         match (self.request.question, response.answer) {
+            (Question::Locate { .. }, Answer::Located(hint)) => {
+                let search = self.search.ok_or("Missing Alfred search")?;
+                search.with_current(home, channel.roster, channel.peer, self.scope, || {
+                    Ok(ResultStep::Located(Located {
+                        round: search.round,
+                        scope: self.scope,
+                        hint,
+                    }))
+                })
+            }
+            #[cfg(any(test, feature = "test-support"))]
             (
                 Question::Inventory,
                 Answer::Hint {
@@ -219,10 +282,12 @@ pub struct PreparedReply {
     boot: Id,
     thread: String,
     operation: Option<Key>,
+    search: Option<Key>,
     bytes: Vec<u8>,
 }
 
 impl<'a> Worker<'a> {
+    #[cfg(any(test, feature = "test-support"))]
     pub fn status_reads(&self) -> usize {
         self.target.status_reads
     }
@@ -235,8 +300,9 @@ impl<'a> Worker<'a> {
         service: &'a Ed25519KeyPair,
         channel: &mut Channel<'_, '_>,
         first: bool,
+        admission: Admission,
     ) -> Result<Self, String> {
-        Self::open_local(host, assistant, service, channel, first, now())
+        Self::open_local(host, assistant, service, channel, first, now(), admission)
     }
 
     pub fn respond(
@@ -250,7 +316,24 @@ impl<'a> Worker<'a> {
         if request.binding != channel.binding || scope != self.target.book.scope {
             return Err("Wrong Alfred status request stream".into());
         }
+        let mut search = None;
         let (thread, operation, answer) = match (request.question, offer) {
+            (Question::Locate { token }, None) => {
+                search = Some(token);
+                let binding = channel.binding;
+                let thread =
+                    self.locked(channel, "", now(), |_, local, _| local.find(binding, token))?;
+                if let Some((thread, operation)) = thread {
+                    (
+                        thread,
+                        Some(operation),
+                        Answer::Located(Some((operation, platform()))),
+                    )
+                } else {
+                    (String::new(), None, Answer::Located(None))
+                }
+            }
+            #[cfg(any(test, feature = "test-support"))]
             (Question::Inventory, Some(thread))
                 if (1..=queue::MAX_THREAD).contains(&thread.len()) =>
             {
@@ -273,7 +356,7 @@ impl<'a> Worker<'a> {
                 if status.job.scope == scope
                     && (1..=queue::MAX_THREAD).contains(&status.thread.len()) =>
             {
-                if let Some(note) = status.verify_request()? {
+                if let Some(note) = status.verify_request(self.admission)? {
                     channel.roster.check_forwarded_sender(
                         channel.link,
                         channel.peer,
@@ -302,6 +385,7 @@ impl<'a> Worker<'a> {
             boot: self.target.book.boot,
             thread,
             operation,
+            search,
             bytes,
         })
     }
@@ -323,7 +407,12 @@ impl PreparedReply {
             return Err("Changed Alfred status sender".into());
         }
         worker.locked(channel, &self.thread, now(), |_, local, current| {
-            if self.operation.is_some() && Some(local.operation(now())?) != self.operation {
+            if let Some(wanted) = self.search {
+                let found = local.find(self.binding, wanted)?;
+                if found != self.operation.map(|op| (self.thread.clone(), op)) {
+                    return Err("Changed Alfred thread match".into());
+                }
+            } else if self.operation.is_some() && Some(local.operation(now())?) != self.operation {
                 return Err("Changed Alfred status operation".into());
             }
             current()?;

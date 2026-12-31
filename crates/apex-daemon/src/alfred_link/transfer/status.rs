@@ -1,10 +1,45 @@
-//! Read-only trial under test-support. A status exchange uses a separate
+//! Native read-only routing. A status exchange uses a separate
 //! protocol and exporter, never the ordinary pairing or transfer listener.
 use super::*;
+#[cfg(test)]
+use apex_host::one_alfred::status::Offer;
+pub use apex_host::one_alfred::status::Resolution;
 use apex_host::one_alfred::status::{
-    Channel as WorkChannel, Home as Queue, Offer, ResultStep, Ticket, Worker, MAX_FRAME,
+    Admission, Channel as WorkChannel, Home as Queue, ResultStep, Schedule, Search, Ticket, Worker,
+    MAX_FRAME,
 };
 use std::collections::BTreeMap;
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum Progress {
+    Idle,
+    Deferred,
+    WaitingForComputer,
+    Searched(Resolution),
+    Advanced,
+    /// The step budget was exhausted. Resume the same scan next pass.
+    Yielded,
+}
+
+#[derive(Default)]
+struct Rotation {
+    last_ticket: Option<Ticket>,
+    last_search: Option<Key>,
+    prefer_work: bool,
+    skipped: BTreeMap<Key, Resolution>,
+}
+
+// Session owners supply connections oldest first. Prefer a replacement
+// even when the transport has not detected that its predecessor is gone.
+fn connected(connections: &[Connection], peer: &Key) -> Option<Connection> {
+    connections
+        .iter()
+        .rev()
+        .find(|c| {
+            c.remote_id().as_bytes() == peer && c.alpn() == ALPN && c.close_reason().is_none()
+        })
+        .cloned()
+}
 
 pub const ALPN: &[u8] = b"apex-deck/alfred-status/1";
 
@@ -25,7 +60,7 @@ impl<F: FnMut(&mut Journal) -> Result<(), String>> Local<'_, F> {
 pub struct Home<'a, F> {
     local: Local<'a, F>,
     queue: Queue<'a>,
-    last: std::sync::Mutex<BTreeMap<String, Ticket>>,
+    rotation: BTreeMap<String, Rotation>,
 }
 
 impl<'a, F: FnMut(&mut Journal) -> Result<(), String>> Home<'a, F> {
@@ -37,6 +72,29 @@ impl<'a, F: FnMut(&mut Journal) -> Result<(), String>> Home<'a, F> {
         roots: Roots,
         key: &'a SecretKey,
         first: bool,
+    ) -> Result<Self, String> {
+        Self::open_with(
+            host,
+            store,
+            uid,
+            folder,
+            roots,
+            key,
+            first,
+            Admission::Signed,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn open_with(
+        host: &'a Host,
+        store: &'a Mutex<Store<F>>,
+        uid: u32,
+        folder: &'a str,
+        roots: Roots,
+        key: &'a SecretKey,
+        first: bool,
+        admission: Admission,
     ) -> Result<Self, String> {
         let local = Local {
             store,
@@ -51,6 +109,7 @@ impl<'a, F: FnMut(&mut Journal) -> Result<(), String>> Home<'a, F> {
                 roster,
                 *key.public().as_bytes(),
                 first,
+                admission,
                 move |document| {
                     let payload = serde_json::to_string(document)
                         .map_err(|_| "Invalid Alfred confirmation")?;
@@ -62,10 +121,11 @@ impl<'a, F: FnMut(&mut Journal) -> Result<(), String>> Home<'a, F> {
         Ok(Self {
             local,
             queue,
-            last: Default::default(),
+            rotation: Default::default(),
         })
     }
 
+    #[cfg(test)]
     pub fn enqueue(
         &self,
         request: [u8; 16],
@@ -93,73 +153,173 @@ impl<'a, F: FnMut(&mut Journal) -> Result<(), String>> Home<'a, F> {
         self.queue.cancel(ticket)
     }
 
-    /// One bounded scheduler step. Only the durable chat can introduce a
-    /// request. An offer selects a target once, never a replacement for a
-    /// sleeping or removed computer. No caller supplies the job or thread.
-    pub async fn advance_chat(
-        &self,
+    /// Run a bounded pass from durable signed chat through acknowledgement.
+    /// Supply connections oldest first. Probe each request once per pass
+    /// so an unmatched one cannot block a later request or acknowledgement.
+    /// A full pass yields to the other services before starting another.
+    pub async fn run_ready(
+        &mut self,
         assistant: &str,
-        offers: &[Offer],
         connections: &[Connection],
-    ) -> Result<Option<Ticket>, String> {
-        let mut waiting = self
+    ) -> Result<Progress, String> {
+        let mut skipped = self
+            .rotation
+            .get_mut(assistant)
+            .map(|r| std::mem::take(&mut r.skipped))
+            .unwrap_or_default();
+        for _ in 0..DRAIN_LIMIT {
+            match self.step_once(assistant, connections, &mut skipped).await? {
+                Progress::Advanced | Progress::Searched(_) => (),
+                Progress::Idle if skipped.values().any(|r| *r == Resolution::Ambiguous) => {
+                    return Ok(Progress::Searched(Resolution::Ambiguous))
+                }
+                Progress::Idle if !skipped.is_empty() => {
+                    return Ok(Progress::Searched(Resolution::NoMatch))
+                }
+                other => return Ok(other),
+            }
+        }
+        self.rotation
+            .entry(assistant.to_owned())
+            .or_default()
+            .skipped = skipped;
+        Ok(Progress::Yielded)
+    }
+
+    /// One native scheduling step. Reconcile even when offline. Alternate
+    /// discovery with bound work, so a failing search cannot starve a stop.
+    /// Supply live transports oldest first, never a thread or a target.
+    pub async fn step(
+        &mut self,
+        assistant: &str,
+        connections: &[Connection],
+    ) -> Result<Progress, String> {
+        if let Some(cursor) = self.rotation.get_mut(assistant) {
+            cursor.skipped.clear();
+        }
+        self.step_once(assistant, connections, &mut BTreeMap::new())
+            .await
+    }
+
+    async fn step_once(
+        &mut self,
+        assistant: &str,
+        connections: &[Connection],
+        skipped: &mut BTreeMap<Key, Resolution>,
+    ) -> Result<Progress, String> {
+        let last = self.rotation.get(assistant).and_then(|r| r.last_search);
+        let Schedule {
+            waiting,
+            search,
+            deferred,
+        } = self
             .local
-            .access(|roster| self.queue.reconcile_chat(roster, assistant, offers))?;
-        // A connected computer can refuse one project while permitting
-        // another. Give the next ticket its turn even after a timeout.
+            .access(|roster| self.queue.schedule(roster, assistant, last, skipped))?;
+        if waiting.is_empty() && search.is_none() {
+            self.rotation.remove(assistant);
+            return Ok(if deferred {
+                Progress::Deferred
+            } else {
+                Progress::Idle
+            });
+        }
+        let cursor = self.rotation.entry(assistant.to_owned()).or_default();
+        if let Some(search) = search {
+            let peers = search
+                .endpoints()
+                .map(|peer| connected(connections, peer))
+                .collect::<Option<Vec<_>>>();
+            let has_work = waiting
+                .iter()
+                .any(|(_, peer)| connected(connections, peer).is_some());
+            if let Some(peers) = peers.filter(|_| !cursor.prefer_work || !has_work) {
+                let id = search.request();
+                cursor.last_search = Some(id);
+                cursor.prefer_work = true;
+                // The roster bounds fanout. Never select from partial,
+                // duplicate or stale responses, even if a peer times out.
+                let results = futures::future::try_join_all(peers.into_iter().map(|peer| async {
+                    match self.round_trip(peer, None, Some(&search)).await? {
+                        ResultStep::Located(result) => Ok(result),
+                        _ => Err(String::from("Expected an Alfred search response")),
+                    }
+                }))
+                .await?;
+                let result = self
+                    .local
+                    .access(|roster| self.queue.finish_search(roster, search, results))?;
+                if result != Resolution::Assigned {
+                    skipped.insert(id, result);
+                }
+                return Ok(Progress::Searched(result));
+            }
+        }
+        Ok(if self.advance(assistant, waiting, connections).await? {
+            Progress::Advanced
+        } else {
+            Progress::WaitingForComputer
+        })
+    }
+
+    async fn advance(
+        &mut self,
+        assistant: &str,
+        mut waiting: Vec<(Ticket, Key)>,
+        connections: &[Connection],
+    ) -> Result<bool, String> {
         let (ticket, connection) = {
-            let mut last = self
-                .last
-                .lock()
-                .map_err(|_| "Alfred scheduler is unavailable")?;
-            let previous = last.get(assistant);
+            let cursor = self.rotation.entry(assistant.to_owned()).or_default();
             if let Some(index) = waiting
                 .iter()
-                .position(|(ticket, _)| Some(ticket) == previous)
+                .position(|(t, _)| Some(*t) == cursor.last_ticket)
             {
                 waiting.rotate_left(index + 1);
             }
-            let Some(next) = waiting.iter().find_map(|(ticket, peer)| {
-                connections
-                    .iter()
-                    .find(|c| {
-                        c.remote_id().as_bytes() == peer
-                            && c.alpn() == ALPN
-                            && c.close_reason().is_none()
-                    })
-                    .map(|c| (*ticket, c.clone()))
-            }) else {
-                if waiting.is_empty() {
-                    last.remove(assistant);
-                }
-                return Ok(None);
+            let Some(next) = waiting
+                .iter()
+                .find_map(|(ticket, peer)| connected(connections, peer).map(|c| (*ticket, c)))
+            else {
+                return Ok(false);
             };
-            last.insert(assistant.to_owned(), next.0);
+            cursor.last_ticket = Some(next.0);
+            cursor.prefer_work = false;
             next
         };
-        // Whether the final receipt succeeded or failed after saving,
-        // only a verified, acknowledged ledger entry can answer chat.
-        let step = self.exchange(connection, Some(ticket)).await;
+        let step = self.round_trip(connection, Some(ticket), None).await;
         if !matches!(step, Ok(ResultStep::Pending)) {
-            self.local
-                .access(|roster| self.queue.reconcile_chat(roster, assistant, &[]))?;
+            self.local.access(|roster| {
+                self.queue
+                    .schedule(roster, assistant, None, &mut BTreeMap::new())
+                    .map(|_| ())
+            })?;
         }
         step?;
-        Ok(Some(ticket))
+        Ok(true)
     }
 
-    /// No ticket requests an inventory hint. The computer independently
-    /// selects which local thread it is offering. One proved stream per step.
-    pub async fn exchange(
+    #[cfg(test)]
+    pub(super) async fn exchange(
         &self,
         connection: Connection,
         ticket: Option<Ticket>,
     ) -> Result<ResultStep, String> {
+        self.round_trip(connection, ticket, None).await
+    }
+
+    async fn round_trip(
+        &self,
+        connection: Connection,
+        ticket: Option<Ticket>,
+        search: Option<&Search>,
+    ) -> Result<ResultStep, String> {
         timeout(WAIT, async {
             let (mut wire, link) = self.local.challenge_for(connection, Mode::Status).await?;
-            let request = self.local.status(&mut wire, &link, |_, channel| {
-                self.queue.prepare_dispatch(channel, ticket)
-            })?;
+            let request = self
+                .local
+                .status(&mut wire, &link, |_, channel| match search {
+                    Some(search) => self.queue.prepare_search(channel, search),
+                    None => self.queue.prepare_dispatch(channel, ticket),
+                })?;
             write(|cx, offset| {
                 self.local.status(&mut wire, &link, |wire, channel| {
                     request.with_current(&self.queue, channel, |bytes| {
@@ -192,6 +352,7 @@ pub struct Computer<'a, F> {
     key: Installation<'a>,
     first: bool,
     worker: Option<Worker<'a>>,
+    admission: Admission,
 }
 
 impl<'a, F: FnMut(&mut Journal) -> Result<(), String>> Computer<'a, F> {
@@ -220,7 +381,14 @@ impl<'a, F: FnMut(&mut Journal) -> Result<(), String>> Computer<'a, F> {
             key,
             first,
             worker: None,
+            admission: Admission::Signed,
         }
+    }
+
+    #[cfg(test)]
+    pub(super) fn unsigned_fixture(mut self) -> Self {
+        self.admission = Admission::UnsignedFixture;
+        self
     }
 
     #[cfg(test)]
@@ -236,57 +404,85 @@ impl<'a, F: FnMut(&mut Journal) -> Result<(), String>> Computer<'a, F> {
         Ok(())
     }
 
-    pub async fn serve(
+    /// Serve one authenticated connection for the lifetime of a native
+    /// session. A refused or interrupted stream ends this pass. Keep the
+    /// same worker for the next connection to preserve its boot identity.
+    pub async fn serve_connection(&mut self, connection: Connection) -> Result<(), String> {
+        loop {
+            // The session owns idle time. Start the exchange deadline as
+            // soon as a stream arrives, before reading any proof bytes.
+            let wire = self
+                .local
+                .accept_for(connection.clone(), self.service, self.key, Mode::Status)
+                .await?;
+            timeout(WAIT, self.serve_on(wire, None))
+                .await
+                .map_err(|_| "Alfred status service timed out")??;
+        }
+    }
+
+    pub async fn handle(&mut self, connection: Connection) -> Result<(), String> {
+        self.serve(connection, None).await
+    }
+
+    pub(super) async fn serve(
         &mut self,
         connection: Connection,
         offer: Option<&str>,
     ) -> Result<(), String> {
         timeout(WAIT, async {
-            let local = &self.local;
-            let (mut wire, link) = local
-                .answer_for(connection, self.service, self.key, Mode::Status)
+            let wire = self
+                .local
+                .accept_for(connection, self.service, self.key, Mode::Status)
                 .await?;
-            let request = wire
-                .input
-                .read_to_end(MAX_FRAME)
-                .await
-                .map_err(|_| "Incomplete Alfred status request")?;
-            if self.worker.is_none() {
-                let worker = local.status(&mut wire, &link, |_, channel| {
-                    Worker::open_linked(
-                        self.host,
-                        self.assistant,
-                        self.service.signer,
-                        channel,
-                        self.first,
-                    )
-                })?;
-                self.first = false;
-                self.worker = Some(worker);
-            }
-            let worker = self.worker.as_mut().ok_or("Missing Alfred worker")?;
-            let reply = local.status(&mut wire, &link, |_, channel| {
-                worker.respond(channel, &request, offer)
-            })?;
-            write(|cx, offset| {
-                local.status(&mut wire, &link, |wire, channel| {
-                    reply.with_current(worker, channel, |bytes| wire.poll(cx, offset, bytes, true))
-                })
-            })
-            .await?;
-            if wire
-                .output
-                .stopped()
-                .await
-                .map_err(|_| "Alfred status reader disconnected")?
-                .is_some()
-            {
-                return Err("Alfred status response refused".into());
-            }
-            wire.complete = true;
-            Ok(())
+            self.serve_on(wire, offer).await
         })
         .await
         .map_err(|_| "Alfred status service timed out")?
+    }
+
+    async fn serve_on(&mut self, wire: Wire, offer: Option<&str>) -> Result<(), String> {
+        let local = &self.local;
+        let (mut wire, link) = local.answer_on(wire, self.service, self.key).await?;
+        let request = wire
+            .input
+            .read_to_end(MAX_FRAME)
+            .await
+            .map_err(|_| "Incomplete Alfred status request")?;
+        if self.worker.is_none() {
+            let worker = local.status(&mut wire, &link, |_, channel| {
+                Worker::open_linked(
+                    self.host,
+                    self.assistant,
+                    self.service.signer,
+                    channel,
+                    self.first,
+                    self.admission,
+                )
+            })?;
+            self.first = false;
+            self.worker = Some(worker);
+        }
+        let worker = self.worker.as_mut().ok_or("Missing Alfred worker")?;
+        let reply = local.status(&mut wire, &link, |_, channel| {
+            worker.respond(channel, &request, offer)
+        })?;
+        write(|cx, offset| {
+            local.status(&mut wire, &link, |wire, channel| {
+                reply.with_current(worker, channel, |bytes| wire.poll(cx, offset, bytes, true))
+            })
+        })
+        .await?;
+        if wire
+            .output
+            .stopped()
+            .await
+            .map_err(|_| "Alfred status reader disconnected")?
+            .is_some()
+        {
+            return Err("Alfred status response refused".into());
+        }
+        wire.complete = true;
+        Ok(())
     }
 }

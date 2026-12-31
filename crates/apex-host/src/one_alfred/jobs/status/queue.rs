@@ -64,7 +64,8 @@ impl Ledger {
 type Signer<'a> = Box<dyn Fn(&Value) -> Result<Signed, String> + Send + Sync + 'a>;
 
 pub struct Home<'a> {
-    host: &'a Host,
+    pub(super) host: &'a Host,
+    pub(super) admission: Admission,
     pub(super) owner: (Id, Key),
     signer: Signer<'a>,
     #[cfg(test)]
@@ -79,9 +80,14 @@ impl<'a> Home<'a> {
         signer: &'a Ed25519KeyPair,
         first: bool,
     ) -> Result<Self, String> {
-        Self::open_signed(host, home, signing_identity(signer), first, move |doc| {
-            sign(signer, doc)
-        })
+        Self::open_signed(
+            host,
+            home,
+            signing_identity(signer),
+            first,
+            Admission::UnsignedFixture,
+            move |doc| sign(signer, doc),
+        )
     }
 
     /// Use the installed home identity only for the two closed confirmations.
@@ -91,6 +97,7 @@ impl<'a> Home<'a> {
         home: &Replica<'_>,
         identity: Key,
         first: bool,
+        admission: Admission,
         sign: impl Fn(&Value) -> Result<Signed, String> + Send + Sync + 'a,
     ) -> Result<Self, String> {
         let owner = home.read_home()?;
@@ -100,6 +107,7 @@ impl<'a> Home<'a> {
         let queue = Self {
             host,
             owner,
+            admission,
             signer: Box::new(sign),
             #[cfg(test)]
             fail_after_publish: Default::default(),
@@ -136,7 +144,7 @@ impl<'a> Home<'a> {
             (BTreeSet::new(), BTreeSet::new(), BTreeSet::new());
         for e in &ledger.entries {
             let job = &e.status.job;
-            if e.status.verify_request()?.is_some() && job.id != e.request {
+            if e.status.verify_request(self.admission)?.is_some() && job.id != e.request {
                 return Err("Changed Alfred chat ticket".into());
             }
             if (job.scope.alfred, job.scope.home) != self.owner
@@ -199,6 +207,7 @@ impl<'a> Home<'a> {
         Ok((ledger, members))
     }
 
+    #[cfg(any(test, feature = "test-support"))]
     pub fn enqueue(
         &self,
         home: &mut Replica<'_>,
@@ -208,6 +217,9 @@ impl<'a> Home<'a> {
         asked: u64,
         now: u64,
     ) -> Result<Option<Ticket>, String> {
+        if self.admission != Admission::UnsignedFixture {
+            return Err("Alfred requires a signed status request".into());
+        }
         let _guard = authority_guard(self.host.store().folder());
         let (mut ledger, members) = self.refresh(home, now)?;
         if let Some(e) = ledger.entries.iter().find(|e| e.request == request) {

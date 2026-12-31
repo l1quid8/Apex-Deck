@@ -344,3 +344,33 @@ fn signed_departure_retires_the_installed_key_and_recovery_retries_disposal() {
         .is_err());
     }
 }
+
+#[test]
+fn partial_restore_of_reader_progress_cannot_create_another_installation() {
+    let keys = Keys::new();
+    let mut journal = Journal::new();
+    let authority = new_key().unwrap();
+    journal
+        .store_document(
+            document_key(1, FOLDER, CHECKPOINTS).unwrap(),
+            0,
+            json!({"owner":null,"entries":{}}),
+        )
+        .unwrap();
+    journal.committed();
+    let denial = dispatch(
+        &mut journal,
+        &authority,
+        1,
+        Peer::Daemon,
+        &request(),
+        &keys,
+        |_| panic!(),
+    );
+    assert_eq!(
+        denial.err().as_deref(),
+        Some("Missing established Alfred installation")
+    );
+    assert_eq!(keys.reads.get(), 0);
+    assert!(matches!(journal.change().unwrap(), Change::None));
+}

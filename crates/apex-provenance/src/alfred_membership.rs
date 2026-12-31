@@ -19,6 +19,7 @@ use std::collections::BTreeSet;
 
 pub(super) const INSTALLATION: &str = "alfred-installation-v1.json";
 pub(super) const LEDGER: &str = "alfred-membership-v1.json";
+pub(super) const CHECKPOINTS: &str = "alfred-checkpoints-v1.json";
 pub(super) const ROSTER: &str = "alfred-roster-v1.json";
 const CHECK_MS: u64 = 10 * 60 * 1000;
 const FRESH_MS: u64 = 24 * 60 * 60 * 1000;
@@ -219,6 +220,7 @@ pub struct Membership<'a> {
     key: String,
     revision: u64,
     record: Record,
+    checkpoints: String,
     installation: Option<installed::Installed>,
 }
 
@@ -236,6 +238,7 @@ impl Journal {
         let installation = installed::registration(self, uid, folder)?;
         Ok(Membership {
             installation,
+            checkpoints: document_key(uid, folder, CHECKPOINTS)?,
             journal: self,
             key,
             revision,
@@ -248,6 +251,9 @@ impl Membership<'_> {
     fn save(&mut self, next: Record) -> Result<(), String> {
         if let (Some(installation), Record::Removed { attempt, .. }) = (&mut self.installation, &next) {
             installation.retire(self.journal, attempt.id)?;
+        }
+        if matches!(&next, Record::Removed { .. } | Record::Cancelled { .. }) {
+            self.clear_checkpoints()?;
         }
         let value = serde_json::to_value(&next).map_err(|e| e.to_string())?;
         let doc = self
@@ -440,7 +446,7 @@ impl Membership<'_> {
                 link: *link,
                 decisions: decisions.clone(),
             }),
-            Record::Removed { .. } | Record::Cancelled { .. } => Ok(()),
+            Record::Removed { .. } | Record::Cancelled { .. } => self.clear_checkpoints(),
         }
     }
 

@@ -8,11 +8,7 @@ const QUESTION: &str = "Is this thread working?";
 
 impl Message {
     pub(super) fn is_status(&self) -> bool {
-        cfg!(any(test, feature = "test-support"))
-            && self.kind == KIND
-            && self.button == BUTTON
-            && self.text == QUESTION
-            && self.thread.is_some()
+        self.kind == KIND && self.button == BUTTON && self.text == QUESTION && self.thread.is_some()
     }
 }
 
@@ -43,6 +39,7 @@ pub(in crate::one_alfred) struct Intent {
     note: Signed,
 }
 
+#[derive(Clone)]
 pub(in crate::one_alfred) struct Verified {
     pub digest: Key,
     pub origin: Scope,
@@ -75,7 +72,7 @@ impl Verified {
     pub(in crate::one_alfred) fn check_waiting(
         &self,
         host: &Host,
-        ticket: Key,
+        ticket: Option<Key>,
     ) -> Result<(), String> {
         let doc = host.store().personal()?.ok_or("Missing Alfred")?;
         let a = doc
@@ -89,7 +86,7 @@ impl Verified {
             .iter()
             .find(|row| {
                 row.in_context
-                    && row.ticket == Some(ticket)
+                    && row.ticket == ticket
                     && matches!(row.reply, Reply::Waiting)
                     && row.sender == self.origin.machine
                     && digest(&row.note) == self.digest
@@ -116,10 +113,21 @@ pub(in crate::one_alfred) fn reconcile(
         Verified,
         bool,
         &mut Option<Key>,
+        &[Scope],
     ) -> Result<Option<Resolution>, String>,
 ) -> Result<(), String> {
     available(a)?;
     let index = imports(a)?;
+    let sources: Vec<_> = index
+        .iter()
+        .filter(|m| m.route.home_id == a.id)
+        .map(|m| Scope {
+            machine: m.route.source,
+            agreement: m.route.agreement,
+            home: m.route.home,
+            alfred: m.route.alfred,
+        })
+        .collect();
     let mut rows = load::<Entry>(a, CHAT)?;
     let mut changed = false;
     for row in &mut rows {
@@ -140,7 +148,7 @@ pub(in crate::one_alfred) fn reconcile(
         };
         let verified = intent.verify()?;
         let before = row.ticket;
-        let result = advance(intent, verified, row.in_context, &mut row.ticket)?;
+        let result = advance(intent, verified, row.in_context, &mut row.ticket, &sources)?;
         changed |= before != row.ticket;
         row.reply = match result {
             None => continue,

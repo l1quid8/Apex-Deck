@@ -16,7 +16,6 @@ const CLOSED: &str = "Alfred transfer stream closed";
 #[derive(Clone, Copy)]
 pub(super) enum Mode {
     Transfer,
-    #[cfg(any(test, feature = "test-support"))]
     Status,
 }
 
@@ -42,7 +41,6 @@ impl Wire {
     pub async fn open(connection: Connection, home: bool, mode: Mode) -> Result<Self, String> {
         let (alpn, label): (&[u8], &'static [u8]) = match mode {
             Mode::Transfer => (ALPN, LABEL),
-            #[cfg(any(test, feature = "test-support"))]
             Mode::Status => (status::ALPN, b"EXPORTER-apex-deck-alfred-status-v1"),
         };
         if connection.alpn() != alpn || connection.close_reason().is_some() {

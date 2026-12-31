@@ -10,33 +10,28 @@ impl Home<'_> {
     // The caller holds the assistant folder lock. A reset or pause must
     // stop even an already prepared request while it is blocked on I/O.
     pub(super) fn check_chat(&self, home: &mut Replica<'_>, status: &Status) -> Result<(), String> {
-        if let Some(note) = status.verify_request()? {
-            note.check_waiting(self.host, status.job.ticket()?.content)?;
+        if let Some(note) = status.verify_request(self.admission)? {
+            note.check_waiting(self.host, Some(status.job.ticket()?.content))?;
             home.check_message_origin(note.origin, note.head, true, crate::personal::now())?;
         }
         Ok(())
     }
 
-    /// Inventory cannot create a request. Re-read the signed chat and the
-    /// durable queue on every pass, including after an uncertain save.
-    pub fn reconcile_chat(
+    /// Only the durable signed chat can introduce work. Reconcile all
+    /// existing receipts even when no candidate can be assigned.
+    pub(in crate::one_alfred::jobs::status) fn reconcile(
         &self,
         home: &mut Replica<'_>,
         assistant: &str,
-        offers: &[Offer],
-    ) -> Result<Vec<(Ticket, Key)>, String> {
+        mut choose: impl FnMut(&mut Replica<'_>, &Verified, u64, &[Scope]) -> Result<Plan, String>,
+    ) -> Result<(Vec<(Ticket, Key)>, bool), String> {
         use crate::personal::now;
-        let binding: Key = Sha256::digest(assistant.as_bytes()).into();
-        let offers: Vec<_> = offers
-            .iter()
-            .filter(|hint| hint.assistant == binding)
-            .cloned()
-            .collect();
         self.host.change_assistant(assistant, |a| {
             let (mut ledger, members) = self.refresh(home, now())?;
             let mut waiting = vec![];
             let mut changed = false;
-            status_request::reconcile(a, |intent, note, active, bound| {
+            let mut deferred = false;
+            status_request::reconcile(a, |intent, note, active, bound, sources| {
                 // The signed note contains a fresh random nonce. Derive both
                 // identifiers from it so a retry after an older queue restore
                 // cannot mint another ticket or spend another authorization.
@@ -56,14 +51,15 @@ impl Home<'_> {
                         if at.saturating_sub(note.issued) >= DAY {
                             return Ok(Some(Resolution::Answer(EXPIRED)));
                         }
-                        let mut status = match plan(home, &offers, &note.thread, note.issued, at)? {
-                            Plan::Ask => return Ok(None),
-                            Plan::Wait(s) | Plan::Send(s) => s,
-                        };
-                        if ledger.entries.len() >= MAX_JOBS {
+                        if at < note.issued || ledger.entries.len() >= MAX_JOBS {
+                            deferred = true;
                             // Do not block reconciliation of older completions.
                             return Ok(None);
                         }
+                        let mut status = match choose(home, &note, at, sources)? {
+                            Plan::Ask => return Ok(None),
+                            Plan::Wait(s) | Plan::Send(s) => s,
+                        };
                         status.job.id = request;
                         status.job.authorization.copy_from_slice(&note.digest[16..]);
                         status.job.intent = Some(note.digest);
@@ -85,6 +81,7 @@ impl Home<'_> {
                 }
                 let scope = e.ticket.scope;
                 if retired
+                    || !sources.contains(&scope)
                     || members.get(&scope.machine) != Some(&scope)
                     || matches!(e.state, State::Retired)
                     || match bound {
@@ -131,7 +128,7 @@ impl Home<'_> {
             if home.current_until(now())?.is_none() {
                 return Err("Expired Alfred status membership".into());
             }
-            Ok(waiting)
+            Ok((waiting, deferred))
         })
     }
 }

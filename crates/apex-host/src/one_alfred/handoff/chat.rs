@@ -209,7 +209,6 @@ impl Handoff {
     /// Called in a new transaction after the local Off has committed.
     /// No network, working key or current privacy grant is required. Keep
     /// ownership fenced even after a lost receipt. Leave local history alone.
-    #[cfg(any(test, feature = "test-support"))]
     pub fn retire_outbox(&self, source: &Host, computer: &Replica<'_>) -> Result<usize, String> {
         let scope = computer
             .retired_work()

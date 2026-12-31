@@ -483,10 +483,9 @@ async fn conversation(case: Scenario) {
         // An unconfirmed status appears in history but is never an answer.
         assert!(exchange_page(&dst, &target, queued, |_, _| Ok(())).is_err());
         if case == Scenario::Interrupted {
-            let mut cursor = reads::CatchupCursor::open(service, &target, None).unwrap();
             let (sent, read) = tokio::join!(
                 hub.deliver_catchup(incoming.clone(), &dst, &target),
-                reader.receive_catchup(out.clone(), &mut cursor, |rows| {
+                reader.receive_catchup(out.clone(), &target, |rows| {
                     check(rows);
                     assert!(matches!(&rows[1], History::Quote {role, ..} if role == "system"));
                     Ok(())
@@ -613,8 +612,7 @@ async fn catchup(
         roots,
     };
     let (out, incoming) = dial(client, server, reads::ALPN).await;
-    let mut cursor = reads::CatchupCursor::open(service, target, None).unwrap();
-    let initial = cursor.checkpoint().unwrap();
+    let initial = pc_saved.0.borrow().clone();
     {
         let dst = temp.reopen("home");
         let store = pc_saved.open(&signing_identity(service.signer));
@@ -628,23 +626,23 @@ async fn catchup(
         // refuses its first row and may stop the stream before the home FIN.
         let (_, read) = tokio::join!(
             hub.deliver(incoming.clone(), &dst, target, 0, 1),
-            reader.receive_catchup(out.clone(), &mut cursor, |_| panic!("Incomplete exchange"))
+            reader.receive_catchup(out.clone(), target, |_| panic!("Incomplete exchange"))
         );
         assert!(read.unwrap_err().contains("Invalid Alfred history"));
-        assert_eq!(cursor.checkpoint().unwrap(), initial);
+        assert_eq!(*pc_saved.0.borrow(), initial);
 
         // A clean transport acknowledgement can precede a refused display.
         // The next proof must still present this exact exchange.
         let (sent, read) = tokio::join!(
             deliver(),
-            reader.receive_catchup(out.clone(), &mut cursor, |_| Err("Display closed".into()))
+            reader.receive_catchup(out.clone(), target, |_| Err("Display closed".into()))
         );
         assert_eq!(sent.unwrap(), 2);
         assert_eq!(read.unwrap_err(), "Display closed");
-        assert_eq!(cursor.checkpoint().unwrap(), initial);
+        assert_eq!(*pc_saved.0.borrow(), initial);
         let (sent, read) = tokio::join!(
             deliver(),
-            reader.receive_catchup(out.clone(), &mut cursor, |rows| {
+            reader.receive_catchup(out.clone(), target, |rows| {
                 assert!(store.try_lock().is_err());
                 assert!(matches!(rows,
                     [History::Quote { text: q, .. }, History::Quote { text: a, .. }]
@@ -655,38 +653,32 @@ async fn catchup(
         );
         assert_eq!((sent.unwrap(), read.unwrap()), (2, 2));
     }
-    let saved = cursor.checkpoint().unwrap();
+    let saved = pc_saved.0.borrow().clone();
     let checkpoint = std::str::from_utf8(&saved).unwrap();
+    assert_ne!(saved, initial);
     assert!(!checkpoint.contains(QUESTION) && !checkpoint.contains("An answer"));
-    assert!(reads::CatchupCursor::open(phone, target, Some(&saved)).is_err());
-    assert!(reads::CatchupCursor::open(service, "other-assistant", Some(&saved)).is_err());
-    let other = Installation {
-        folder: "/other",
-        ..service
-    };
-    assert!(reads::CatchupCursor::open(other, target, Some(&saved)).is_err());
-
+    // The native caller has no cursor bytes. Reopen the serialized journal.
     let store = pc_saved.open(&signing_identity(service.signer));
     let reader = reads::Reader {
         store: &store,
         local: service,
     };
-    let mut restored = reads::CatchupCursor::open(service, target, Some(&saved)).unwrap();
     fill_chat(temp, service);
     let dst = temp.reopen("home");
     let deliver = || hub.deliver_catchup(incoming.clone(), &dst, target);
     let full = 2 * MAX_CATCHUP_EXCHANGES;
-    let mut unrelated = reads::CatchupCursor::open(service, "other-assistant", None).unwrap();
-    let blank = unrelated.checkpoint().unwrap();
+
     let (_, read) = tokio::join!(
         deliver(),
-        reader.receive_catchup(out.clone(), &mut unrelated, |_| panic!("Wrong assistant"))
+        reader.receive_catchup(out.clone(), "other-assistant", |_| panic!(
+            "Wrong assistant"
+        ))
     );
     assert!(read.unwrap_err().contains("Invalid Alfred history"));
-    assert_eq!(unrelated.checkpoint().unwrap(), blank);
+    assert_eq!(*pc_saved.0.borrow(), saved);
     let (sent, read) = tokio::join!(
         deliver(),
-        reader.receive_catchup(out.clone(), &mut restored, |rows| {
+        reader.receive_catchup(out.clone(), target, |rows| {
             assert!(rows.iter().all(|r| matches!(r, History::Quote {text, ..}
                 if text != QUESTION && text != REPLY && text != MEMORY)));
             Ok(())
@@ -706,7 +698,7 @@ async fn catchup(
     assert_eq!(owner.answer_next(target, tools).await, Ok(false));
     let (sent, read) = tokio::join!(
         deliver(),
-        reader.receive_catchup(out.clone(), &mut restored, |rows| {
+        reader.receive_catchup(out.clone(), target, |rows| {
             assert!(matches!(rows,
                 [History::Quote {text, ..}, History::Quote {role, ..}]
                     if text == &format!("Earlier question {}", MAX_CATCHUP_EXCHANGES - 1)
@@ -716,32 +708,40 @@ async fn catchup(
         })
     );
     assert_eq!((sent.unwrap(), read.unwrap()), (full, 2));
-    let saved = restored.checkpoint().unwrap();
-    let mut complete = reads::CatchupCursor::open(service, target, Some(&saved)).unwrap();
+    let saved = pc_saved.0.borrow().clone();
     let (sent, read) = tokio::join!(
         deliver(),
-        reader.receive_catchup(out.clone(), &mut complete, |_| panic!("Duplicate replay"))
+        reader.receive_catchup(out.clone(), target, |_| panic!("Duplicate replay"))
     );
     assert_eq!((sent.unwrap(), read.unwrap()), (full, 0));
 
-    // The reader previously saw a full home, then the home restored a
-    // backup and filled one slot with a different signed exchange.
-    let (scope, mut before): ([u8; 32], Vec<String>) = serde_json::from_slice(&saved).unwrap();
-    let replaced = std::mem::replace(&mut before[0], "0".repeat(64));
-    let older = serde_json::to_vec(&(scope, before)).unwrap();
-    let mut stale = reads::CatchupCursor::open(service, target, Some(&older)).unwrap();
+    assert_eq!(*pc_saved.0.borrow(), saved);
+    // Restore a different signed exchange into a full disposable home.
+    drop(dst);
+    let file = protected_fixture_path(&temp.0.join("home/saved-chats-v1/personal-assistants.json"));
+    let mut doc: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+    let entry = &mut doc["assistants"][0]["alfredChatV1"][1];
+    let mut note: serde_json::Value =
+        serde_json::from_str(entry["note"]["payload"].as_str().unwrap()).unwrap();
+    note["id"] = json!([255, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15]);
+    note["text"] = json!("Question from a different backup");
+    entry["note"] = json!(sign(service.signer, &note).unwrap());
+    std::fs::write(file, serde_json::to_vec(&doc).unwrap()).unwrap();
+    let dst = temp.reopen("home");
+    let deliver = || hub.deliver_catchup(incoming.clone(), &dst, target);
     let (sent, read) = tokio::join!(
         deliver(),
-        reader.receive_catchup(out.clone(), &mut stale, |rows| {
+        reader.receive_catchup(out.clone(), target, |rows| {
             assert!(matches!(rows,
-                [History::Quote { id, .. }, History::Quote { id: end, .. }]
-                    if id == &format!("chat/{replaced}-1") && end == &format!("chat/{replaced}-2")
+                [History::Quote { text, .. }, History::Quote { role, .. }]
+                    if text == "Question from a different backup" && role == "system"
             ));
             Ok(())
         })
     );
     assert_eq!((sent.unwrap(), read.unwrap()), (full, 2));
-    assert_eq!(stale.checkpoint().unwrap(), saved);
+    assert_ne!(*pc_saved.0.borrow(), saved);
 
     // The phone missed all earlier streams. It gets the entire bounded set.
     let phone_saved = Saved::new(journal);
@@ -750,11 +750,10 @@ async fn catchup(
         store: &phone_store,
         local: phone,
     };
-    let mut mobile_cursor = reads::CatchupCursor::open(phone, target, None).unwrap();
     let (peer, channel) = dial(mobile, server, reads::ALPN).await;
     let (sent, read) = tokio::join!(
         hub.deliver_catchup(channel.clone(), &dst, target),
-        mobile_reader.receive_catchup(peer.clone(), &mut mobile_cursor, |rows| {
+        mobile_reader.receive_catchup(peer.clone(), target, |rows| {
             assert_eq!(rows.len(), full);
             Ok(())
         })
@@ -768,13 +767,18 @@ async fn catchup(
         .unwrap();
     let (sent, read) = tokio::join!(
         deliver(),
-        reader.receive_catchup(out.clone(), &mut complete, |_| panic!(
-            "Presented after local Off"
-        ))
+        reader.receive_catchup(out.clone(), target, |_| panic!("Presented after local Off"))
     );
     assert!(sent.is_err());
     assert!(read.unwrap_err().contains("not current"));
-    assert_eq!(complete.checkpoint().unwrap(), saved);
+    let journal: serde_json::Value = serde_json::from_slice(&pc_saved.0.borrow()).unwrap();
+    let (_, checkpoint) = journal["documents"]
+        .as_object()
+        .unwrap()
+        .iter()
+        .find(|(k, _)| k.contains("alfred-checkpoints-v1.json"))
+        .unwrap();
+    assert_eq!(checkpoint["value"], json!({"owner":null,"entries":{}}));
 }
 
 #[tokio::test]

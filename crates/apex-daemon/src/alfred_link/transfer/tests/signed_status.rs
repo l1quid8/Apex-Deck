@@ -7,6 +7,7 @@ use apex_host::{
     test_support::{protected_fixture_path, seed_alfred_status_thread},
 };
 use apex_provenance::alfred_membership::roster::Target;
+use status::{Progress, Resolution};
 
 const THREAD: &str = "target-only";
 
@@ -21,6 +22,13 @@ enum Scenario {
     LostRoute,
     OtherAssistant,
     Refusal,
+    Ambiguous,
+    MissingFirst,
+    ManyMissing,
+    ResetSearch,
+    DeniedCopy,
+    Automatic,
+    Future,
 }
 
 #[tokio::test]
@@ -55,6 +63,43 @@ async fn missing_route_or_another_home_assistant_cannot_restart_a_read() -> Resu
 #[tokio::test]
 async fn refused_ticket_does_not_starve_a_later_stop() -> Result<(), String> {
     exercise_signed(Scenario::Refusal).await
+}
+
+#[tokio::test]
+async fn ambiguous_thread_on_two_computers_never_runs() -> Result<(), String> {
+    exercise_signed(Scenario::Ambiguous).await
+}
+
+#[tokio::test]
+async fn missing_thread_cannot_starve_a_later_signed_search() -> Result<(), String> {
+    exercise_signed(Scenario::MissingFirst).await
+}
+
+#[tokio::test]
+async fn several_passes_skip_unmatched_requests_and_stop_after_the_last_ack() -> Result<(), String>
+{
+    exercise_signed(Scenario::ManyMissing).await
+}
+
+#[tokio::test]
+async fn reset_after_one_search_response_drops_the_whole_assignment() -> Result<(), String> {
+    exercise_signed(Scenario::ResetSearch).await
+}
+
+#[tokio::test]
+async fn an_out_of_budget_copy_cannot_block_an_eligible_thread() -> Result<(), String> {
+    exercise_signed(Scenario::DeniedCopy).await
+}
+
+#[tokio::test]
+async fn a_future_dated_status_is_deferred_not_idle() -> Result<(), String> {
+    exercise_signed(Scenario::Future).await
+}
+
+#[tokio::test]
+async fn automatic_pass_discovers_runs_and_acknowledges_once_without_target_selection(
+) -> Result<(), String> {
+    exercise_signed(Scenario::Automatic).await
 }
 
 async fn exercise_signed(case: Scenario) -> Result<(), String> {
@@ -115,6 +160,9 @@ async fn exercise_signed(case: Scenario) -> Result<(), String> {
     let (dst, dst_id) = temp.machine("pc");
     let (hub, owner) = temp.machine("home");
     seed_alfred_status_thread(&dst, &dst_id, THREAD)?;
+    if matches!(case, Scenario::Ambiguous | Scenario::DeniedCopy) {
+        seed_alfred_status_thread(&src, &src_id, THREAD)?;
+    }
     let handoff = |agreement, service: Installation<'_>, id: &str, assistant: &str| {
         Handoff::new(
             roots.alfred,
@@ -159,12 +207,21 @@ async fn exercise_signed(case: Scenario) -> Result<(), String> {
             sent?;
             received?;
         }
+        let missing = match case {
+            Scenario::MissingFirst => 1,
+            Scenario::ManyMissing => 2 * DRAIN_LIMIT - 4,
+            _ => 0,
+        };
         message = source_store.try_lock().unwrap().with_replica(
             1,
             "/source",
             roots,
             author.site,
             |r| {
+                for _ in 0..missing {
+                    let first = send_path.fixture_status(&src, r.head(), "nonexistent")?;
+                    send_path.queue_message(&src, r, sign(&mac_key, &first)?)?;
+                }
                 let mut doc = send_path.fixture_status(&src, r.head(), THREAD)?;
                 for (field, value) in [
                     ("text", json!("Stop the thread")),
@@ -180,6 +237,11 @@ async fn exercise_signed(case: Scenario) -> Result<(), String> {
                 if case == Scenario::Ordinary {
                     doc["kind"] = json!("alfred.chat.send.v1");
                     doc["button"] = json!("Send");
+                }
+                if case == Scenario::Future {
+                    for field in ["issued", "expires"] {
+                        doc[field] = json!(doc[field].as_u64().unwrap() + 240_000);
+                    }
                 }
                 if case == Scenario::Expire {
                     for field in ["issued", "expires"] {
@@ -205,40 +267,40 @@ async fn exercise_signed(case: Scenario) -> Result<(), String> {
             host: &hub,
             path: &send_path,
         };
-        let (sent, received) = tokio::join!(
-            source.drain(out, author, from_mac, false),
-            remote.receive_batch(incoming, 1, "/home", roots, server.secret_key())
-        );
-        let total = if case == Scenario::Refusal { 2 } else { 1 };
-        assert_eq!(sent?, total);
-        assert_eq!(received?, total);
-        let queue = status::Home::open(&hub, &home, 1, "/home", roots, server.secret_key(), true)?;
+        let total = 1 + missing + usize::from(case == Scenario::Refusal);
+        for start in (0..total).step_by(DRAIN_LIMIT) {
+            let (sent, received) = tokio::join!(
+                source.drain(out.clone(), author, from_mac, false),
+                remote.receive_batch(incoming.clone(), 1, "/home", roots, server.secret_key())
+            );
+            let expected = DRAIN_LIMIT.min(total - start);
+            assert_eq!(sent?, expected);
+            assert_eq!(received?, expected);
+        }
+        let mut queue =
+            status::Home::open(&hub, &home, 1, "/home", roots, server.secret_key(), true)?;
         let file =
             protected_fixture_path(&temp.0.join("home/saved-chats-v1/alfred-home-jobs-v1.json"));
         let initial = std::fs::read(&file).unwrap();
         let mut worker = status::Computer::new(&dst, &worker_store, &dst_id, target, from_pc, true);
-        let (local, peer) = dial(&pc, &server, status::ALPN).await;
-        let (offered, served) = tokio::join!(
-            queue.exchange(peer.clone(), None),
-            worker.serve(local.clone(), Some(THREAD)),
-        );
-        served?;
-        let apex_host::one_alfred::status::ResultStep::Offered(hint) = offered? else {
-            panic!("No thread offer")
+        // The replaced connections still look live but nobody serves them.
+        let stale = if case == Scenario::Automatic {
+            Some((
+                dial(&mac, &server, status::ALPN).await,
+                dial(&pc, &server, status::ALPN).await,
+            ))
+        } else {
+            None
         };
-        // Pin the target while offline. Another signed computer connected
-        // to the same home must never receive this thread's request.
-        let (_unused, wrong) = dial(&mac, &server, status::ALPN).await;
-        assert!(queue
-            .advance_chat(&owner, std::slice::from_ref(&hint), &[wrong])
-            .await?
-            .is_none());
-        if matches!(
-            case,
-            Scenario::Ordinary | Scenario::Expire | Scenario::OtherAssistant
-        ) {
+        let (local, peer) = dial(&pc, &server, status::ALPN).await;
+        // Neither endpoint is told the thread name or which machine has it.
+        let mut sender =
+            status::Computer::new(&src, &source_store, &src_id, author, from_mac, true);
+        let (other, origin) = dial(&mac, &server, status::ALPN).await;
+        let all = [origin.clone(), peer.clone(), peer.clone()];
+        if matches!(case, Scenario::Ordinary | Scenario::Expire) {
+            assert_eq!(queue.step(&owner, &all).await?, Progress::Idle);
             assert!(queue.pending()?.is_empty());
-            assert_eq!(worker.status_reads(), 0);
             let answer = exchange_page(&hub, &owner, message, |_, _| Ok(()));
             if case == Scenario::Expire {
                 assert!(
@@ -249,6 +311,118 @@ async fn exercise_signed(case: Scenario) -> Result<(), String> {
             }
             return Ok(());
         }
+        if case == Scenario::Future {
+            assert_eq!(queue.step(&owner, &all).await?, Progress::Deferred);
+            assert!(queue.pending()?.is_empty());
+            return Ok(());
+        }
+        if case == Scenario::OtherAssistant {
+            // An unrelated computer is offline. Its import belongs only
+            // to the other assistant, so this search can still finish.
+            let (step, checked) = tokio::join!(queue.step(&owner, &all[..1]), sender.handle(other));
+            checked?;
+            assert_eq!(step?, Progress::Searched(Resolution::NoMatch));
+            assert!(queue.pending()?.is_empty());
+            return Ok(());
+        }
+        if case == Scenario::DeniedCopy {
+            src.personal_configure(
+                &src_id,
+                serde_json::from_value(json!({"budget":{"dailyLimitMicros":0}})).unwrap(),
+            )?;
+        }
+        // Duplicate connections to the right target do not constitute the
+        // whole list. No search or assignment until both are reachable.
+        assert_eq!(
+            queue.step(&owner, &all[1..]).await?,
+            Progress::WaitingForComputer
+        );
+        assert!(queue.pending()?.is_empty());
+        if case == Scenario::Automatic || missing > 0 {
+            // Neither side is told how many requests it will receive. Only
+            // the computer with the matching room can read its status.
+            let progress = tokio::select! {
+                result = async {
+                    if let Some(((_, old_mac), (_, old_pc))) = &stale {
+                        tokio::time::sleep(WAIT + std::time::Duration::from_millis(150)).await;
+                        let peers = [old_mac.clone(), origin, old_pc.clone(), peer];
+                        queue.run_ready(&owner, &peers).await
+                    } else {
+                        if case == Scenario::ManyMissing {
+                            // Discovery, accept, dispatch and acknowledgement
+                            // finish the second pass. No restart challenge.
+                            for _ in 0..2 {
+                                assert_eq!(queue.run_ready(&owner, &all).await?, Progress::Yielded);
+                            }
+                        }
+                        queue.run_ready(&owner, &all).await
+                    }
+                } => result?,
+                result = sender.serve_connection(other) => panic!("Sender ended early: {result:?}"),
+                result = worker.serve_connection(local) => panic!("Worker ended early: {result:?}"),
+            };
+            let offline = if missing > 0 {
+                assert_eq!(progress, Progress::Searched(Resolution::NoMatch));
+                Progress::WaitingForComputer
+            } else {
+                assert_eq!(progress, Progress::Idle);
+                Progress::Idle
+            };
+            assert_eq!(worker.status_reads(), 1);
+            assert_eq!(sender.status_reads(), 0);
+            assert!(queue.pending()?.is_empty());
+            assert_eq!(queue.completed()?.len(), 1);
+            assert_eq!(queue.run_ready(&owner, &[]).await?, offline);
+            let answer = exchange_page(&hub, &owner, message, |_, _| Ok(()))?;
+            assert!(
+                matches!(&answer.quotes[1], History::Quote {text,..} if text == "The thread is idle.")
+            );
+            return Ok(());
+        }
+        if case == Scenario::ResetSearch {
+            let (step, served) = tokio::join!(queue.step(&owner, &all), async {
+                worker.handle(local.clone()).await?;
+                hub.personal_conversation_new(&owner)?;
+                // The home may reset the other stream before it opens.
+                let _ = sender.handle(other.clone()).await;
+                Ok::<_, String>(())
+            });
+            served?;
+            assert!(step.is_err());
+            assert!(queue.pending()?.is_empty());
+            assert_eq!(worker.status_reads(), 0);
+            return Ok(());
+        }
+        for i in 0..total {
+            if i == 1 && case == Scenario::Refusal {
+                // Only the first signed question was assigned. The second
+                // needs a distinct search, even for an identical thread.
+                assert_eq!(queue.pending()?.len(), 1);
+                drop(queue);
+                queue =
+                    status::Home::open(&hub, &home, 1, "/home", roots, server.secret_key(), false)?;
+            }
+            let (step, served, checked) = tokio::join!(
+                queue.step(&owner, &all),
+                worker.handle(local.clone()),
+                sender.handle(other.clone())
+            );
+            served?;
+            checked?;
+            assert_eq!(worker.status_reads() + sender.status_reads(), 0);
+            match case {
+                Scenario::Ambiguous => {
+                    assert_eq!(step?, Progress::Searched(Resolution::Ambiguous));
+                    assert!(queue.pending()?.is_empty());
+                    return Ok(());
+                }
+                _ => assert_eq!(step?, Progress::Searched(Resolution::Assigned)),
+            }
+        }
+        assert_eq!(
+            queue.step(&owner, &all[..1]).await?,
+            Progress::WaitingForComputer
+        );
         let chat = HomeChat {
             home: &hub,
             store: &home,
@@ -272,21 +446,19 @@ async fn exercise_signed(case: Scenario) -> Result<(), String> {
                 &dst_id,
                 serde_json::from_value(json!({"budget":{"dailyLimitMicros":0}})).unwrap(),
             )?;
-            let (refused, served) = tokio::join!(
-                queue.advance_chat(&owner, &[], &peers),
-                worker.serve(local.clone(), None)
-            );
+            let (refused, served) =
+                tokio::join!(queue.step(&owner, &peers), worker.handle(local.clone()));
             assert!(refused.is_err() && served.is_err());
             dst.personal_configure(
                 &dst_id,
                 serde_json::from_value(json!({"budget":{"dailyLimitMicros":1000}})).unwrap(),
             )?;
-            let (stop, served) = tokio::join!(
-                queue.advance_chat(&owner, &[], &peers),
-                worker.serve(local, None)
-            );
+            let (stop, served) = tokio::join!(queue.step(&owner, &peers), worker.handle(local));
             served?;
-            assert!(stop? == Some(pending[1]));
+            assert_eq!(stop?, Progress::Advanced);
+            let ledger: serde_json::Value =
+                serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+            assert!(ledger["entries"][1]["state"]["Finished"]["report"]["result"] == "Stopped");
             assert_eq!(worker.status_reads(), 0);
             return Ok(());
         }
@@ -294,12 +466,9 @@ async fn exercise_signed(case: Scenario) -> Result<(), String> {
             queue.cancel(ticket)?;
         } else {
             let peers = [peer];
-            let (step, served) = tokio::join!(
-                queue.advance_chat(&owner, &[], &peers),
-                worker.serve(local, None)
-            );
+            let (step, served) = tokio::join!(queue.step(&owner, &peers), worker.handle(local));
             served?;
-            assert!(step? == Some(ticket));
+            assert_eq!(step?, Progress::Advanced);
         }
         assert!(exchange_page(&hub, &owner, message, |_, _| Ok(())).is_err());
         assert_eq!(worker.status_reads(), 0);
@@ -308,9 +477,9 @@ async fn exercise_signed(case: Scenario) -> Result<(), String> {
             // chat. Even the same valid hint cannot authorize replanning.
             drop(queue);
             std::fs::write(&file, initial).unwrap();
-            let reopened =
+            let mut reopened =
                 status::Home::open(&hub, &home, 1, "/home", roots, server.secret_key(), false)?;
-            assert!(reopened.advance_chat(&owner, &[hint], &[]).await?.is_none());
+            assert_eq!(reopened.step(&owner, &all).await?, Progress::Idle);
             assert!(reopened.pending()?.is_empty());
             let a = hub.personal_get(&owner)?;
             assert!(a.extra["alfredChatV1"][0]["reply"]["Unknown"].is_object());
@@ -322,7 +491,7 @@ async fn exercise_signed(case: Scenario) -> Result<(), String> {
     let dst = temp.reopen("pc");
     let home = h.open(&roots.home);
     let worker_store = b.open(&signing_identity(&pc_key));
-    let queue = status::Home::open(&hub, &home, 1, "/home", roots, server.secret_key(), false)?;
+    let mut queue = status::Home::open(&hub, &home, 1, "/home", roots, server.secret_key(), false)?;
     let mut worker = status::Computer::new(&dst, &worker_store, &dst_id, target, from_pc, false);
     let (local, peer) = dial(&pc, &server, status::ALPN).await;
     let peers = [peer];
@@ -339,7 +508,7 @@ async fn exercise_signed(case: Scenario) -> Result<(), String> {
     };
     if case == Scenario::Reset {
         hub.personal_conversation_new(&owner)?;
-        assert!(queue.advance_chat(&owner, &[], &peers).await?.is_none());
+        assert_eq!(queue.step(&owner, &peers).await?, Progress::Idle);
         assert_eq!(worker.status_reads(), 0);
         assert!(exchange_page(&hub, &owner, message, |_, _| Ok(())).is_err());
         return assert_retired();
@@ -376,21 +545,20 @@ async fn exercise_signed(case: Scenario) -> Result<(), String> {
                 })
             })?;
             drop((s, w, p));
-            assert!(queue.advance_chat(&owner, &[], &peers).await?.is_none());
+            assert_eq!(queue.step(&owner, &peers).await?, Progress::Idle);
             assert!(exchange_page(&hub, &owner, message, |_, _| Ok(())).is_err());
             return assert_retired();
         }
-        let (step, served) = tokio::join!(
-            queue.advance_chat(&owner, &[], &peers),
-            worker.serve(local.clone(), None)
-        );
+        let (step, served) = tokio::join!(queue.step(&owner, &peers), worker.handle(local.clone()));
         served?;
-        assert!(step? == Some(ticket));
+        assert_eq!(step?, Progress::Advanced);
     }
     assert_eq!(worker.status_reads(), usize::from(case != Scenario::Cancel));
-    assert!(queue.advance_chat(&owner, &[], &peers).await?.is_none());
+    assert_eq!(queue.step(&owner, &peers).await?, Progress::Idle);
     assert!(queue.pending()?.is_empty());
-    assert_eq!(queue.completed()?.len(), 1);
+    let completed = queue.completed()?;
+    assert_eq!(completed.len(), 1);
+    assert!(completed[0].1 == ticket);
     assert!(hub.personal_get(&owner)?.costs.is_empty());
     drop(queue);
     drop((hub, home));
@@ -406,11 +574,10 @@ async fn exercise_signed(case: Scenario) -> Result<(), String> {
         local: phone,
         store: &phone_store,
     };
-    let mut cursor = reads::CatchupCursor::open(phone, &owner, None)?;
     let (out, incoming) = dial(&mobile, &server, reads::ALPN).await;
     let (sent, read) = tokio::join!(
         publisher.deliver_catchup(incoming, &hub, &owner),
-        reader.receive_catchup(out, &mut cursor, |rows| {
+        reader.receive_catchup(out, &owner, |rows| {
             let expected = if case == Scenario::Cancel { "The status check was stopped." } else { "The thread is idle." };
             assert!(matches!(rows, [History::Quote {role,..},History::Quote {text,..}] if role=="human" && text==expected));
             Ok(())

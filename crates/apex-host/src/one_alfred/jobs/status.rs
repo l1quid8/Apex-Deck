@@ -14,15 +14,14 @@ use crate::{
     personal_worker::{gateway, rooms},
     Host,
 };
-#[cfg(any(test, feature = "test-support"))]
-use apex_provenance::alfred_membership::roster::Link;
+use apex_provenance::alfred_membership::roster::{Head, Link};
 use apex_provenance::{
     alfred_membership::roster::{signing_identity, Replica},
     sign,
 };
 use ring::signature::Ed25519KeyPair;
 
-#[cfg(any(test, feature = "test-support"))]
+mod discovery;
 pub mod protocol;
 mod queue;
 
@@ -85,10 +84,19 @@ struct Status {
     request: Option<Intent>,
 }
 
+/// Admission is chosen locally when opening a ledger, never decoded from
+/// a frame. Even a test build uses signed admission unless a fixture opts in.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Admission {
+    Signed,
+    #[cfg(any(test, feature = "test-support"))]
+    UnsignedFixture,
+}
+
 impl Status {
-    fn verify_request(&self) -> Result<Option<Verified>, String> {
+    fn verify_request(&self, admission: Admission) -> Result<Option<Verified>, String> {
         let Some(intent) = &self.request else {
-            return if self.job.intent.is_none() {
+            return if admission != Admission::Signed && self.job.intent.is_none() {
                 Ok(None)
             } else {
                 Err("Missing signed Alfred status request".into())
@@ -113,6 +121,16 @@ enum Plan {
     Ask,
     Wait(Status),
     Send(Status),
+}
+
+fn platform() -> Platform {
+    if cfg!(windows) {
+        Platform::Windows
+    } else if cfg!(target_os = "macos") {
+        Platform::Mac
+    } else {
+        Platform::Linux
+    }
 }
 
 fn resource(thread: &str) -> Resource {
@@ -186,42 +204,55 @@ fn joined(a: &PersonalAssistant, scope: Scope) -> Result<Joined, String> {
 }
 
 impl Local<'_> {
-    fn operation(&self, now: u64) -> Result<Key, String> {
+    fn available(&self, now: u64) -> bool {
         let a = self.assistant;
-        if a.paused
-            || a.budget
+        !a.paused
+            && a.budget
                 .daily_limit_micros
-                .is_some_and(|limit| self.host.effective_personal_spent_today(a, now) >= limit)
-        {
+                .is_none_or(|limit| self.host.effective_personal_spent_today(a, now) < limit)
+    }
+
+    fn operation(&self, now: u64) -> Result<Key, String> {
+        if !self.available(now) {
             return Err("Alfred is unavailable for this status check".into());
         }
-        let room = self
-            .host
-            .personal_room_operation_target(a, self.thread, rooms::STATUS)?;
-        let project = room.bound_project().ok_or("Expected a project thread")?;
-        projects::require_folder_grant(a, project)?;
+        self.candidate(self.thread)?
+            .ok_or_else(|| "Alfred cannot automatically check this thread".into())
+    }
+
+    fn candidate(&self, thread: &str) -> Result<Option<Key>, String> {
+        let a = self.assistant;
+        let Some(room) = self.host.personal_status_candidate(a, thread)? else {
+            return Ok(None);
+        };
+        let Some(project) = room.bound_project() else {
+            return Ok(None);
+        };
+        if projects::require_folder_grant(a, project).is_err() {
+            return Ok(None);
+        }
         let op = OperationSpec {
             tool: rooms::STATUS.into(),
             host: project.host_id.clone(),
             cwd: project.cwd.clone(),
-            argv: vec![self.thread.to_owned()],
+            argv: vec![thread.to_owned()],
             plan: None,
         };
         // No user words, even if an old event happens to have matching text.
         if gateway::operation_mode(a, &op, ToolClass::Read) != ActionMode::Auto
             || !rooms::can_auto_read_context(a, &room, rooms::STATUS, "")
         {
-            return Err("Alfred cannot automatically check this thread".into());
+            return Ok(None);
         }
         let bytes = serde_json::to_vec(&(
             DOMAIN,
             "alfred.thread-status.v1",
             &self.route,
             project,
-            self.thread,
+            thread,
         ))
         .map_err(|e| e.to_string())?;
-        Ok(Sha256::digest(bytes).into())
+        Ok(Some(Sha256::digest(bytes).into()))
     }
 }
 
@@ -246,6 +277,7 @@ pub struct Worker<'a> {
     assistant: &'a str,
     service: &'a Ed25519KeyPair,
     target: Target<Writer>,
+    admission: Admission,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -311,7 +343,15 @@ impl<'a> Worker<'a> {
         first: bool,
         now: u64,
     ) -> Result<Self, String> {
-        Self::open_local(host, assistant, service, session, first, now)
+        Self::open_local(
+            host,
+            assistant,
+            service,
+            session,
+            first,
+            now,
+            Admission::UnsignedFixture,
+        )
     }
 
     /// Only a first join can initialize storage. A lost ledger on recovery
@@ -323,6 +363,7 @@ impl<'a> Worker<'a> {
         session: &mut impl Current,
         first: bool,
         now: u64,
+        admission: Admission,
     ) -> Result<Self, String> {
         host.change_assistant(assistant, |a| {
             let scope = session.current(now)?;
@@ -349,6 +390,7 @@ impl<'a> Worker<'a> {
                 assistant,
                 service,
                 target,
+                admission,
             })
         })
     }
@@ -425,6 +467,7 @@ impl<'a> Worker<'a> {
         })
     }
 
+    #[cfg(any(test, feature = "test-support"))]
     fn offer(
         &mut self,
         session: &mut impl Current,
@@ -440,13 +483,7 @@ impl<'a> Worker<'a> {
                 machine: Machine {
                     id: local.scope.machine,
                     awake: true,
-                    platform: if cfg!(windows) {
-                        Platform::Windows
-                    } else if cfg!(target_os = "macos") {
-                        Platform::Mac
-                    } else {
-                        Platform::Linux
-                    },
+                    platform: platform(),
                     resources: BTreeMap::from([(resource(thread), now)]),
                     capabilities: BTreeSet::new(),
                     accounts: BTreeSet::new(),
@@ -493,11 +530,12 @@ impl<'a> Worker<'a> {
     ) -> Result<Reply, String> {
         let job = &request.job;
         let service = self.service;
+        let admission = self.admission;
         self.locked(session, &request.thread, now, |target, local, current| {
             let now = current()?;
             let ticket = job.ticket()?;
             if request
-                .verify_request()?
+                .verify_request(admission)?
                 .is_some_and(|note| note.home_id != local.route.home_id)
             {
                 return Err("Wrong Alfred status conversation".into());

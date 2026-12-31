@@ -13,6 +13,8 @@ use std::collections::BTreeMap;
 
 pub mod access;
 mod changes;
+mod checkpoints;
+pub use checkpoints::Checkpoint;
 pub mod enrollment;
 mod link;
 mod sync;

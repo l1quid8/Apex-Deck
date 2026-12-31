@@ -17,7 +17,6 @@ use base64::{engine::general_purpose::STANDARD, Engine};
 use iroh::{endpoint::Connection, SecretKey};
 use tokio::{sync::Mutex, time::timeout};
 
-#[cfg(any(test, feature = "test-support"))]
 pub mod status;
 mod wire;
 use wire::{frame, write, Mode, Wire};
@@ -38,10 +37,8 @@ pub enum Request {
 }
 
 /// Both peers stop after this many transfers, even if more arrive meanwhile.
-#[cfg(any(test, feature = "test-support"))]
 pub const DRAIN_LIMIT: usize = 8;
 
-#[cfg(any(test, feature = "test-support"))]
 async fn batch<F: std::future::Future<Output = Result<bool, String>>>(
     mut next: impl FnMut() -> F,
 ) -> Result<usize, String> {
@@ -128,17 +125,19 @@ impl<F: FnMut(&mut Journal) -> Result<(), String>> Local<'_, F> {
         service: Installation<'_>,
         key: Installation<'_>,
     ) -> Result<(Wire, Link), String> {
-        self.answer_for(connection, service, key, Mode::Transfer)
-            .await
+        let wire = self
+            .accept_for(connection, service, key, Mode::Transfer)
+            .await?;
+        self.answer_on(wire, service, key).await
     }
 
-    async fn answer_for(
+    async fn accept_for(
         &self,
         connection: Connection,
         service: Installation<'_>,
         key: Installation<'_>,
         mode: Mode,
-    ) -> Result<(Wire, Link), String> {
+    ) -> Result<Wire, String> {
         if !matches!(service.site, Site::Computer(_))
             || connection.remote_id().as_bytes() != &service.roots.home
             || key.uid != service.uid
@@ -151,7 +150,15 @@ impl<F: FnMut(&mut Journal) -> Result<(), String>> Local<'_, F> {
         {
             return Err("Expected one Alfred installation and its pinned home".into());
         }
-        let mut wire = Wire::open(connection, false, mode).await?;
+        Wire::open(connection, false, mode).await
+    }
+
+    async fn answer_on(
+        &self,
+        mut wire: Wire,
+        service: Installation<'_>,
+        key: Installation<'_>,
+    ) -> Result<(Wire, Link), String> {
         let challenge = wire.proof().await?;
         let (answer, link) = self.access(|roster| {
             let (peer, binding) = wire.evidence()?;
@@ -186,7 +193,6 @@ impl<F: FnMut(&mut Journal) -> Result<(), String>> Local<'_, F> {
 impl<F: FnMut(&mut Journal) -> Result<(), String>> Transfer<'_, F> {
     /// Retryable cleanup after an earlier, committed Off. Remains usable
     /// offline after the installation's private link key has been retired.
-    #[cfg(any(test, feature = "test-support"))]
     pub fn retire_outbox(
         &self,
         uid: u32,
@@ -204,10 +210,9 @@ impl<F: FnMut(&mut Journal) -> Result<(), String>> Transfer<'_, F> {
         .access(|computer| self.path.retire_outbox(self.host, computer))
     }
 
-    /// Native trial only. Like Next, the first stream can start the handoff.
+    /// Like Next, the first stream can start the handoff.
     /// Each subsequent stream proves both peers again and asks the Host for
     /// the next move. Never manufacture a Send or retry a failed stream here.
-    #[cfg(any(test, feature = "test-support"))]
     pub async fn drain(
         &self,
         connection: Connection,
@@ -307,7 +312,6 @@ impl<F: FnMut(&mut Journal) -> Result<(), String>> Transfer<'_, F> {
 
     /// Pair with drain on the same connection. The count includes only
     /// committed transfers. An idle stream never enters the Host.
-    #[cfg(any(test, feature = "test-support"))]
     pub async fn receive_batch(
         &self,
         connection: Connection,

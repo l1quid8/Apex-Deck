@@ -397,6 +397,7 @@ impl Replica<'_> {
             }
             if self.state.conflict.is_none() {
                 let mut state = self.state.clone();
+                self.local.clear_checkpoints()?;
                 state.conflict = Some(Box::new(entry));
                 state.renewal = None;
                 self.save(state)?;
@@ -416,6 +417,9 @@ impl Replica<'_> {
             check.retire();
         }
         state.log.push(entry);
+        if next.stopped {
+            self.local.clear_checkpoints()?;
+        }
         self.sync_local(&next)?;
         self.save(state)?;
         self.history.push(next);
@@ -512,6 +516,9 @@ impl Replica<'_> {
             if self.current_remover(previous).is_ok() {
                 return Ok(());
             }
+        }
+        if matches!(notice.target, Target::Home | Target::Phone) {
+            self.local.clear_checkpoints()?;
         }
         if self.target(self.identity()) == Some(notice.target) {
             self.local.off()?;

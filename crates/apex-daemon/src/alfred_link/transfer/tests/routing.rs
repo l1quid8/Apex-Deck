@@ -34,6 +34,7 @@ enum Case {
     Policy,
     Off,
     Restore,
+    Unsigned,
 }
 
 async fn trial(case: Case) -> Result<(), String> {
@@ -119,8 +120,18 @@ async fn trial(case: Case) -> Result<(), String> {
         );
         sent?;
         received?;
-        let mut worker = status::Computer::new(&src, &pc, &id, service, key, true);
-        let queue = status::Home::open(&dst, &home, 1, "/home", roots, server.secret_key(), true)?;
+        let mut worker =
+            status::Computer::new(&src, &pc, &id, service, key, true).unsigned_fixture();
+        let queue = status::Home::open_with(
+            &dst,
+            &home,
+            1,
+            "/home",
+            roots,
+            server.secret_key(),
+            true,
+            apex_host::one_alfred::status::Admission::UnsignedFixture,
+        )?;
         assert!(step(&queue, &mut worker, &(out, incoming), None)
             .await
             .is_err());
@@ -133,6 +144,30 @@ async fn trial(case: Case) -> Result<(), String> {
         let offers = &[hint];
         assert!(queue.enqueue([2; 16], offers, "another", asked)?.is_none());
         ticket = queue.enqueue(request, offers, THREAD, asked)?.unwrap();
+        if case == Case::Unsigned {
+            // Even under test-support the default queue and worker must
+            // reject historical unsigned work before accepting or reading.
+            let denial =
+                status::Home::open(&dst, &home, 1, "/home", roots, server.secret_key(), false);
+            assert_eq!(
+                denial.err().as_deref(),
+                Some("Missing signed Alfred status request")
+            );
+            drop(worker);
+            let mut strict = status::Computer::new(&src, &pc, &id, service, key, false);
+            let (sent, served) = tokio::join!(
+                queue.exchange(pair.1.clone(), Some(ticket)),
+                strict.handle(pair.0.clone())
+            );
+            assert!(sent.is_err());
+            assert_eq!(
+                served.err().as_deref(),
+                Some("Missing signed Alfred status request")
+            );
+            assert_eq!(strict.status_reads(), 0);
+            assert_eq!(book()["rows"], json!([]));
+            return Ok(());
+        }
         for _ in 0..5 {
             assert!(queue.enqueue(request, &[], THREAD, asked)? == Some(ticket));
         }
@@ -158,8 +193,17 @@ async fn trial(case: Case) -> Result<(), String> {
     let home = home_saved.open(&roots.home);
     let src = temp.reopen("source");
     let dst = temp.reopen("home");
-    let mut worker = status::Computer::new(&src, &pc, &id, service, key, false);
-    let queue = status::Home::open(&dst, &home, 1, "/home", roots, server.secret_key(), false)?;
+    let mut worker = status::Computer::new(&src, &pc, &id, service, key, false).unsigned_fixture();
+    let queue = status::Home::open_with(
+        &dst,
+        &home,
+        1,
+        "/home",
+        roots,
+        server.secret_key(),
+        false,
+        apex_host::one_alfred::status::Admission::UnsignedFixture,
+    )?;
     assert!(queue.pending()? == [ticket]);
     let pair = dial(&client, &server, status::ALPN).await;
     if case == Case::Restore {
@@ -286,4 +330,9 @@ async fn resumed_status_rechecks_budget_and_off_retires_pending_results() -> Res
 #[tokio::test]
 async fn restored_target_cannot_recreate_a_missing_acceptance_on_dispatch() -> Result<(), String> {
     trial(Case::Restore).await
+}
+
+#[tokio::test]
+async fn signed_endpoints_refuse_an_unsigned_ledger_and_wire_request() -> Result<(), String> {
+    trial(Case::Unsigned).await
 }

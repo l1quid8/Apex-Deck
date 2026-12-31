@@ -2,14 +2,19 @@
 use super::*;
 use apex_provenance::alfred_membership::roster::Target;
 
+// WAIT is the budget for one network operation. This scenario also
+// performs a handoff, durable queue writes, a lost receipt, restart,
+// several batches, and revocation. Keep the wire deadlines unchanged.
+const SCENARIO_WAIT: std::time::Duration = WAIT.saturating_mul(6);
+
 #[tokio::test]
 async fn offline_batch_recovers_a_lost_receipt_stops_at_the_cap_and_finishes_idle() {
-    timeout(WAIT, offline(false)).await.unwrap();
+    timeout(SCENARIO_WAIT, offline(false)).await.unwrap();
 }
 
 #[tokio::test]
 async fn removal_interrupts_the_second_stream_and_survives_reopen() {
-    timeout(WAIT, offline(true)).await.unwrap();
+    timeout(SCENARIO_WAIT, offline(true)).await.unwrap();
 }
 
 async fn offline(remove: bool) {

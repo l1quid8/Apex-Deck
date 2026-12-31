@@ -256,7 +256,7 @@ impl<'a> Scope<'a> {
                 return Err("This Alfred link has been switched off".into());
             }
         } else {
-            for name in [LEDGER, ROSTER] {
+            for name in [LEDGER, ROSTER, CHECKPOINTS] {
                 if journal
                     .documents
                     .contains_key(&document_key(self.uid, self.folder, name)?)
