@@ -387,6 +387,7 @@ impl Replica<'_> {
         let mut state = self.state.clone();
         state.renewal = None;
         state.clock_floor = state.clock_floor.max(entry.issued);
+        state.observed_ms = state.observed_ms.max(now);
         state.pending.retain(|r| next.contains(r.target));
         state.log.push(entry);
         self.sync_local(&next)?;

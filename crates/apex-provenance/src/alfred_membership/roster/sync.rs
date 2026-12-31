@@ -18,6 +18,13 @@ pub struct Receipt {
 }
 
 impl Replica<'_> {
+    /// Find a common ancestor after a gap or fork, including the pinned root.
+    pub fn head_at(&self, revision: u64) -> Option<Head> {
+        self.history
+            .get(usize::try_from(revision).ok()?)
+            .map(|v| v.head)
+    }
+
     /// On reconnect, fetch one successor at a time. Unknown parents require
     /// replay from a common ancestor, never installation of an opaque snapshot.
     pub fn successor(&self, after: Head) -> Result<Option<&Commit>, String> {
@@ -27,6 +34,16 @@ impl Replica<'_> {
 
     pub fn removals(&self) -> &[Removal] {
         &self.state.pending
+    }
+
+    /// Regenerate a lost receipt after restart, even after another revision
+    /// has arrived. Only return departures from the verified history.
+    pub fn removal_history(&self) -> impl Iterator<Item = (Head, Target)> + '_ {
+        self.state
+            .log
+            .iter()
+            .zip(self.history.iter().skip(1))
+            .filter_map(|(entry, view)| entry.removed().map(|target| (view.head, target)))
     }
 
     /// Unpublished local Off survives even if it raced a signed join.
@@ -119,6 +136,7 @@ impl Replica<'_> {
         let by = self.identity();
         ensure_key(by, key)?;
         if self.site == Site::Home
+            || now < self.state.observed_ms
             || issued < self.state.clock_floor
             || issued > now
             || now - issued >= FRESH_MS
@@ -148,7 +166,11 @@ impl Replica<'_> {
     pub fn renew(&mut self, renewal: Renewal, now: u64) -> Result<(), String> {
         self.participating()?;
         let issued = renewal.issued;
-        if issued < self.state.clock_floor || issued > now || now - issued >= FRESH_MS {
+        if now < self.state.observed_ms
+            || issued < self.state.clock_floor
+            || issued > now
+            || now - issued >= FRESH_MS
+        {
             return Err("Stale Alfred renewal".into());
         }
         self.check_renewal(&renewal)?;
@@ -162,6 +184,7 @@ impl Replica<'_> {
         }
         let mut state = self.state.clone();
         state.clock_floor = issued;
+        state.observed_ms = now;
         state.renewal = Some(renewal);
         self.save(state)
     }
@@ -179,10 +202,11 @@ impl Replica<'_> {
             .issued
             .checked_add(FRESH_MS)
             .ok_or("Invalid Alfred renewal time")?;
-        if now < self.state.clock_floor || now >= until {
+        if now < self.state.observed_ms || now < self.state.clock_floor || now >= until {
             let mut state = self.state.clone();
             state.renewal = None;
-            state.clock_floor = until;
+            state.clock_floor = renewal.issued + 1;
+            state.observed_ms = state.observed_ms.max(now);
             self.save(state)?;
             return Ok(None);
         }

@@ -148,7 +148,11 @@ struct State {
     receipts: Vec<Receipt>,
     renewal: Option<Renewal>,
     conflict: Option<Box<Commit>>,
+    // Minimum acceptable issue time and latest locally observed transition
+    // are separate. Network delay can put a valid issue before the latter.
     clock_floor: u64,
+    #[serde(default)]
+    observed_ms: u64,
 }
 
 pub struct Replica<'a> {
@@ -195,6 +199,7 @@ impl Journal {
                     renewal: None,
                     conflict: None,
                     clock_floor: 0,
+                    observed_ms: 0,
                 },
             ),
         };

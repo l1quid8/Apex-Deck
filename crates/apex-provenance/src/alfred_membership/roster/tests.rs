@@ -290,12 +290,17 @@ fn off_before_join_delivery_stays_off_and_requires_each_recipients_own_receipt()
         phone.open().awaiting(removal).unwrap(),
         BTreeSet::from([pc.device().service])
     );
-    phone.open().record_receipt(pc.receipt(removal)).unwrap();
-    assert!(phone.open().awaiting(removal).unwrap().is_empty());
+    let _lost = pc.receipt(removal);
     assert_eq!(pc.open().apply(committed, NOW).unwrap(), Applied::Duplicate);
     assert!(pc.open().begin(NOW).is_err());
     pc.rotate_link();
     pc.enroll(&mut phone);
+    pc.restart();
+    let (earlier, removed) = pc.open().removal_history().next().unwrap();
+    assert_eq!(removed, target);
+    assert_ne!(earlier, pc.open().head());
+    phone.open().record_receipt(pc.receipt(earlier)).unwrap();
+    assert!(phone.open().awaiting(removal).unwrap().is_empty());
     pc.open().observe(notice).unwrap();
     assert_eq!(pc.open().apply(entry, NOW).unwrap(), Applied::Duplicate);
     renew(&mut phone, &mut home, &mut [&mut mac, &mut pc]);
@@ -371,7 +376,15 @@ fn wrong_signatures_expired_changes_missing_parent_and_forks_fail_closed() {
         .apply(serde_json::from_value(fake).unwrap(), NOW)
         .is_err());
     assert!(home.open().pins_for(pc.device()).is_ok());
-    assert_eq!(home.open().apply(fork, NOW).unwrap(), Applied::Conflict);
+    home.restart();
+    pc.restart();
+    assert!(pc.open().successor(home.open().head()).is_err());
+    let root = home.open().head_at(0).unwrap();
+    let alternate = pc.open().successor(root).unwrap().unwrap().clone();
+    assert_eq!(
+        home.open().apply(alternate, NOW).unwrap(),
+        Applied::Conflict
+    );
     home.restart();
     assert!(home.open().pins_for(pc.device()).is_err());
     assert_eq!(home.open().current_until(NOW).unwrap(), None);
@@ -621,4 +634,25 @@ fn older_pending_notices_survive_removal_of_the_signer_without_granting_new_auth
     phone.leave(replacement);
     home.catch_up(&mut phone);
     assert!(home.open().removals().is_empty());
+}
+
+#[test]
+fn delayed_renewal_uses_its_own_deadline_and_the_last_observed_expiry_time() {
+    let hour = 3_600_000;
+    for (issue, wake, receive, accepted) in [(23, 25, 25, true), (25, 80, 30, false)] {
+        let (mut phone, mut home, mut mac, _) = setup();
+        mac.enroll(&mut phone);
+        renew(&mut phone, &mut home, &mut [&mut mac]);
+        let issued = NOW + issue * hour;
+        let proof = Renewal {
+            issued,
+            signatures: vec![phone.attest(issued).unwrap(), mac.attest(issued).unwrap()],
+        };
+        assert_eq!(home.open().current_until(NOW + wake * hour).unwrap(), None);
+        home.restart();
+        assert_eq!(
+            home.open().renew(proof, NOW + receive * hour).is_ok(),
+            accepted
+        );
+    }
 }
