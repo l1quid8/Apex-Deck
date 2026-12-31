@@ -177,6 +177,22 @@ impl Host {
         request: TurnRequest,
         roots: Vec<PathBuf>,
     ) -> Result<ReasonOut, String> {
+        // This also fences admin follow-ups, briefs and status reports which
+        // may have been prepared before the handoff was saved.
+        {
+            let _held = crate::personal::authority_guard(self.store().folder());
+            let current = self.store().personal()?.ok_or("Missing personal assistant")?;
+            let owner = current.assistants.iter().find(|a| a.id == assistant_id).ok_or("Missing personal assistant")?;
+            if crate::one_alfred::handoff::quiet(owner) {
+                return Err("Alfred is moving to his home".into());
+            }
+            crate::one_alfred::handoff::check_privacy(owner)?;
+            if crate::one_alfred::handoff::has_history(owner) {
+                if let Some(why) = super::endpoint_refusal(owner, profile) {
+                    return Err(why);
+                }
+            }
+        }
         let started = Instant::now();
         let result = (tools.reason)(profile.clone(), request, roots).await;
         if let Some(key) = profile_key(profile) {

@@ -3,6 +3,8 @@ use crate::{new_key, Change};
 use challenge::PendingMatch;
 use serde::de::DeserializeOwned;
 
+mod reads;
+
 const NOW: u64 = 1_800_000_000_000;
 const FOLDER: &str = "/synthetic";
 const BINDING: Key = [11; 32];

@@ -378,6 +378,7 @@ fn dropped_notice(items: &[&str], why: DropReason) -> String {
 }
 
 fn reply_stopped(assistant:&PersonalAssistant,event_id:&str)->bool {
+    if !crate::one_alfred::handoff::may_finish(assistant) { return true; }
     let stop=format!("reply-stop:{event_id}");
     assistant.events.iter().any(|event|matches!(&event.source,EventSource::Internal {what} if what==&stop))
 }
@@ -879,7 +880,10 @@ impl Host {
                     if adopted || self.sync_alfred_projects(assistant) == Ok(true) { assistant.revision += 1; }
                 }
                 let mut events = Vec::new();
-                let mut order=assistant.events.iter().enumerate().filter(|(_,e)|e.state==EventState::Received).map(|(i,_)|i).collect::<Vec<_>>();
+                let quiet = crate::one_alfred::handoff::quiet(assistant);
+                let mut order=assistant.events.iter().enumerate()
+                    .filter(|(_,e)|e.state==EventState::Received && !(quiet && matches!(e.source,EventSource::Human {..}|EventSource::Internal {..})))
+                    .map(|(i,_)|i).collect::<Vec<_>>();
                 // Controls remain first. Within reply work, consume completed
                 // durable responses before admitting another provider call.
                 order.sort_by_key(|i| {
@@ -1297,6 +1301,7 @@ impl Host {
 
     fn admit_model_call_with_primary(&self,id:&str,event_id:&str,profile:&ParticipantConfig,hold:bool,primary:Option<(u64,u64)>)->Result<bool,String> {
         self.change_assistant(id,|a| {
+            if crate::one_alfred::handoff::quiet(a) {return Ok(false);}
             if primary.is_some_and(|(rev,_)|a.revision!=rev || a.paused || a.profile.as_ref()!=Some(profile) || reply_stopped(a,event_id)) {return Ok(false);}
             let Some(event)=a.events.iter().find(|e|e.id==event_id&&e.state==EventState::Processing).cloned() else {return Ok(false)};
             if a.paused && long_work::owner(&event.source).is_some() {
@@ -1492,7 +1497,7 @@ impl Host {
     #[allow(clippy::too_many_arguments)]
     fn commit_reply(self: &Arc<Self>, tools: &WorkerTools, assistant_id: &str, event_id: &str, asked: &str, mut reply: ModelReply, cost: CostEntry, seen: context::Seen, screen: bool, details: reply_details::CompletedReply<'_>) -> Result<(), String> {
         let initial=self.personal_get(assistant_id)?;
-        if !initial.events.iter().any(|e|e.id==event_id && e.state==EventState::Processing) {return Ok(());}
+        if !crate::one_alfred::handoff::may_finish(&initial) || !initial.events.iter().any(|e|e.id==event_id && e.state==EventState::Processing) {return Ok(());}
         let mut next_steps = details.next_steps;
         let read_outside = details.read_outside;
         let mut dropped = details.dropped;

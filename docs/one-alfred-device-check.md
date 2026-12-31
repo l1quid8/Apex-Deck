@@ -54,6 +54,20 @@ The staged backend has three roles. The main phone orders changes, the home rela
 
 The protected journal owns both the local decision and the replicated history. Commit the entire journal change before sending any answer, including a conflict or a clock invalidation. Retry a failed transmission from the last verified revision. Never replace the journal with a peer's snapshot. The current bounds are 32 active computers and 128 join or withdrawal slots per list. Reaching the limit blocks additions and leaves removal available.
 
+## Native integration under test
+
+The native session driver owns one authenticated connection per comparison. The ten-second transport deadline starts when a frame begins. A person has the rest of the ten-minute check to decide. A lost confirmation can be delivered on a new connection using the original pins and a reopened journal. The native caller still needs to supply the installed signers and dismiss the exact prompt on disconnect.
+
+The iOS identity uses a device-only, unlocked Keychain item with a protected installation pin. Android 9 or newer uses a device-unlocked Keystore wrapping key and a private record outside backups. A failed creation can leave a reservation. The client must stop for recovery in that case. Neither phone has a general signing bridge or an automatic replacement path.
+
+The headless home check requires matching pinned and authenticated SSH host fingerprints, the current SSH session binding, a previously pinned Deck identity, trusted Linux epoch, current phone pairing and the phone’s signed decision. A second sign-in cannot replace a saved agreement. A lost confirmation uses the original receipt. No SSH adapter currently supplies these values. It must hold the verified session and drop the pending check on disconnect.
+
+The separate read protocol binds a proof to the live connection. It checks the current list and renewal immediately before each chat message, live text chunk and in-app request alert. It does not grant access to a push address or ordinary Deck traffic. Production delivery and subscription handling remain disconnected.
+
+The staged Host handoff saves a local pause before sealing an immutable copy. New messages remain queued. The destination commits a reference only after checking the count, digest and model restrictions. The archive stores quoted history separately from events and approvals. An interrupted reply with attempted effects cannot become an automatic retry. A lost receipt keeps the old assistant quiet through restart. The current archive is limited to 8 MiB, with no truncation. Live incremental copying, forwarding queued messages, signed cross-host receipts and reactivation following removal still need integration.
+
+The staged job planner uses machine ownership, capability and availability. A target rechecks local policy before starting, durably remembers an early stop and treats a started job without a result as unknown after restart. The planner and receipt store have no production worker, command or account adapter.
+
 ## What must precede activation
 
 - Obtain installed service and native phone identities independently of the screen presenting a number. Wire the native signing paths to the exact displayed action. Authenticate a server separately. An unsigned renderer, a developer preview and an old phone grant must never become a signer.
@@ -67,4 +81,5 @@ The protected journal owns both the local decision and the replicated history. C
 - `cargo test --locked -p apex-provenance --lib alfred_membership` exercises both sides of the check, lost saves, stale decisions, cancellation, independent replicas and removal.
 - On macOS and Linux, `cargo test --locked -p apex-provenance --bin apex-provenance alfred_` checks private key isolation and reopens the service journal after a lost confirmation reply and again after offline Off.
 - `cargo test --locked -p apex-daemon --lib --features remote alfred_link` uses three local iroh endpoints with relays disabled. It exercises number comparison, lost join delivery, catch-up through the home, link renewal, reconnect, Off and receipt delivery.
-- `node --experimental-strip-types --test tests/alfred-device-match.test.mjs tests/pair-sheet-component.test.mjs tests/phone-pairing-sheet.test.mjs` checks the matching controls and existing pairing sheets.
+- `cargo test --locked -p apex-host --lib one_alfred` covers chat handoff, memory, privacy, job routing and restart behavior with disposable data.
+- `node --experimental-strip-types --test tests/alfred-enrollment-identity.test.mjs tests/alfred-device-match.test.mjs tests/pair-sheet-component.test.mjs tests/phone-pairing-sheet.test.mjs` checks the matching controls and existing pairing sheets.

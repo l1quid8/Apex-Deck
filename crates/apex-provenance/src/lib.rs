@@ -814,6 +814,7 @@ fn document_key(uid: u32, data_dir: &str, name: &str) -> Result<String, String> 
         || !matches!(
             name,
             "personal-assistants.json"
+                | "alfred-history-v1.json"
                 | alfred_membership::LEDGER
                 | alfred_membership::ROSTER
                 | alfred_membership::INSTALLATION

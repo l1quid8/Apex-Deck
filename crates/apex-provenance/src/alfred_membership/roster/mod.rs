@@ -11,6 +11,7 @@ use crate::sign;
 use ring::signature::{Ed25519KeyPair, KeyPair};
 use std::collections::BTreeMap;
 
+pub mod access;
 mod changes;
 pub mod enrollment;
 mod link;
@@ -89,6 +90,12 @@ fn ensure_key(expected: Key, key: &Ed25519KeyPair) -> Result<(), String> {
 }
 
 impl Roots {
+    /// Check independent phone signing, transport and home identities before
+    /// using the pins for a native sign-in or opening a replica.
+    pub fn validate(self) -> Result<(), String> {
+        self.empty().map(|_| ())
+    }
+
     fn empty(self) -> Result<View, String> {
         let keys = BTreeSet::from([self.phone, self.phone_endpoint, self.home]);
         if keys.len() != 3 || keys.contains(&[0; 32]) || self.alfred == [0; 16] {

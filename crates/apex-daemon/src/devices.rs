@@ -183,6 +183,32 @@ impl Devices {
         registry.devices.iter().find(|d| d.endpoint_id == id).cloned()
     }
 
+    /// Keep a VPS enrollment check and its durable decision within the same
+    /// device revision. The callback must not re-enter this registry.
+    #[cfg(feature = "remote")]
+    pub(crate) fn with_trusted_pairing<T>(
+        &self,
+        id: &str,
+        use_current: impl FnOnce(&Path, &str, u64) -> Result<T, String>,
+    ) -> Result<T, String> {
+        let state = self.state.lock().map_err(|_| "Device list unavailable")?;
+        let registry = state.as_ref().map_err(Clone::clone)?;
+        let device = registry.devices.iter().find(|d| d.endpoint_id == id)
+            .filter(|_| !registry.is_revoked(id)).ok_or("Expected a current paired device")?;
+        // The daemon owns the data lock and is the sole registry writer.
+        // Refuse a stale handle after a restore or a second registry's revoke.
+        let saved = read(&self.path)?;
+        if saved.is_revoked(id) || saved.revision(id) != registry.revision(id)
+            || saved.devices.iter().find(|d| d.endpoint_id == id) != Some(device)
+        {
+            return Err("The saved device pairing changed".into());
+        }
+        let data = self.path.parent().ok_or("Missing host directory")?;
+        crate::trust_host::check_device_epoch(data, device)?;
+        let epoch = device.confined_epoch.as_deref().ok_or("Missing pairing epoch")?;
+        use_current(data, epoch, registry.revision(id))
+    }
+
     /// Everything, for `devices_list`.
     pub fn list(&self) -> Result<Registry, String> {
         self.state.lock().unwrap().clone()
