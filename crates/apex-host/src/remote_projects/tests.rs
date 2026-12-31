@@ -416,7 +416,10 @@ async fn checked_status_shows_one_legacy_question_as_outside_evidence_only() {
     f.invoke("phone", status).await.unwrap();
     let saved = f.saved();
     assert_eq!(saved.remote_projects, before.remote_projects);
-    assert_eq!(saved.messages.len(), before.messages.len() + 2);
+    assert_eq!(saved.messages.len(), before.messages.len() + 3);
+    let brief = &saved.messages[saved.messages.len() - 2];
+    assert_eq!(brief.card, Some(crate::alfred::home::Card::Brief));
+    assert!(brief.text.contains("1 project question") && !brief.text.contains("Blue"), "{}", brief.text);
     let last = saved.messages.last().unwrap();
     assert_eq!(last.outside, Some(OutsideSource::Report));
     assert!(last.text.contains("“Tell Design”"));

@@ -245,14 +245,14 @@ test('same-name routing, under <project>, isolated-task Status update read-only,
   const execThreadId = job.executionThreadId;
   assert.ok(execThreadId);
 
-  // Bug 1 check: "Status update?" calls app.thread.read on the isolated task thread and succeeds!
+  // Bug 1 check: asking how that thread is going calls app.thread.read on the isolated task thread and succeeds!
   let readToolPrompt = '';
   queue.push({ appCall: { tool: 'app.thread.read', args: { id: execThreadId } } });
   queue.push(prompt => {
     readToolPrompt = prompt;
     return { reply: 'Opussy committed 1086799cd on fix/apex-agent-all-providers.' };
   });
-  a = await waitDone('p5-13', 'Status update?');
+  a = await waitDone('p5-13', 'What is the status of that thread?');
   assert.match(readToolPrompt, /Committed 1086799cd/);
   assert.doesNotMatch(readToolPrompt, /Assign this project to the assistant/i);
   assert.match(lastReply(a), /1086799cd/);

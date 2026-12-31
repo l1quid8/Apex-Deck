@@ -275,6 +275,11 @@ pub(crate) fn chat_actions(a: &PersonalAssistant, at: u64) -> ChatActions {
     out
 }
 
+/// He has work of his own in this conversation that could still be stopped.
+pub(crate) fn has_work(a: &PersonalAssistant) -> bool {
+    !work(a).is_empty()
+}
+
 fn project_note(a: &PersonalAssistant) -> Option<&'static str> {
     use crate::remote_projects::State;
     if a.privacy.local_only {
@@ -426,6 +431,8 @@ impl Host {
         }
         let action = intent(&input.text).ok_or("Please answer the current question directly.")?;
         let prefix = format!("chat-reply:{}:", fingerprint(&input));
+        let whats_running = input.target == ChatReplyTarget::Review && action == Intent::Review { work: true, index: None };
+        let mut brief = if whats_running { self.asked_brief(&input.assistant_id) } else { None };
         let (event_id, duplicate, stop) = self.change_assistant(&input.assistant_id, |a| {
             if a.host_id != input.expected_host_id || self.local_host_id()? != input.expected_host_id {
                 return Err("Reconnect to the original conversation before replying.".into());
@@ -555,7 +562,13 @@ impl Host {
                     _ => return Err(CHANGED.into()),
                 }
             };
-            let id = record_chat_turn(a, &input.request_id, format!("{prefix}{state}"), &input.text, words, at);
+            // The brief already says nothing is running, unless there is something to add.
+            let alone = state == "empty" && project_note(a).is_none();
+            let marker = format!("{prefix}{state}");
+            let id = match brief.take().filter(|b| alone || !b.empty) {
+                Some(brief) => record_brief_turn(a, &input.request_id, marker, &input.text, brief, (!alone).then_some(words), at),
+                None => record_chat_turn(a, &input.request_id, marker, &input.text, words, at),
+            };
             if state == PROJECT_QUESTION {
                 a.messages.last_mut().ok_or(CHANGED)?.outside = Some(OutsideSource::Report);
             }
