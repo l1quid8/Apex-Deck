@@ -3909,6 +3909,9 @@ export function App() {
               try { paneBackend = backendFor(pane); } catch (error) { destinationError = String(error); }
               // The thread's own goal or loop pill already says this in the same header.
               const runnerNews = runnerAsk(openRunners[pane.id] ?? null)?.short;
+              // A watcher replaces the previous "New reply" flag, never a question or failure.
+              const flag = attention[pane.id];
+              const watching = status === "working" && threadStatus[pane.id]?.watching?.length;
               return (
                 <section
                   key={pane.id}
@@ -3933,7 +3936,7 @@ export function App() {
                     if (pane.unread && !(pane as Pane & { assistantTaskId?: string }).assistantTaskId) setPanes(list => setUnread(list, pane.id, false));
                   }}
                 >
-                  <PaneHead pane={pane} workspace={workspace} status={status} attention={attention[pane.id]?.note === runnerNews || (status === "working" && !attention[pane.id]?.blocking) ? undefined : attention[pane.id]}
+                  <PaneHead pane={pane} workspace={workspace} status={status} attention={flag?.note === runnerNews || (watching && flag?.kind === "done") ? undefined : flag}
                     route={routeFor(pane.id)}
                     statusText={pane.kind === "chat" ? threadStatus[pane.id]?.text ?? "" : pane.kind === "preview" ? previewStatus[pane.id] ?? "" : status === "working" ? workingFor(runStart.current.get(pane.id) ?? Date.now(), Date.now()) : stateWord(runs[pane.id], false)}
                     server={servers[pane.id]} host={paneBackend?.host ?? null} maximized={maximized === pane.id}

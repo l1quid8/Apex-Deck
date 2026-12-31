@@ -751,16 +751,20 @@ export function ChatPane({ onRunner, onRunnerStarted, tagThreads, onTagThread, m
   const [bgHostOffset, setBgHostOffset] = useState(0);
   const bgRevision = useRef(0);
   const bgCommandsRef = useRef(bgCommands);
-  bgCommandsRef.current = bgCommands;
+  // The idle event can arrive in the same batch, before React renders the command.
+  const updateBgCommands = (commands: BackgroundCommand[]) => {
+    bgCommandsRef.current = commands;
+    setBgCommands(commands);
+  };
   useEffect(() => {
-    setBgCommands([]);
+    updateBgCommands([]);
     if (profileMode || !backend.onRoomBackgroundCommandsChanged) return;
     let alive = true;
     let off: (() => void) | undefined;
     void backend.onRoomBackgroundCommandsChanged((room, commands, hostNow) => {
       if (!alive || room !== pane.id) return;
       bgRevision.current++;
-      setBgCommands(commands);
+      updateBgCommands(commands);
       if (typeof hostNow === "number") setBgHostOffset(hostNow - Date.now());
     }).then((stop) => { if (alive) off = stop; else stop(); }).catch(() => {});
     return () => { alive = false; off?.(); };
@@ -1666,7 +1670,7 @@ export function ChatPane({ onRunner, onRunnerStarted, tagThreads, onTagThread, m
         setRunner(state.runner ?? null);
         // Watcher events travel separately from the room recovery buffer.
         if (state.watcherRevision === bgRevision.current) {
-          setBgCommands(state.backgroundCommands ?? []);
+          updateBgCommands(state.backgroundCommands ?? []);
           if (typeof state.hostNow === "number") setBgHostOffset(state.hostNow - Date.now());
         }
         setMountHistory(state.mounts ?? []);

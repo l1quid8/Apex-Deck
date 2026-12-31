@@ -35,7 +35,7 @@ test('a Next button drawn for one machine\'s chat sends nothing once another mac
   const oldRoom={id:'a',hostId:'A',asks:{questions:[],offer:{by:'bot',steps:[step],pending:false}},participants:[{id:'bot',display_name:'Bot'}]};
   const env={room:oldRoom,roomRef:{current:oldRoom},openPane:{id:'b',hostId:'B',workspaceId:'chats:B'},openWorkspace:{id:'chats:B'},openHostId:'B',openLink:{id:'B',status:'online'},openPath:'',openChat:{id:'b',hostId:'B',bots:[{id:'bot',name:'Bot'}]},viewingPending:false,
   cardSession:'machine-b-session',phoneHost:()=>host,toLink:s=>s.kind==='connected'?'online':'offline',isChatSpace:s=>s.startsWith('chats:'),threadKey,createRoomRecovery,createRoomTotalsRefresh,representedRoomEvent,createStepsIndexLoader,
-  questionLink: null,
+  questionLink: null, bgWatchers: { current: new Map() },
   loadedSteps:{current:new Map()},refreshSteps:{current:()=>{}},catalogRef:{current:{hosts:{}}},delivery,
   setRoom:next=>{env.room=typeof next==='function'?next(env.room):next;env.roomRef.current=env.room},
   setNotice:n=>notices.push(n),words:String,useEffect:cb=>cb(),chatGate:null,
@@ -52,6 +52,7 @@ test('a Next button drawn for one machine\'s chat sends nothing once another mac
   const h=new Function('env',`with(env){${compiled};return {sendStep}}`)(env);
   await new Promise(r=>setTimeout(r,0));
   // Fixed: the other machine's room goes the moment B starts loading, so its form can't show.
+  assert.deepEqual(calls.filter(c=>c.cmd==='screen room_state'),[{cmd:'screen room_state',id:'b'}]);
   assert.equal(env.room,null,'B load clears the A room while room_state is pending');
   assert.equal(formView(env.room?.asks).kind,'none');
   // A Next button drawn for A before the switch, pressed after it, sends nothing anywhere.
