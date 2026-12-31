@@ -89,7 +89,7 @@ import { ThreadDetails, type DetailsHost } from "./ThreadDetails";
 import type { Backend, KeyState, ProviderConnection } from "./backend";
 import { DEFAULT_LANDING_TEXTURE, keyNameFor, type LandingTextureSettings } from "./settings";
 import { LandingTexture } from "./landing/LandingTexture";
-import { DEEPSEEK_BASE_URL, providerEnabled, providerForConfig } from "./providers";
+import { DEEPSEEK_BASE_URL, providerEnabled, providerForConfig, savedAgentOn } from "./providers";
 import { registerRoom, startHub } from "./hub";
 import { rememberModel, rememberedModels } from "./modelMemory";
 import { AGENT_EFFORTS, AGENT_MODELS, API_EFFORTS, apiModelGroups, defaultEffortFor, effortLabel, effortsFor, findModel, modelGroups } from "./models";
@@ -939,6 +939,8 @@ export function ChatPane({ onRunner, onRunnerStarted, tagThreads, onTagThread, m
   const [pickedAgents, setPickedAgents] = useState<Set<string>>(new Set());
   /** Whether the quick add editor is open and counts as one more new bot. */
   const [editorOpen, setEditorOpen] = useState(false);
+  /** Goes up each time an agent is opened to change. */
+  const [editOpened, setEditOpened] = useState(0);
   /** Remount the persona writer when switching drafts, cancelling late answers. */
   const [quickPersonaId, setQuickPersonaId] = useState(0);
   useEffect(() => {
@@ -1265,13 +1267,13 @@ export function ChatPane({ onRunner, onRunnerStarted, tagThreads, onTagThread, m
   const pendingLow = useRef(new Map<string, number>());
 
   const availableProfiles = !remoteWorker
-    ? profiles.filter((p) => !originalAgent(pane, p.id) && providerEnabled(providerForConfig(p), disabledProviders))
+    ? profiles.filter((p) => !originalAgent(pane, p.id) && savedAgentOn(p, disabledProviders, byProvider))
     : ownerProfiles === undefined
       ? []
       : filterRemoteWorkerProfiles(
         profiles,
         ownerProfiles,
-        (p) => providerEnabled(providerForConfig(p), disabledProviders),
+        (p) => savedAgentOn(p, disabledProviders, byProvider),
         (p) => !originalAgent(pane, p.id) && !teammateBlock(pane, p),
       );
   const noAddChoices = !remoteWorker && !canAdd && availableProfiles.length === 0;
@@ -2016,6 +2018,7 @@ export function ChatPane({ onRunner, onRunnerStarted, tagThreads, onTagThread, m
     listing.current++;
     setApiModels([]);
     setModelNote("");
+    setEditOpened((n) => n + 1);
     setEditing(config.id);
     setAdding(true);
   };
@@ -3590,9 +3593,9 @@ export function ChatPane({ onRunner, onRunnerStarted, tagThreads, onTagThread, m
     providerOf(apiProviders.list ?? [], { kind: "open_ai_compatible", base_url: d.baseUrl, model: "", api_key_env: d.keyEnv || null });
   const draftProvider = byProvider && preset.api ? providerFor(draft) : undefined;
   /** The provider being added or given its key, over the form. */
-  const [providerDialog, setProviderDialog] = useState<ProviderConnection | "new" | null>(null);
+  const [providerDialog, setProviderDialog] = useState<{ on: Backend; item?: ProviderConnection } | null>(null);
   const pickProvider = (item: ProviderConnection) => {
-    if (lacksKey(item)) return setProviderDialog(item);
+    if (lacksKey(item)) return setProviderDialog({ on: backend, item });
     setDraft((d) => ({ ...emptyDraft("api"), appearance: d.appearance, name: d.name, persona: d.persona, voice: d.voice, access: d.access, baseUrl: item.baseUrl, keyEnv: item.keyName ?? "" }));
     setFormError("");
   };
@@ -3609,9 +3612,9 @@ export function ChatPane({ onRunner, onRunnerStarted, tagThreads, onTagThread, m
       (error: unknown) => { if (current) setModelNote(`Could not list models. ${error instanceof Error ? error.message : String(error)}`); },
     );
     return () => { current = false; };
-    // The source names everything the list depends on.
+    // The source names everything the list depends on, and opening another agent clears it.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [backend, modelSource]);
+  }, [backend, modelSource, editOpened]);
 
   /** List what the draft's provider offers, with the draft's own key and no other. */
   const loadModels = async (from: Draft) => {
@@ -3982,7 +3985,7 @@ export function ChatPane({ onRunner, onRunnerStarted, tagThreads, onTagThread, m
             <ProviderGrid
               value={byProvider && preset.api ? draftProvider ? `provider:${draftProvider.id}` : draft.baseUrl ? "own" : "" : draft.preset}
               onPick={(key) => { const item = apiProviders.list?.find((p) => key === `provider:${p.id}`); if (item) pickProvider(item); else if (key !== "own") choosePreset(key as PresetKey); }}
-              onAdd={byProvider ? () => setProviderDialog("new") : undefined}
+              onAdd={byProvider ? () => setProviderDialog({ on: backend }) : undefined}
               others={byProvider ? [
                 ...(apiProviders.list ?? []).map((item) => ({ key: `provider:${item.id}`, label: item.name, logo: providerLogoFor(item.baseUrl) ?? "api", hint: lacksKey(item) ? "Needs a key" : providerHost(item.baseUrl), warn: lacksKey(item), installed: true, enabled: true })),
                 ...(preset.api && draft.baseUrl && apiProviders.list && !draftProvider ? [{ key: "own", label: providerHost(draft.baseUrl) || draft.baseUrl, logo: providerLogoFor(draft.baseUrl) ?? "api", hint: "Only this agent", installed: true, enabled: true }] : []),
@@ -4130,7 +4133,7 @@ export function ChatPane({ onRunner, onRunnerStarted, tagThreads, onTagThread, m
             key={`persona:${editing ?? "new"}`}
             writers={personaWriters(
               PRESETS.flatMap((p) => p.agent ? [{ key: p.key, label: p.label.replace(/ \(.*\)$/, ""), tool: p.agent.tool, installed: installed(p) }] : []),
-              profiles, disabledProviders)}
+              profiles, disabledProviders, byProvider)}
             preset={draft.preset}
             taken={[...new Set([...profiles, ...participants].filter((p) => p.id !== editing).map((p) => p.display_name))]}
             form={{ name: draft.name, persona: draft.persona }}
@@ -4445,7 +4448,7 @@ export function ChatPane({ onRunner, onRunnerStarted, tagThreads, onTagThread, m
         key={`quick-persona:${quickPersonaId}`}
         writers={personaWriters(
           PRESETS.flatMap((p) => p.agent ? [{ key: p.key, label: p.label.replace(/ \(.*\)$/, ""), tool: p.agent.tool, installed: installed(p) }] : []),
-          profiles, disabledProviders)}
+          profiles, disabledProviders, byProvider)}
         preset={draft.preset}
         taken={[...new Set([...profiles.map((p) => p.display_name), ...participants.map((p) => p.display_name), ...queuedBots.map((d) => d.name)])]}
         form={{ name: draft.name, persona: draft.persona }}
@@ -4729,7 +4732,7 @@ export function ChatPane({ onRunner, onRunnerStarted, tagThreads, onTagThread, m
   ];
   return (
     <div ref={root} data-bot-chip-style={chipParts.style ?? "classic"} className={`chat ${profileMode ? "" : `thread-chat${landing ? " thread-landing" : ""}`}`}>
-      {providerDialog && <ProviderDialog backend={backend} provider={providerDialog === "new" ? undefined : providerDialog} onSaved={(item) => { if (!lacksKey(item)) pickProvider(item); }} onClose={() => { setProviderDialog(null); apiProviders.reload(); }} />}
+      {providerDialog && <ProviderDialog backend={providerDialog.on} provider={providerDialog.item} onSaved={(item) => { if (providerDialog.on === backend && !lacksKey(item)) pickProvider(item); }} onClose={() => { setProviderDialog(null); apiProviders.reload(); }} />}
       {!profileMode && <ConnectionBanner backend={backend} />}
       {!profileMode && <LegacyImportPanel backend={backend} />}
       {!profileMode && legacy && <div className="legacy-room-marker"><LegacyBadge scope="room" /></div>}

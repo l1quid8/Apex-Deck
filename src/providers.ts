@@ -31,3 +31,9 @@ export function providerForConfig(config: ParticipantConfig): string {
   try { host = new URL(url).hostname.toLowerCase(); } catch { /* not a URL */ }
   return host === "api.deepseek.com" ? "deepseek" : "api";
 }
+
+/** Whether a saved agent can be offered. A machine that keeps API providers has no switch for them,
+ *  so one turned off before it did can't hide its agents for good. */
+export function savedAgentOn(config: ParticipantConfig, disabled: readonly string[], keepsApis = false): boolean {
+  return (keepsApis && config.backend.kind === "open_ai_compatible") || providerEnabled(providerForConfig(config), disabled);
+}

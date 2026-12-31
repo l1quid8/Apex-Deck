@@ -4,7 +4,8 @@ import type { ParticipantConfig, ModelChoice, Workspace } from './types';
 import type { PersonalLane, PersonalWorkspaceConfigure, PersonalAssistantRecord } from './personalAssistant';
 import { assistantAppearance, createAssistantAppearance, projectIdentityKey, tryProjectIdentityKey, type AssistantProjectBinding, type AssistantRef } from './assistantIdentity';
 import { dirtyFields, runtimeProfile, reconcileEffort, validateAssistantDraft } from './assistantWorkspaceModel';
-import { providerEnabled, providerForConfig } from './providers';
+import { providerForConfig, savedAgentOn } from './providers';
+import { keepsProviders } from './useProviders';
 import { assistantTextProvider, assistantRuntimeModels, foundProvider, loadAssistantRuntimeProviders } from './assistantRuntime';
 import { Avatar } from './Avatar';
 import { HexColorPicker } from './HexColorPicker';
@@ -74,11 +75,11 @@ function AssistantCreator({backend,profiles,disabledProviders=[],lane,hostId,pro
   const seen=new Set<string>();return candidates.filter(p=>{
    // Use the same assistant text capability contract as runtime switching.
    const supported=assistantTextProvider(p);
-   if(!supported||p.media!=null||!providerEnabled(providerForConfig(p),disabledProviders))return false;
+   if(!supported||p.media!=null||!savedAgentOn(p,disabledProviders,keepsProviders(backend)))return false;
    const b=p.backend;const key=b.kind==='agent'?b.tool:b.kind==='open_ai_compatible'?JSON.stringify([b.base_url,b.api_key_env]):'';
    if(seen.has(key))return false;seen.add(key);return true;
   });
- },[savedBase,hostProfiles,disabledProviders]);
+ },[savedBase,hostProfiles,disabledProviders,backend]);
  const [provider,setProvider]=useState(0);
  const providerChosen=useRef(false);
  const [providerIntent,setProviderIntent]=useState(0);

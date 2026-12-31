@@ -2,6 +2,8 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import { KNOWN_PROVIDERS, knownAt, lacksKey, namedElsewhere, providerLogoFor, providerOf, tidyAddress } from '../src/providerList.ts';
+import { savedAgentOn } from '../src/providers.ts';
+import { personaWriters } from '../src/personaDraft.ts';
 
 const read = (file) => fs.readFileSync(new URL(`../src/${file}`, import.meta.url), 'utf8');
 const router = { id: 'p1', name: 'OpenRouter', baseUrl: 'https://openrouter.ai/api/v1', keyName: 'OPENROUTER_API_KEY', key: 'saved', agents: [] };
@@ -54,4 +56,13 @@ test('only a name made for one address is a provider\'s alone', () => {
   assert.equal(namedElsewhere({ ...router, keyName: 'PROVIDER_ONE_0123456789ABCDEF_API_KEY_2' }), false);
   assert.equal(namedElsewhere({ ...router, keyName: 'TOGETHER_API_KEY' }), true);
   assert.equal(namedElsewhere(local), false);
+});
+
+test('an API provider turned off before its switch went away hides no saved agent', () => {
+  const saved = { id: 'o', display_name: 'Local', persona: '', access: 'read', effort: null, backend: agent('http://localhost:11434/v1', null) };
+  const codex = { ...saved, id: 'c', backend: { kind: 'agent', tool: 'codex', model: null } };
+  assert.equal(savedAgentOn(saved, ['ollama']), false, 'an older machine still has the switch');
+  assert.equal(savedAgentOn(saved, ['ollama'], true), true);
+  assert.equal(savedAgentOn(codex, ['codex'], true), false, 'a coding tool keeps its switch');
+  assert.deepEqual(personaWriters([], [saved, codex], ['ollama', 'codex'], true).map((w) => w.key), ['saved:o']);
 });

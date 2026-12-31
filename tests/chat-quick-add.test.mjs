@@ -87,7 +87,7 @@ test('quick add passes batch names to the persona writer and applies its edits',
   const scope = {
     React, PersonaDraft: Symbol('PersonaDraft'), personaWriters,
     PRESETS: [{ key: 'codex', label: 'Codex', agent: { tool: 'codex' } }],
-    installed: () => true, profiles, disabledProviders: [],
+    installed: () => true, profiles, disabledProviders: [], byProvider: false,
     participants: [{ display_name: 'Present' }], queuedBots: [{ name: 'Queued' }],
     savedToAdd: profiles, draft, quickPersonaId: 1, nameTouched,
     setDraft: update => { draft = update(draft); },

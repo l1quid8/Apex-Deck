@@ -30,13 +30,15 @@ export function ProviderDialog({ backend, provider, onClose, onSaved }: {
   const [problem, setProblem] = useState("");
   const [removing, setRemoving] = useState<"" | "ask" | "threads">("");
   const form = useRef<HTMLFormElement>(null);
+  const open = useRef(true);
   const close = useRef(onClose);
   close.current = onClose;
   useEffect(() => {
+    open.current = true;
     const opener = document.activeElement;
     const onKey = (event: KeyboardEvent) => { if (event.key === "Escape") { event.preventDefault(); event.stopPropagation(); close.current(); } };
     window.addEventListener("keydown", onKey, true);
-    return () => { window.removeEventListener("keydown", onKey, true); if (opener instanceof HTMLElement && opener.isConnected) opener.focus(); };
+    return () => { open.current = false; window.removeEventListener("keydown", onKey, true); if (opener instanceof HTMLElement && opener.isConnected) opener.focus(); };
   }, []);
   useEffect(() => { form.current?.querySelector<HTMLElement>(picked === null ? ".provider-pick" : key || !needsKey ? "input" : "input[type=password], input")?.focus(); }, [picked]); // eslint-disable-line react-hooks/exhaustive-deps
 
@@ -60,6 +62,8 @@ export function ProviderDialog({ backend, provider, onClose, onSaved }: {
         else next = await backend.providerKeySet!(next.id, next.baseUrl, typed);
         setSaved(next);
       }
+      // Closed while saving: it is saved, and whatever opened this has moved on.
+      if (!open.current) return;
       onSaved?.(next);
       if (lacksKey(next) && !(provider && !moved)) { setBusy(""); setProblem(`Paste the API key for ${next.name}.`); return; }
       if (typed || !needsKey) {
@@ -82,7 +86,7 @@ export function ProviderDialog({ backend, provider, onClose, onSaved }: {
     if (!saved || busy) return;
     setBusy("Removing…"); setProblem("");
     try { await backend.providerRemove!(saved.id, anyway); onClose(); }
-    catch (error) { const why = words(error); setProblem(why); setRemoving(!anyway && /thread/.test(why) ? "threads" : ""); setBusy(""); }
+    catch (error) { const why = words(error); setProblem(why); setRemoving(!anyway && /\bthreads?\b|legacy room/.test(why) ? "threads" : ""); setBusy(""); }
   };
 
   const title = provider ? provider.name : "Add provider";
