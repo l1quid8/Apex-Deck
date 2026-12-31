@@ -567,7 +567,7 @@ async fn full_paid_reply_reserves_only_the_budget_remaining_after_its_actual_cos
     let reply=serde_json::json!({"reply":"Delegating the inspection.","delegations":[{"project":project,"brief":"Inspect the requested project","destination":{"threadId":THREAD,"workers":["jigga"],"newThread":false},"mode":"read_only"}]}).to_string();
     let fake=Fake::new(true);let mut tools=fake.tools();
     tools.reason=Arc::new(move |_,_,_|{let text=reply.clone();Box::pin(async move {Ok(ReasonOut{text,cost_micros:reported,..Default::default()})})});
-    f.host.personal_send(&f.id,"paid-delegation","Inspect the project using the selected worker.").unwrap();
+    f.host.personal_send(&f.id,"paid-delegation","Inspect the project using Jigga.").unwrap();
     assert!(f.host.personal_step(&tools).await.unwrap());
     let tasks=f.host.assistant_tasks.list(None).unwrap();assert_eq!(tasks.len(),1,"{:?}",f.get().messages);
     assert_eq!(tasks[0].result_data.as_ref().unwrap()["spendLimitMicros"],remaining,"the current actual reply cost must be reserved before queuing its delegation");
@@ -3004,7 +3004,7 @@ async fn a_saved_plan_names_the_worker_and_project_and_links_its_task() {
     let f=Fixture::new();let project=f.project_chat(crate::personal_workspace::ProjectTools::Ask);
     let reply=serde_json::json!({"reply":"I'll hand that over.","delegations":[{"project":project,"brief":"Fix login","destination":{"threadId":THREAD,"workers":["jigga"],"newThread":false},"mode":"read_only"}]}).to_string();
     let fake=Fake::new(true);fake.say(&reply);
-    f.host.personal_send(&f.id,"good-delegation","Delegate the login fix").unwrap();
+    f.host.personal_send(&f.id,"good-delegation","Delegate the login fix to Jigga").unwrap();
     f.drain(&fake.tools()).await;
     let task=f.host.assistant_tasks.list(None).unwrap().pop().unwrap();
     let a=f.get();
@@ -4006,7 +4006,7 @@ async fn restart_partial_delegation_batch_uses_saved_reply() {
 async fn failing_private_reply_save_admits_no_children() {
     let f=Fixture::new();let project=f.project_chat(crate::personal_workspace::ProjectTools::Ask);
     assert!(f.host.monitor_get(&project.workspace_id).unwrap().is_none());
-    let accepted=f.host.personal_send(&f.id,"private-save-fails","Please inspect the project").unwrap();
+    let accepted=f.host.personal_send(&f.id,"private-save-fails","Please have Jigga inspect the project").unwrap();
     f.host.change_assistant(&f.id,|a|{a.events.iter_mut().find(|e|e.id==accepted.event_id).unwrap().state=EventState::Processing;Ok(())}).unwrap();
     // Read remains available, but the real atomic personal save cannot open its
     // staging file. This is isolated fixture storage, with no production hook.
@@ -4014,7 +4014,7 @@ async fn failing_private_reply_save_admits_no_children() {
     let blocked=protected.with_extension(format!("authority-{}.pending",std::process::id()));
     std::fs::create_dir(&blocked).unwrap();
     let reply=parse_reply(&serde_json::json!({"reply":"A saved handoff","delegations":[{"project":project,"brief":"Authorized inspect","destination":{"threadId":THREAD,"workers":["jigga"],"newThread":false},"mode":"read_only"}]}).to_string());
-    let result=f.host.commit_reply(&Fake::new(true).tools(),&f.id,&accepted.event_id,"Please inspect the project",reply,saved_reply_fixture("unused").cost,context::Seen {screen:false,report:false},false,Default::default());
+    let result=f.host.commit_reply(&Fake::new(true).tools(),&f.id,&accepted.event_id,"Please have Jigga inspect the project",reply,saved_reply_fixture("unused").cost,context::Seen {screen:false,report:false},false,Default::default());
     assert!(result.is_err(),"private save failure is surfaced");
     std::fs::remove_dir(blocked).unwrap();
     assert!(f.host.assistant_tasks.list(None).unwrap().is_empty(),"no child may exist until its private source is durable");
@@ -4061,11 +4061,16 @@ async fn a_fresh_human_handoff_after_an_old_report_requires_explicit_routing() {
     // A bare yes answers nothing that is open, so it can't route or start anything.
     f.host.personal_send(&f.id,"yes-is-not-routing","yes").unwrap();assert!(f.host.personal_step(&fake.tools()).await.unwrap());
     assert!(f.host.assistant_tasks.list(None).unwrap().is_empty());assert_eq!(f.get().pending_handoffs[0],draft);
-    // The human names the thread and caps access; the plan waits for Start.
+    // The human names the thread and caps access, then chooses the agent.
     let answer=f.host.personal_send(&f.id,"name-thread","add it to Checkout fix. Do not edit files.").unwrap();
     let a=f.get();let event=a.events.iter().find(|e|e.id==answer.event_id).unwrap().clone();
     assert!(f.host.personal_handoff_human_reply(&a,&event,"add it to Checkout fix. Do not edit files.").await.unwrap());
     assert!(f.host.assistant_tasks.list(None).unwrap().is_empty());
+    assert_eq!(f.get().pending_handoffs[0].missing, HandoffSlot::Workers);
+    let choice = f.host.personal_send(&f.id, "pick-jigga", "Jigga").unwrap();
+    let a = f.get();
+    let event = a.events.iter().find(|e| e.id == choice.event_id).unwrap();
+    assert!(f.host.personal_handoff_human_reply(&a, event, "Jigga").await.unwrap());
     let planned=f.get().pending_handoffs[0].clone();
     assert_eq!(planned.missing,HandoffSlot::Confirm);
     assert_eq!(planned.plan.as_deref(),Some("Should I ask Jigga to continue in “Checkout fix” in slice with read-only access"));
@@ -4299,7 +4304,7 @@ async fn direct_read_only_handoff_replays_the_capped_mode() {
 async fn model_read_only_handoff_freezes_effective_mode_and_recovers_once() {
     use crate::assistant_tasks::TaskMode;
     let mut f=Fixture::new();let project=f.project_chat(crate::personal_workspace::ProjectTools::Ask);
-    let text="Delegate a read-only task to inspect README.md. Do not edit files.";
+    let text="Delegate a read-only task to Jigga to inspect README.md. Do not edit files.";
     let accepted=f.host.personal_send(&f.id,"model-readonly",text).unwrap();
     f.host.change_assistant(&f.id,|a|{a.events.iter_mut().find(|e|e.id==accepted.event_id).unwrap().state=EventState::Processing;Ok(())}).unwrap();
     let reply=parse_reply(&serde_json::json!({"reply":"Handing over the inspection.","delegations":[{"project":project,"brief":"Read README","destination":{"threadId":THREAD,"workers":["jigga"],"newThread":false},"mode":"isolated"}]}).to_string());
@@ -4893,7 +4898,8 @@ async fn alfred_stopped_reply_never_publishes_steps_after_provider_return() {
         } else if boundary == "before-handoff-draft" {
             fake.say(r#"{"reply":"Choose a project.","handoffDraft":{"brief":"Inspect the requested project","mode":"read_only"}}"#);
         }
-        let sent = f.host.personal_send(&f.id, "dot-with-stop", "Please inspect the project").unwrap();
+        let request = if boundary == "delegation-admitted" { "Please have Jigga inspect the project" } else { "Please inspect the project" };
+        let sent = f.host.personal_send(&f.id, "dot-with-stop", request).unwrap();
         STOP_REPLY_AT.with(|point| point.set(Some(boundary)));
         let progressed = f.host.personal_step(&fake.tools()).await;
         let remaining = STOP_REPLY_AT.with(|point| point.take());

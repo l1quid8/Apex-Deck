@@ -552,22 +552,9 @@ impl crate::Host {
             destination = Some(TaskDestination { thread_id: None, workers: vec![], new_thread: true, new_thread_title: title() });
         }
 
-        let mut workers = intent::named_workers(&route, &choices.agent_names(), false);
-        if workers.is_empty() {
-            if let Some(words) = clean.as_ref().and_then(|p| p.destination.as_ref()).map(|d| d.workers.clone()).filter(|w| !w.is_empty()) {
-                let all = choices.agent_names().into_iter().map(|n| super::WorkerChoice { id: n.id, name: n.name }).collect::<Vec<_>>();
-                let resolved = super::resolve_worker_words(&all, &words).unwrap_or_default();
-                if resolved.iter().any(|id| excluded_workers.contains(id)) {
-                    confirm_required = true;
-                    workers = resolved
-                        .into_iter()
-                        .filter(|id| !excluded_workers.contains(id))
-                        .collect();
-                } else {
-                    workers = resolved;
-                }
-            }
-        }
+        // A complete model destination is still only a suggestion. Never carry
+        // its roster into the draft unless the person chose those agents.
+        let workers = intent::named_workers(&route, &choices.agent_names(), false);
         // Agents named before a thread is chosen ride along on a placeholder.
         match destination.as_mut() {
             Some(destination) => destination.workers = workers,
@@ -721,13 +708,17 @@ impl crate::Host {
         }
     }
 
-    pub(crate) fn unquoted_handoff_request(text: &str) -> bool {
-        language::authored_words(text) == text.trim()
+    /// A batch can bypass the conversational picker only when the person
+    /// assigned at least one agent. Each job is checked separately below.
+    pub(crate) fn named_handoff_batch(&self, assistant: &PersonalAssistant, text: &str) -> Result<bool, String> {
+        let authored = language::authored_words(text);
+        Ok(authored == text.trim()
+            && !intent::named_workers(&language::routing_words(authored), &self.handoff_choices(assistant)?.agent_names(), false).is_empty())
     }
 
     /// One of several jobs Alfred proposed from one clean message, held to the
     /// same rules as a single job: you named its project (or there is only
-    /// one), it uses only agents you named (when you named any), and every
+    /// one), it uses only agents you named, and every
     /// agent in its thread can run the mode. Returns the destination with ids.
     pub(crate) fn check_extra_delegation(&self, assistant: &PersonalAssistant, event_id: &str, project: &ProjectRef, brief: &str, destination: &TaskDestination, mode: TaskMode) -> Result<TaskDestination, String> {
         let (original, _) = Self::handoff_human_text(assistant, event_id)?;
@@ -780,7 +771,10 @@ impl crate::Host {
             return Err(format!("one of the jobs used {}, who you excluded.", choices.name(blocked)));
         }
         let asked = intent::named_workers(&route, &choices.agent_names(), false);
-        if let Some(extra) = destination.workers.iter().find(|id| !asked.is_empty() && !asked.contains(id)) {
+        if destination.workers.is_empty() {
+            return Err("Who should take the unassigned job?".into());
+        }
+        if let Some(extra) = destination.workers.iter().find(|id| !asked.contains(id)) {
             return Err(format!("one of the jobs used {}, who you didn't name.", choices.name(extra)));
         }
         if mode == TaskMode::Isolated {
@@ -972,9 +966,6 @@ impl crate::Host {
         if let Some((_, _, title, members)) = &room {
             let outsiders = destination.workers.iter().filter(|id| !members.contains(id)).map(|id| choices.name(id)).collect::<Vec<_>>();
             destination.workers.retain(|id| members.contains(id));
-            if destination.workers.is_empty() && outsiders.is_empty() && members.len() == 1 {
-                destination.workers = members.clone();
-            }
             if !outsiders.is_empty() && !destination.workers.is_empty() {
                 excluded = format!("{} isn't in {title}", join_names(&outsiders, "and"));
                 draft.confirm_required = true;
@@ -982,8 +973,18 @@ impl crate::Host {
             if destination.workers.is_empty() {
                 draft.destination = Some(destination);
                 draft.missing = HandoffSlot::Workers;
-                let names = members.iter().map(|id| choices.name(id)).collect::<Vec<_>>();
+                let names = members.iter()
+                    .filter(|id| !draft.constraints.excluded_workers.contains(id))
+                    .map(|id| choices.name(id)).collect::<Vec<_>>();
+                if names.is_empty() {
+                    draft.missing = HandoffSlot::Thread;
+                    draft.destination = None;
+                    return Settled::Wait(draft, format!("No other agents are available in {title}. Which other thread should I use? You can say “new thread”."));
+                }
                 let lead = if outsiders.is_empty() { String::new() } else { format!("{} isn't in {title}. ", join_names(&outsiders, "and")) };
+                if let [name] = names.as_slice() {
+                    return Settled::Wait(draft, format!("{lead}Who in {title} should take it? {name} is the only option here. Say “new thread” to choose someone else."));
+                }
                 return Settled::Wait(draft, format!("{lead}Who in {title} should take it: {}? Or say new thread.", join_names(&names, "or")));
             }
         } else {
@@ -1167,6 +1168,10 @@ impl crate::Host {
     pub(crate) fn personal_handoff_follow_up(self: &std::sync::Arc<Self>, assistant: &PersonalAssistant, event_id: &str, text: &str) -> Result<Option<String>, String> {
         let [draft] = assistant.pending_handoffs.as_slice() else { return Ok(None) };
         let choices = self.handoff_choices(assistant)?;
+        // A bare yes can't identify an agent, even if there is only one.
+        if draft.missing == HandoffSlot::Workers && draft.clarification.is_none() && intent::confirms(text) {
+            return self.represent_handoff(assistant, event_id, false).map(Some);
+        }
         if intent::confirms(text)
             && (draft.missing == HandoffSlot::Confirm || draft.clarification.is_some())
         {

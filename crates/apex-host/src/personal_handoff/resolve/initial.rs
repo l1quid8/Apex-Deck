@@ -178,10 +178,6 @@ impl Interpretation {
                 .as_ref()
                 .is_some_and(|id| exclusions.threads.contains(id))
             || (change.new_thread == Some(true) && exclusions.new_thread)
-            || change
-                .workers
-                .as_ref()
-                .is_some_and(|ws| ws.iter().any(|id| exclusions.workers.contains(id)))
         {
             return None;
         }
@@ -219,7 +215,18 @@ impl Interpretation {
             change.new_thread_title = None;
             change.new_thread = Some(true);
         }
-        choices.apply_choices(&draft, change)
+        // Validate the interpretation as usual, then drop any worker guess
+        // without losing a verified topic, thread or access restriction.
+        let mut next = choices.apply_choices(&draft, change)?;
+        if let Some(destination) = &mut next.destination {
+            if !destination.workers.is_empty()
+                && (destination.workers.iter().any(|id| exclusions.workers.contains(id))
+                    || !choices.allows_worker_choice(&draft, &draft.original_request, &destination.workers))
+            {
+                destination.workers.clear();
+            }
+        }
+        Some(next)
     }
 }
 

@@ -1512,7 +1512,8 @@ impl Host {
         let wants_work=!reply.delegations.is_empty()||reply.handoff_draft.is_some()||reply.bad_delegations>0;
         // Several clean jobs at once keep the per-job path below; one job (or
         // any job after outside text) goes through the human's own words.
-        let several=reply.delegations.len()>1 && !seen.any() && Self::unquoted_handoff_request(asked);
+        let batch = reply.delegations.len() > 1;
+        let several = batch && !seen.any() && self.named_handoff_batch(&initial, asked)?;
         let mut resolved=None;
         let mut handoff_failed=false;
         let amendment = reply.handoff_update.take().is_some();
@@ -1530,8 +1531,20 @@ impl Host {
         } else if wants_work && (human_turn || seen.any()) && !several {
             #[cfg(test)]
             tests::reply_boundary(self, assistant_id, event_id, "before-handoff-draft");
-            let proposal=reply.delegations.first().map(|d|crate::personal_handoff::resolve_proposal(Some(d.destination.clone()),d.brief.clone(),d.mode))
-                .or_else(||reply.handoff_draft.as_ref().map(|d|crate::personal_handoff::resolve_proposal(d.destination.clone(),d.brief.clone(),d.mode)));
+            // An unnamed batch is one unfinished request. Keep the person's
+            // entire brief and ask, without picking the first proposed job.
+            let proposal = if batch {
+                use crate::assistant_tasks::TaskMode;
+                let mode = if reply.delegations.iter().any(|d| d.mode == TaskMode::ReadOnly) {
+                    TaskMode::ReadOnly
+                } else {
+                    TaskMode::Isolated
+                };
+                Some(crate::personal_handoff::resolve_proposal(None, asked.to_owned(), mode))
+            } else {
+                reply.delegations.first().map(|d|crate::personal_handoff::resolve_proposal(Some(d.destination.clone()),d.brief.clone(),d.mode))
+                    .or_else(||reply.handoff_draft.as_ref().map(|d|crate::personal_handoff::resolve_proposal(d.destination.clone(),d.brief.clone(),d.mode)))
+            };
             let resolution=self.resolve_personal_handoff(&initial,event_id,proposal,seen.any());
             next_steps.clear();
             reply.delegations.clear();reply.handoff_draft=None;reply.bad_delegations=0;

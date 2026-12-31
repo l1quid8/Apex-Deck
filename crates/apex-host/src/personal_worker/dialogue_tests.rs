@@ -675,6 +675,90 @@ async fn a_new_request_gets_its_own_turn_exactly_once_after_a_pending_choice() {
 }
 
 #[tokio::test]
+async fn unnamed_agent_waits_for_a_choice_even_with_a_complete_model_proposal() {
+    let f = Fixture::new();
+    let project = phone_agents(&f);
+    let fake = Fake::new(true);
+    alfred_says(&fake, serde_json::json!({"reply":"Started.","delegations":[
+        review_job(&project, "Review the login", None, Some("Login"))
+    ]}));
+    let who = say(&f, &fake, "job", "Review the login in a new thread called “Login”. No edits.").await;
+    assert!(who.contains("Who should take it") && who.contains("Methos"), "{who}");
+    let draft = f.get().pending_handoffs[0].clone();
+    assert_eq!(draft.missing, HandoffSlot::Workers);
+    assert!(draft.destination.unwrap().workers.is_empty());
+    assert!(f.host.assistant_tasks.list(None).unwrap().is_empty());
+    assert_eq!(say(&f, &fake, "not-a-pick", "Yes").await, who);
+    assert!(f.host.assistant_tasks.list(None).unwrap().is_empty());
+    let plan = say(&f, &fake, "pick", "Methos").await;
+    assert!(plan.contains("Methos") && plan.contains("Login"), "{plan}");
+    assert!(plan.ends_with('?') && f.host.assistant_tasks.list(None).unwrap().is_empty());
+    say(&f, &fake, "confirm", "Yes").await;
+    let jobs = f.host.assistant_tasks.list(None).unwrap();
+    assert_eq!(jobs.len(), 1);
+    assert_eq!(jobs[0].workers, ["mythos"]);
+    assert_eq!(jobs[0].mode, TaskMode::ReadOnly);
+}
+
+#[tokio::test]
+async fn unnamed_agent_in_a_one_person_thread_still_requires_a_choice() {
+    let f = Fixture::new();
+    let project = f.project_chat(crate::personal_workspace::ProjectTools::Ask);
+    let fake = Fake::new(true);
+    alfred_says(&fake, serde_json::json!({"reply":"Started.","handoffDraft":{
+        "project":project, "brief":"Review the login", "mode":"read_only",
+        "destination":{"threadId":THREAD, "workers":[], "newThread":false}
+    }}));
+    let who = say(&f, &fake, "job", "Review the login in the Checkout fix thread. No edits.").await;
+    assert!(who.contains("Who") && who.contains("Jigga") && who.contains("Checkout fix"), "{who}");
+    assert!(f.host.assistant_tasks.list(None).unwrap().is_empty());
+    let draft = f.get().pending_handoffs[0].clone();
+    assert_eq!(draft.missing, HandoffSlot::Workers);
+    assert!(draft.destination.unwrap().workers.is_empty());
+    say(&f, &fake, "pick", "Jigga").await;
+    let jobs = f.host.assistant_tasks.list(None).unwrap();
+    assert_eq!(jobs.len(), 1, "{}", last_reply(&f));
+    assert_eq!(jobs[0].workers, ["jigga"]);
+}
+
+#[tokio::test]
+async fn unnamed_agent_cannot_be_supplied_by_a_model_title_update() {
+    let f = Fixture::new();
+    let fake = Fake::new(true);
+    naming_thread(&f, &fake).await;
+    let draft = f.get().pending_handoffs[0].clone();
+    alfred_says(&fake, serde_json::json!({"reply":"","handoffUpdate":{
+        "draftId":draft.id, "revision":draft.revision, "newThreadTitle":"Icon grid", "workers":["mythos"]
+    }}));
+    let who = say(&f, &fake, "title", "Hmm, let’s go with “Icon grid”.").await;
+    assert!(who.contains("Who should take it"), "{who}");
+    let draft = f.get().pending_handoffs[0].clone();
+    let destination = draft.destination.unwrap();
+    assert_eq!(destination.new_thread_title.as_deref(), Some("Icon grid"));
+    assert!(destination.workers.is_empty());
+    assert!(f.host.assistant_tasks.list(None).unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn unnamed_agent_for_several_jobs_keeps_the_entire_request_pending() {
+    let f = Fixture::new();
+    let project = phone_agents(&f);
+    let fake = Fake::new(true);
+    alfred_says(&fake, serde_json::json!({"reply":"Started both.","delegations":[
+        review_job(&project, "Review the login", None, Some("Login")),
+        review_job(&project, "Review the logout", Some(THREAD), None)
+    ]}));
+    let request = "Review login and logout in a new thread called “Accounts”. No edits.";
+    let who = say(&f, &fake, "batch", request).await;
+    assert!(who.contains("Who should take it"), "{who}");
+    assert!(f.host.assistant_tasks.list(None).unwrap().is_empty());
+    let draft = f.get().pending_handoffs[0].clone();
+    assert_eq!(draft.brief, request);
+    assert_eq!(draft.missing, HandoffSlot::Workers);
+    assert!(draft.destination.unwrap().workers.is_empty());
+}
+
+#[tokio::test]
 async fn contextual_handoff_uses_the_topic_before_the_follow_up_and_waits_for_a_plan() {
     for (lookup, outside) in [(true, true), (false, true), (false, false)] {
         let f = Fixture::new();
@@ -698,7 +782,7 @@ async fn contextual_handoff_uses_the_topic_before_the_follow_up_and_waits_for_a_
         } else {
             fake.say(r#"{"reply":"I handed it off."}"#);
         }
-        alfred_says(&fake, serde_json::json!({"intent":"handoff","referenceEventId":reference}));
+        alfred_says(&fake, serde_json::json!({"intent":"handoff","referenceEventId":reference,"workers":["mythos"]}));
         let words = if outside {
             "Alright, we'll pass that off to an agent and start building it."
         } else {
@@ -720,7 +804,9 @@ async fn contextual_handoff_uses_the_topic_before_the_follow_up_and_waits_for_a_
             }
         }
         say(&f, &fake, "place", "New thread").await;
-        say(&f, &fake, "title", "Briefing phrases").await;
+        let who = say(&f, &fake, "title", "Briefing phrases").await;
+        assert!(who.contains("Who should take it") && who.contains("Opussy"), "{who}");
+        assert!(f.host.assistant_tasks.list(None).unwrap().is_empty());
         let plan = say(&f, &fake, "agent", "Opussy").await;
         assert!(plan.contains(topic) && plan.contains("Briefing phrases"), "{plan}");
         assert!(f.host.assistant_tasks.list(None).unwrap().is_empty());
@@ -4606,7 +4692,10 @@ async fn core_a3_and_a4_completed_ready_for_review_task_does_not_block_new_deleg
         "delegations": [{"project": slice, "brief": brief_a4, "destination": {"threadId": thread, "workers": ["mythos"], "newThread": false}, "mode": "read_only"}]
     }));
     alfred_says(&fake, serde_json::json!({"intent":"handoff","workspaceId":"w1","threadId":thread,"workers":["mythos"],"readOnly":true}));
-    let plan_a4 = say(&f, &fake, "a4-brief", brief_a4).await;
+    let who = say(&f, &fake, "a4-brief", brief_a4).await;
+    assert!(who.contains("Who in Login polish") && who.contains("Methos"), "{who}");
+    assert_eq!(f.host.assistant_tasks.list(None).unwrap().len(), 2);
+    let plan_a4 = say(&f, &fake, "a4-worker", "Methos").await;
     assert!(plan_a4.contains("Login polish") && plan_a4.contains("Methos") && plan_a4.contains("read-only"), "{plan_a4}");
     let start_a4 = say(&f, &fake, "a4-yes", "yes").await;
     assert!(!start_a4.contains("other work that needs you"), "{start_a4}");
@@ -4772,7 +4861,11 @@ async fn core_a5_anaphoric_pronoun_followup_derives_project_and_respects_exclusi
     let brief = "ok now have him check the sign-in form for accessibility problems in that thread, no file changes";
     alfred_says(&fake, serde_json::json!({"reply":"On it."}));
     alfred_says(&fake, serde_json::json!({"intent":"handoff","threadId":thread,"workers":["mythos"],"readOnly":true}));
-    let plan = say(&f, &fake, "a5-6", brief).await;
+    let who = say(&f, &fake, "a5-6", brief).await;
+    assert!(who.contains("Who in Login polish") && who.contains("Methos"), "{who}");
+    assert_eq!(f.get().pending_handoffs[0].missing, HandoffSlot::Workers);
+    assert_eq!(f.host.assistant_tasks.list(None).unwrap().len(), 1);
+    let plan = say(&f, &fake, "a5-worker", "Methos").await;
     assert!(plan.contains("Login polish") && plan.contains("Methos") && plan.contains("read-only"), "{plan}");
     let draft = f.get().pending_handoffs[0].clone();
     assert_eq!(draft.project.as_ref().unwrap().workspace_id, "w1");
