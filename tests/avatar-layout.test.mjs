@@ -42,11 +42,37 @@ const html = `<!doctype html><body><main style="display:flex;align-items:center;
     const avatar = createRoot(host);
     flushSync(() => avatar.render(React.createElement(Avatar, { ...face, size: host.dataset.size })));
   }
-  const root = createRoot(document.getElementById('meter'));
-  window.draw = (context, plan) => flushSync(() => root.render(React.createElement(Avatar, {
-    ...face, working: true, levels: {context: 0.05, plan: 0.8}, refills: {context, plan},
-  })));
+  const meter = document.getElementById('meter');
+  const root = createRoot(meter);
+  window.draw = (context, plan) => {
+    window.IS_REACT_ACT_ENVIRONMENT = true;
+    try {
+      React.act(() => root.render(React.createElement(Avatar, {
+        ...face, working: true, levels: {context: 0.05, plan: 0.8}, refills: {context, plan},
+      })));
+    } finally {
+      delete window.IS_REACT_ACT_ENVIRONMENT;
+    }
+  };
   window.draw(0, 0);
+  // Flush each effect and compare nodes in one renderer turn. Waiting for
+  // frames and Electron round trips can outlast the refill on a busy runner.
+  window.checkRefills = () => {
+    const cells = () => [...meter.querySelectorAll('i')];
+    const lit = cells().map(p => p.classList.contains('on'));
+    window.draw(1, 0);
+    const first = cells();
+    const pixels = first.map((p, i) => ({
+      lit: lit[i], refill: p.classList.contains('refill'), delay: p.style.animationDelay,
+    }));
+    window.draw(2, 0);
+    const repeated = cells();
+    window.draw(2, 1);
+    const switched = cells();
+    return pixels.map((pixel, i) => ({
+      ...pixel, restarted: first[i] !== repeated[i], planRestarted: repeated[i] !== switched[i],
+    }));
+  };
   const until = async test => {
     for (let i=0; i<120; i++) {
       if (test()) return;
@@ -176,7 +202,8 @@ test('Deck patterns fit ten rows and columns, while custom photos stay intact in
       const assert = require('node:assert/strict');
       app.whenReady().then(async () => {
         const win = new BrowserWindow({show:false, width:800, height:240, webPreferences:{backgroundThrottling:false}});
-        const run = code => win.webContents.executeJavaScript(code);
+        // Electron preserves rejected promise errors but masks synchronous exceptions.
+        const run = code => win.webContents.executeJavaScript('(async () => (' + code + '))()');
         const frame = () => run('new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)))');
         await win.loadURL('http://localhost:${server.httpServer.address().port}/__avatars');
         await frame();
@@ -186,22 +213,16 @@ test('Deck patterns fit ten rows and columns, while custom photos stay intact in
         assert.equal(await run('document.querySelector(".identicon-low").textContent'), 'low');
         assert.equal(await run('document.querySelectorAll(".refill").length'), 0);
         assert.equal(await run('getComputedStyle(document.querySelector("#meter i.on")).animationName'), 'identicon-shimmer');
-        await run('draw(1,0)');
-        await frame();
-        const pixels = await run('[...document.querySelectorAll("#meter i")].map(p=>[p.className,p.style.animationDelay])');
-        for (const [i, [cls, delay]] of pixels.entries()) {
-          const shouldRefill = cls.includes('on') && i % 10 < 6;
-          assert.equal(cls.includes('refill'), shouldRefill, 'cell ' + i);
+        const pixels = await run('checkRefills()');
+        assert.equal(pixels.length, 100);
+        for (const [i, {lit, refill, delay, restarted, planRestarted}] of pixels.entries()) {
+          const shouldRefill = lit && i % 10 < 6;
+          assert.equal(refill, shouldRefill, 'cell ' + i);
           if (shouldRefill) assert.equal(delay, (9 - Math.floor(i/10)) * 62 + 'ms');
+          assert.equal(restarted, shouldRefill, 'repeat context at cell ' + i);
+          // The plan refill restarts the two shared columns and leaves context alone.
+          assert.equal(planRestarted, lit && i % 10 >= 4, 'start plan at cell ' + i);
         }
-        // Repeating a refill replaces its timer. Switching sides must leave
-        // the other side alone while restarting the two shared columns.
-        await run('window.left = document.querySelector("#meter i.refill"); draw(2,0)');
-        await frame();
-        assert.ok(await run('!window.left.isConnected'));
-        await run('window.left = document.querySelector("#meter i.refill"); window.mid = document.querySelector("#meter i.refill:nth-child(10n+5)"); draw(2,1)');
-        await frame();
-        assert.ok(await run('window.left.isConnected && !window.mid.isConnected'));
         const photos = await run('checkPhotos()');
         assert.equal(photos.pixels, 100);
         assert.equal(photos.restored, true);
