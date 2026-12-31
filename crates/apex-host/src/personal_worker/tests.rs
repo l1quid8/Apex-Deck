@@ -6975,7 +6975,7 @@ async fn a_settings_card_sets_aside_the_job_that_was_waiting_for_start() {
 
 #[tokio::test]
 async fn limited_helper_waits_for_shared_reply_in_scheduler_and_at_dispatch() {
-    use crate::assistant_delegation::personal_cost_inflight;
+    use crate::assistant_delegation::{local_cost_inflight, personal_cost_inflight};
     let f = Fixture::new();
     let tools = Fake::new(true).tools();
     f.host.change_assistant(&f.id, |a| {
@@ -6996,6 +6996,7 @@ async fn limited_helper_waits_for_shared_reply_in_scheduler_and_at_dispatch() {
             "in_context":true,"reply":"Started"
         }]));
         assert!(personal_cost_inflight(a, &[]));
+        assert!(!local_cost_inflight(a, &[]));
         Ok(())
     }).unwrap();
     assert!(claim().is_empty());
@@ -7007,6 +7008,7 @@ async fn limited_helper_waits_for_shared_reply_in_scheduler_and_at_dispatch() {
     assert!(!personal_cost_inflight(&a, &[]));
     a.tasks[0].status = TaskStatus::Running;
     assert!(personal_cost_inflight(&a, &[]));
+    assert!(local_cost_inflight(&a, &[]));
 }
 
 #[tokio::test]

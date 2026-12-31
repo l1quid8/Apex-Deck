@@ -2,8 +2,8 @@
 //! the requested thread. Only the target can read it.
 use super::*;
 use apex_host::{
-    one_alfred::handoff::{exchange_page, HomeChat},
-    personal_worker::WorkerTools,
+    one_alfred::handoff::{exchange_page, HomeChat, ReplyProvider, ReplyStep},
+    personal_worker::{ReasonOut, WorkerTools},
     test_support::{protected_fixture_path, seed_alfred_status_thread},
 };
 use apex_provenance::alfred_membership::roster::Target;
@@ -29,6 +29,7 @@ enum Scenario {
     ResetSearch,
     DeniedCopy,
     Automatic,
+    BeforeBody,
     Future,
 }
 
@@ -109,6 +110,14 @@ async fn a_future_dated_status_is_deferred_not_idle() -> Result<(), String> {
 async fn automatic_pass_discovers_runs_and_acknowledges_once_without_target_selection(
 ) -> Result<(), String> {
     exercise_signed(Scenario::Automatic).await
+}
+
+#[tokio::test]
+async fn signed_status_finishing_before_body_does_not_lose_a_shared_question() -> Result<(), String>
+{
+    timeout(WAIT * 6, exercise_signed(Scenario::BeforeBody))
+        .await
+        .unwrap()
 }
 
 async fn exercise_signed(case: Scenario) -> Result<(), String> {
@@ -224,6 +233,7 @@ async fn exercise_signed(case: Scenario) -> Result<(), String> {
             Scenario::ManyMissing => 2 * DRAIN_LIMIT - 4,
             _ => 0,
         };
+        let mut question = None;
         message = source_store.try_lock().unwrap().with_replica(
             1,
             "/source",
@@ -265,6 +275,10 @@ async fn exercise_signed(case: Scenario) -> Result<(), String> {
                     let second = send_path.fixture_status(&src, r.head(), THREAD)?;
                     send_path.queue_message(&src, r, sign(&mac_key, &second)?)?;
                 }
+                if case == Scenario::BeforeBody {
+                    let plain = send_path.fixture_message(&src, r.head(), "What is a comet?")?;
+                    question = Some(send_path.queue_message(&src, r, sign(&mac_key, &plain)?)?);
+                }
                 Ok(key)
             },
         )?;
@@ -279,7 +293,7 @@ async fn exercise_signed(case: Scenario) -> Result<(), String> {
             host: &hub,
             path: &send_path,
         };
-        let total = 1 + missing + usize::from(case == Scenario::Refusal);
+        let total = 1 + missing + usize::from(case == Scenario::Refusal || question.is_some());
         for start in (0..total).step_by(DRAIN_LIMIT) {
             let (sent, received) = tokio::join!(
                 source.drain(out.clone(), author, from_mac, false),
@@ -350,6 +364,77 @@ async fn exercise_signed(case: Scenario) -> Result<(), String> {
             Progress::WaitingForComputer
         );
         assert!(queue.pending()?.is_empty());
+        if let Some(question) = question {
+            // The status result changes this assistant's revision between
+            // the provider's header and body checks, but is never context.
+            hub.personal_configure(
+                &owner,
+                serde_json::from_value(
+                    json!({"budget":{"dailyLimitMicros":1000,"unknownCostOk":true}}),
+                )
+                .unwrap(),
+            )?;
+            let chat = HomeChat {
+                home: &hub,
+                store: &home,
+                uid: 1,
+                folder: "/home",
+                roots,
+            };
+            let demand = Arc::new(tokio::sync::Notify::new());
+            let provider = ReplyProvider::Fixture {
+                before_body: Some(demand.clone()),
+                tools: WorkerTools {
+                    reason: Arc::new(|_, request, _| {
+                        assert_eq!(request.turns[0].content, "What is a comet?");
+                        assert!(!request.system.contains("The thread is idle."));
+                        Box::pin(async {
+                            Ok(ReasonOut {
+                                cost_micros: Some(43),
+                                ..ReasonOut::text("Ice and dust.")
+                            })
+                        })
+                    }),
+                    tool: Arc::new(|_| panic!("Unexpected model tool")),
+                    execute: Arc::new(|_, _| panic!("Unexpected operation")),
+                },
+            };
+            let checks = std::cell::Cell::new(0);
+            let mut reply = Box::pin(chat.advance(&owner, &provider, || {
+                checks.set(checks.get() + 1);
+                true
+            }));
+            // Wait for both admission checks. The fixture then waits on
+            // demand while we run the real signed status exchange.
+            tokio::select! {
+                _ = &mut reply => panic!("Reply did not wait for the body"),
+                _ = async { while checks.get() < 2 { tokio::task::yield_now().await; } } => {}
+            }
+            let claimed = hub.personal_get(&owner)?;
+            assert!(claimed.extra["alfredChatV1"][1]["reply"]
+                .get("Dispatching")
+                .is_some());
+            tokio::select! {
+                result = queue.run_ready(&owner, &all) => assert_eq!(result?, Progress::Idle),
+                result = sender.serve_connection(other) => panic!("Sender ended early: {result:?}"),
+                result = worker.serve_connection(local) => panic!("Worker ended early: {result:?}"),
+            }
+            assert!(hub.personal_get(&owner)?.revision > claimed.revision);
+            let status = exchange_page(&hub, &owner, message, |_, _| Ok(()))?;
+            assert!(
+                matches!(&status.quotes[1], History::Quote {text,..} if text == "The thread is idle.")
+            );
+            demand.notify_one();
+            assert!(matches!(reply.await?, ReplyStep::Published(id) if id == question));
+            assert!(matches!(
+                chat.advance(&owner, &provider, || true).await?,
+                ReplyStep::Idle
+            ));
+            let costs = hub.personal_get(&owner)?.costs;
+            assert_eq!(costs.len(), 1);
+            assert_eq!(costs[0].micros, Some(43));
+            return Ok(());
+        }
         if case == Scenario::Automatic || missing > 0 {
             // Neither side is told how many requests it will receive. Only
             // the computer with the matching room can read its status.

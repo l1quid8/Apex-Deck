@@ -390,6 +390,15 @@ fn partial_restore_of_reader_progress_cannot_create_another_installation() {
 
 #[test]
 fn app_status_preserves_the_exact_off_retry_without_opening_private_keys() {
+    check_app_status(crate::now_ms(), "pending");
+}
+
+#[test]
+fn app_status_after_expiry_is_off_and_preserves_the_exact_retry() {
+    check_app_status(crate::now_ms() - CHECK_MS, "off");
+}
+
+fn check_app_status(started: u64, phase: &str) {
     let (mut journal, authority, mut keys, identity) = setup();
     let desktop = Desktop::default();
     let device = identity.computer([7; 32]).unwrap();
@@ -402,7 +411,7 @@ fn app_status_preserves_the_exact_off_retry_without_opening_private_keys() {
     let (attempt, _) = journal
         .alfred_replica(1, FOLDER, roots, roster::Site::Computer(device))
         .unwrap()
-        .begin(crate::now_ms())
+        .begin(started)
         .unwrap();
     journal.committed();
     let reads = keys.reads.get();
@@ -446,16 +455,17 @@ fn app_status_preserves_the_exact_off_retry_without_opening_private_keys() {
             .unwrap();
         verify(&signing_identity(&authority), &response).unwrap()
     };
-    let pending = read(&mut journal, 1);
+    let status = read(&mut journal, 1);
+    assert!(matches!(journal.change().unwrap(), Change::None));
     let expected_id = attempt
         .id
         .iter()
         .map(|b| format!("{b:02x}"))
         .collect::<String>();
     assert_eq!(
-        pending,
+        status,
         json!({"domain":DOMAIN, "uid":1, "dataDir":FOLDER, "kind":"alfred.state.v1", "nonce":NONCE,
-        "state":{"phase":"pending","attemptId":expected_id,"prompt":null}})
+        "state":{"phase":phase,"attemptId":expected_id,"prompt":null}})
     );
     assert_eq!(
         read(&mut journal, 2)["state"],

@@ -89,9 +89,6 @@ impl<F: FnMut(&mut Journal) -> Result<(), String>> HomeChat<'_, F> {
     ) -> Result<T, String> {
         let mut journal = self.store.lock().await;
         let history = self.access(&mut journal, |roster| self.context(id, roster))?;
-        if history.revision != claim.revision {
-            return Err("Alfred changed while preparing the reply".into());
-        }
         let _held = crate::personal::authority_guard(self.home.store().folder());
         let current = self
             .home
@@ -103,8 +100,11 @@ impl<F: FnMut(&mut Journal) -> Result<(), String>> HomeChat<'_, F> {
             .iter()
             .find(|a| a.id == id)
             .ok_or("Missing Alfred home")?;
+        if local_work_inflight(owner) {
+            return Err("Alfred is busy".into());
+        }
         self.access(&mut journal, |roster| {
-            self.validate(owner, claim, &history, history.revision, roster)
+            self.validate(owner, claim, &history, roster)
         })?;
         provider.check(owner, &claim.profile)?;
         if !synchronized() {

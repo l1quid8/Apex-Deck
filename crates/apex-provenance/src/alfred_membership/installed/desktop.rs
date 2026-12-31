@@ -39,8 +39,7 @@ struct Slot {
 }
 
 impl Slot {
-    fn current(&self, membership: &Membership<'_>) -> bool {
-        let now = crate::now_ms();
+    fn current(&self, membership: &Membership<'_>, now: u64) -> bool {
         Instant::now() < self.deadline
             && self.attempt.live(now)
             && now
@@ -151,6 +150,8 @@ impl Desktop {
         scope: &Scope<'_>,
     ) -> Result<Value, String> {
         let m = journal.alfred_membership(scope.uid, scope.folder)?;
+        let mut slots = self.slots.lock().map_err(|_| CHANGED)?;
+        let now = crate::now_ms();
         // Turning off a pending check leaves a Cancelled record with no ID.
         // Its durable tombstone still permits an exact retry after a lost ack.
         let (phase, id) = match (&m.installation, &m.record) {
@@ -167,15 +168,19 @@ impl Desktop {
                     local.entry.retired,
                 )
             }
-            (Some(_), Record::Pending { attempt }) => ("pending", Some(attempt.id)),
+            // Expiry ends the check without changing the journal on a read.
+            // Off can still retire the original attempt while offline.
+            (Some(_), Record::Pending { attempt }) => (
+                if attempt.live(now) { "pending" } else { "off" },
+                Some(attempt.id),
+            ),
             (Some(_), Record::Matched { attempt, .. }) => ("matched", Some(attempt.id)),
             (_, Record::Cancelled { .. }) => ("off", None),
             _ => return Err("Inconsistent installed Alfred state".into()),
         };
-        let mut slots = self.slots.lock().map_err(|_| CHANGED)?;
         let owner = (authority, scope.uid, scope.folder.to_owned());
         let prompt = match slots.get_mut(&owner) {
-            Some(slot) if slot.current(&m) => {
+            Some(slot) if slot.current(&m, now) => {
                 slot.first_read.get_or_insert_with(Instant::now);
                 slot.view.clone()
             }
@@ -210,7 +215,7 @@ impl Desktop {
         let mut slots = self.slots.lock().map_err(|_| CHANGED)?;
         let slot = slots.get(&owner).ok_or(CHANGED)?;
         let read = slot.first_read.ok_or(CHANGED)?;
-        if !slot.current(&m) {
+        if !slot.current(&m, crate::now_ms()) {
             slots.remove(&owner);
             return Err(CHANGED.into());
         }

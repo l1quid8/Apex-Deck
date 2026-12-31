@@ -93,6 +93,19 @@ struct Claim {
     expires: u64,
 }
 
+fn local_work_inflight(a: &PersonalAssistant) -> bool {
+    if a.budget.daily_limit_micros.is_some() {
+        return crate::assistant_delegation::local_cost_inflight(a, &[]);
+    }
+    a.events.iter().any(|e| {
+        e.state == EventState::Processing
+            && matches!(
+                e.source,
+                EventSource::Human { .. } | EventSource::Internal { .. }
+            )
+    })
+}
+
 // Dropping the service future must not leave local work blocked until a
 // reboot. Declared after acquiring the lease and maintenance permit, so
 // cancellation settles the claim before either guard is released.
@@ -278,10 +291,12 @@ impl<F: FnMut(&mut Journal) -> Result<(), String>> HomeChat<'_, F> {
         a: &PersonalAssistant,
         claim: &Claim,
         history: &Page,
-        revision: u64,
         roster: &mut Replica<'_>,
     ) -> Result<(), String> {
-        if a.revision != revision || now() >= claim.expires {
+        // A signed status update can advance the revision without changing
+        // the prompt. Require a consistent current page, then reconstruct the
+        // exact request and its authority under the assistant lock below.
+        if a.revision != history.revision || a.revision < claim.revision || now() >= claim.expires {
             return Err("Stale Alfred reply".into());
         }
         let rows = load::<Entry>(a, CHAT)?;
@@ -324,17 +339,7 @@ impl<F: FnMut(&mut Journal) -> Result<(), String>> HomeChat<'_, F> {
         let (_, members) = roster.work_routes(now())?;
         let mut deferred = None;
         let claim = self.home.change_assistant(id, |a| {
-            if a.revision != history.revision
-                || (a.budget.daily_limit_micros.is_some()
-                    && crate::assistant_delegation::personal_cost_inflight(a, &[]))
-                || a.events.iter().any(|e| {
-                    e.state == EventState::Processing
-                        && matches!(
-                            e.source,
-                            EventSource::Human { .. } | EventSource::Internal { .. }
-                        )
-                })
-            {
+            if a.revision != history.revision || answering(a) || local_work_inflight(a) {
                 return Err("Alfred is busy".into());
             }
             let mut rows = load::<Entry>(a, CHAT)?;
@@ -487,36 +492,6 @@ impl<F: FnMut(&mut Journal) -> Result<(), String>> HomeChat<'_, F> {
         let response = self
             .respond(provider, &claim, &mut pending, &synchronized)
             .await;
-        if let Err(provider::Failure::Unavailable(reason)) = &response {
-            // No body was released. Do not revive a cancelled question or
-            // one whose context changed during connection setup.
-            if !pending.dispatched
-                && self
-                    .admit(provider, id, &claim, &synchronized, || ())
-                    .await
-                    .is_ok()
-            {
-                self.home.change_assistant(id, |a| {
-                    let mut rows = load::<Entry>(a, CHAT)?;
-                    let row = rows
-                        .iter_mut()
-                        .find(|r| digest(&r.note) == claim.key)
-                        .ok_or("Missing Alfred reply")?;
-                    if !matches!(row.reply, Reply::Dispatching { cost: None, .. }) {
-                        return Err("Alfred reply was already settled".into());
-                    }
-                    row.reply = if row.in_context && a.revision == claim.revision && synchronized()
-                    {
-                        Reply::Waiting
-                    } else {
-                        Reply::Unknown { at: now() }
-                    };
-                    store(a, CHAT, &rows)
-                })?;
-                pending.settled = true;
-                return Err(reason.clone());
-            }
-        }
         let failed = pending.dispatched
             && !response
                 .as_ref()
@@ -559,19 +534,19 @@ impl<F: FnMut(&mut Journal) -> Result<(), String>> HomeChat<'_, F> {
         let refreshed = self.access(&mut journal, |roster| self.context(id, roster));
         // Even a suppressed response can have incurred a cost. Commit the
         // charge and the final state together, without recording error text.
-        let published = self.home.change_assistant(id, |a| {
+        let result = self.home.change_assistant(id, |a| {
             let mut rows = load::<Entry>(a, CHAT)?;
             let row = rows
                 .iter_mut()
                 .find(|r| digest(&r.note) == claim.key)
                 .ok_or("Missing Alfred reply")?;
-            let Reply::Dispatching { .. } = &row.reply else {
+            let Reply::Dispatching { cost, .. } = &row.reply else {
                 return Err("Alfred reply was already settled".into());
             };
             let at = now();
             let valid = refreshed.as_ref().is_ok_and(|p| {
                 self.access(&mut journal, |roster| {
-                    self.validate(a, &claim, p, p.revision, roster)?;
+                    self.validate(a, &claim, p, roster)?;
                     provider.check(a, &claim.profile)
                 })
                 .is_ok()
@@ -581,34 +556,49 @@ impl<F: FnMut(&mut Journal) -> Result<(), String>> HomeChat<'_, F> {
             if let Some(cost) = pending.charge.clone() {
                 a.add_cost(cost);
             }
-            row.reply = Reply::Unknown { at };
-            if let Ok(out) = response {
-                if valid
-                    && !out.computer_used
-                    && !out.text_only_computer
-                    && !out.text.trim().is_empty()
-                    && out.text.len() <= crate::personal::MAX_TEXT_BYTES
-                    && synchronized()
+            let step = match response {
+                // Save a known-unsent question under the same locks as
+                // its final check. Report setup failure only after commit.
+                Err(provider::Failure::Unavailable(reason))
+                    if !pending.dispatched
+                        && cost.is_none()
+                        && valid
+                        && !local_work_inflight(a)
+                        && synchronized() =>
+                {
+                    row.reply = Reply::Waiting;
+                    Err(reason)
+                }
+                Ok(out)
+                    if pending.dispatched
+                        && valid
+                        && !out.computer_used
+                        && !out.text_only_computer
+                        && !out.text.trim().is_empty()
+                        && out.text.len() <= crate::personal::MAX_TEXT_BYTES
+                        && synchronized() =>
                 {
                     row.reply = Reply::Answer {
                         at,
                         text: out.text,
                         memory: Some(claim.memory),
                     };
+                    Ok(ReplyStep::Published(MessageRef(claim.key)))
                 }
-            }
-            let published = matches!(row.reply, Reply::Answer { .. });
+                _ => {
+                    row.reply = Reply::Unknown { at };
+                    Ok(if failed {
+                        ReplyStep::ProviderFailed
+                    } else {
+                        ReplyStep::Unconfirmed
+                    })
+                }
+            };
             store(a, CHAT, &rows)?;
-            Ok(published)
+            Ok(step)
         })?;
         pending.settled = true;
-        Ok(if published {
-            ReplyStep::Published(MessageRef(claim.key))
-        } else if failed {
-            ReplyStep::ProviderFailed
-        } else {
-            ReplyStep::Unconfirmed
-        })
+        result
     }
 }
 

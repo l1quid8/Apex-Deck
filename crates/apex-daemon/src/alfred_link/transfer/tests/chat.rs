@@ -31,6 +31,8 @@ enum Scenario {
     CancelBeforeBody,
     WakeBeforeBody,
     BudgetBeforeBody,
+    StyleBeforeBody,
+    ResetBeforeBody,
     LocalApi,
 }
 
@@ -275,23 +277,36 @@ async fn conversation(case: Scenario) {
         let peer = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let connected = ReplyProvider::Loopback(peer.local_addr().unwrap().port());
         let checks = std::cell::Cell::new(0);
-        let expired = owner
-            .advance(&target, &connected, || {
-                use futures::FutureExt;
-                checks.set(checks.get() + 1);
-                if checks.get() == 3 {
-                    // The claim and the header check passed. Advance the
-                    // paused clock synchronously without yielding the lock.
-                    tokio::time::pause();
-                    let before = tokio::time::Instant::now();
-                    let limit = std::time::Duration::from_secs(121);
-                    let _ = tokio::time::advance(limit).now_or_never();
-                    assert!(before.elapsed() >= limit);
-                    tokio::time::resume();
-                }
-                true
-            })
-            .await;
+        let mut connecting = Box::pin(owner.advance(&target, &connected, || {
+            use futures::FutureExt;
+            checks.set(checks.get() + 1);
+            if checks.get() == 3 {
+                // The claim and the header check passed. Advance the
+                // paused clock synchronously without yielding the lock.
+                tokio::time::pause();
+                let before = tokio::time::Instant::now();
+                let limit = std::time::Duration::from_secs(121);
+                let _ = tokio::time::advance(limit).now_or_never();
+                assert!(before.elapsed() >= limit);
+                tokio::time::resume();
+            }
+            true
+        }));
+        // Hold the request at connection setup. An unrelated appearance
+        // edit must not turn a known-unsent timeout into a lost question.
+        // The current-thread runtime cannot drive the loopback socket until
+        // we yield. Avoid an earlier yield from the task's cooperative budget.
+        assert!(futures::poll!(tokio::task::unconstrained(&mut connecting)).is_pending());
+        assert_eq!(checks.get(), 2);
+        let claimed = dst.personal_get(&target).unwrap().revision;
+        let changed = dst
+            .personal_configure(
+                &target,
+                serde_json::from_value(json!({"look":{"color":"#123456"}})).unwrap(),
+            )
+            .unwrap();
+        assert!(changed.assistant.revision > claimed);
+        let expired = connecting.await;
         assert!(checks.get() >= 3);
         assert!(expired.is_err());
         let assistant = dst.personal_get(&target).unwrap();
@@ -370,6 +385,8 @@ async fn conversation(case: Scenario) {
             | Scenario::CancelBeforeBody
             | Scenario::WakeBeforeBody
             | Scenario::BudgetBeforeBody
+            | Scenario::StyleBeforeBody
+            | Scenario::ResetBeforeBody
     ) {
         // A Codex CLI fixture has the same host label as the direct API.
         // The real provider must defer it without resolving any credentials
@@ -412,6 +429,16 @@ async fn conversation(case: Scenario) {
                 .unwrap();
             }
             Scenario::WakeBeforeBody => current.set(false),
+            Scenario::StyleBeforeBody => {
+                dst.personal_configure(
+                    &target,
+                    serde_json::from_value(json!({"style":"Answer very briefly"})).unwrap(),
+                )
+                .unwrap();
+            }
+            Scenario::ResetBeforeBody => {
+                dst.personal_conversation_new(&target).unwrap();
+            }
             _ => (),
         }
         if case == Scenario::CancelBeforeBody {
@@ -1034,6 +1061,12 @@ async fn withdrawal_budget_and_wake_while_preparing_never_release_the_prompt() {
     ] {
         conversation(case).await;
     }
+}
+
+#[tokio::test]
+async fn changed_instructions_or_reset_before_body_never_release_the_prompt() {
+    conversation(Scenario::StyleBeforeBody).await;
+    conversation(Scenario::ResetBeforeBody).await;
 }
 
 #[tokio::test]
