@@ -95,7 +95,7 @@ pub fn transaction(
 }
 /// Compact below the usual number of entries when the file would be too large,
 /// as the Mac and Linux broker does.
-fn fit(next: &mut Journal, key: &Ed25519KeyPair, limit: usize) -> Result<(), String> {
+pub fn fit(next: &mut Journal, key: &Ed25519KeyPair, limit: usize) -> Result<(), String> {
     let size = |journal: &Journal| serde_json::to_vec(journal).map(|bytes| bytes.len()).map_err(|e| e.to_string());
     if size(next)? > limit {
         next.compact(key)?;

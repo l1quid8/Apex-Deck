@@ -8,7 +8,7 @@ Ordinary pairing keeps its existing access rules. It cannot create a One Alfred 
 
 ## Existing computers
 
-The separate number match for devices paired before the update is under test. Its React views, native Rust enrollment controller, protected journal transitions and direct phone transport are available to tests. There is no production broker operation, remote command or settings switch to activate sharing yet.
+The separate number match for devices paired before the update is under test. Its React views, native Rust enrollment controller, protected journal transitions and direct phone transport are available to tests. The installed broker can establish its own public identity and record local Off. No remote command, settings switch or broker operation can activate sharing yet.
 
 1. The installed service starts one attempt per protected scope. Both clients independently check the pinned identities, list revision and list digest. A saved host, transport key, QR label, operating system hint or SSH connection alone cannot supply these pins.
 2. Each side commits to its own random value before learning the other value. The number covers the same attempt, both devices, protected service, Alfred, home, link identity and device list. The phone shows three choices. It must retain the same choices through a redraw.
@@ -16,6 +16,17 @@ The separate number match for devices paired before the update is under test. It
 4. The service checks both signed decisions against the pending attempt and local clock. The attempt expires after ten minutes. A signed match alone cannot open a session.
 5. For this initial implementation a current list requires the main phone and every other computer with removal rights to confirm the exact list and original issue time. A sleeping computer can delay renewal. The deadline stays 24 hours from issuance even when a message is delayed or relayed. Any list or identity change invalidates this evidence.
 6. Local Off invalidates a match without a network connection. Persist before acknowledging. Display removal as pending until the main phone confirms that exact removal. An older device list cannot re-enable it. Rejoining requires a newer list and a fresh agreement.
+
+## Installed computer identity and local Off
+
+The installed macOS, Linux and Windows brokers handle two local requests. Neither request is a Deck command. The installed daemon can request the public service and link identities. The installed app can switch off one exact attempt. The CLI, a renderer, an unpinned daemon and ordinary paired devices have neither role. No application path invokes these operations automatically.
+
+- The identity reply binds the installation channel, authenticated user, canonical data directory and a fresh challenge. On Windows the kernel SID selects the private directory and the authority key. The computer's transport endpoint remains a separate pin. The phone must verify the computer independently before using these identities.
+- The broker generates separate service and link keys under its private root. The file names use a digest of the channel and scope. Only public pins and retirement state go into the protected installation document. Generic document reads and writes cannot access it. Missing or changed established keys stop enrollment.
+- Local Off needs the current attempt ID. It works without a connection or either key. The membership change and retirement marker are committed together. The broker then replaces the private link with an empty file. On interrupted cleanup, replaying the same Off or opening the retired installation retries disposal. A verified remote removal also retires the link in the journal. The service key and original public link identity survive to finish removal delivery after restart.
+- An interrupted save yields no success reply. Windows loads the authoritative journal for each request. The Unix service exits on an uncertain Alfred save so it must reopen from disk before handling another request. A new check cannot reuse a retired link. No re-enrollment operation is exposed yet.
+
+The disk test exercises the broker transaction and enrollment controller with disposable phone and service keys. It simulates a lost confirmation response, service restart, offline Off and a second restart before the phone receives the removal. It does not install a service or test a real native button press.
 
 ## Direct enrollment for an existing computer
 
@@ -46,7 +57,7 @@ The protected journal owns both the local decision and the replicated history. C
 ## What must precede activation
 
 - Obtain installed service and native phone identities independently of the screen presenting a number. Wire the native signing paths to the exact displayed action. Authenticate a server separately. An unsigned renderer, a developer preview and an old phone grant must never become a signer.
-- Wire the controller to the installed broker and mobile key stores. Add production delivery scheduling, key disposal, clock checks and the authenticated server enrollment path. Exercise recovery from a lost main phone, a changed installation key, a restored backup and divergent signed histories. The trial uses disposable identities and has no recovery UI.
+- Connect live enrollment sessions to the broker and mobile key stores using independently verified pins and native gestures. Add production delivery scheduling, key disposal, clock checks and the authenticated server enrollment path. Exercise recovery from a lost main phone, a changed installation key, a restored backup and divergent signed histories. The trial uses disposable identities and has no recovery UI.
 - Close unauthorized live sessions and subscriptions before the first copy. Cover reads, search, streaming, files, terminals, agents and notifications. Clear cached shared data and queued work locally when leaving.
 - Keep a single chat owner. Finish or fence in-flight replies before transferring the final revision. Preserve attempted deliveries. After a lost completion receipt, keep the source paused even on local Off until ownership is reconciled.
 - Exercise cancellation before arrival, restart recovery and unknown job outcomes on disposable hosts. Verify the full join, removal and offline paths on actual phones, desktops and a server before enabling the shared experience.
@@ -54,6 +65,6 @@ The protected journal owns both the local decision and the replicated history. C
 ## Local checks
 
 - `cargo test --locked -p apex-provenance --lib alfred_membership` exercises both sides of the check, lost saves, stale decisions, cancellation, independent replicas and removal.
-- On macOS and Linux, `cargo test --locked -p apex-provenance --bin apex-provenance alfred_enrollment` reopens the service journal after a lost confirmation reply and again after offline Off.
+- On macOS and Linux, `cargo test --locked -p apex-provenance --bin apex-provenance alfred_` checks private key isolation and reopens the service journal after a lost confirmation reply and again after offline Off.
 - `cargo test --locked -p apex-daemon --lib --features remote alfred_link` uses three local iroh endpoints with relays disabled. It exercises number comparison, lost join delivery, catch-up through the home, link renewal, reconnect, Off and receipt delivery.
 - `node --experimental-strip-types --test tests/alfred-device-match.test.mjs tests/pair-sheet-component.test.mjs tests/phone-pairing-sheet.test.mjs` checks the matching controls and existing pairing sheets.

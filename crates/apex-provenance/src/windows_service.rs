@@ -196,6 +196,24 @@ impl State {
         {
             return Err("Invalid canonical Windows scope".into());
         }
+        if matches!(request["op"].as_str(), Some("alfred_identity" | "alfred_off")) {
+            use alfred_membership::installed::{self, Peer};
+            let peer = Peer::authenticated(ui, daemon)?;
+            let private = self.path.parent().ok_or("Missing protected directory")?;
+            let keys = crate::alfred_keys::Files::new(private, 0, folder)?;
+            let answer = installed::dispatch(&mut self.journal, &self.key, 0, peer, request, &keys, |next| {
+                broker::fit(next, &self.key, JOURNAL_BYTES)?;
+                let bytes = serde_json::to_vec(next).map_err(|e| e.to_string())?;
+                let note = journal_head::note(next.generation(), None)?;
+                journal_head::save(
+                    self.saved,
+                    self.noted,
+                    || win::atomic(&self.path, &bytes),
+                    || win::atomic(&self.head, &note),
+                )
+            })?;
+            return serde_json::to_value(answer).map_err(|e| e.to_string());
+        }
         if request["op"] == "host_lock" {
             if !daemon {
                 return Err("Host locks require the pinned daemon".into());

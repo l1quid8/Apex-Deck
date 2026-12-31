@@ -352,6 +352,9 @@ fn run() -> Result<(), String> {
     #[cfg(target_os = "macos")]
     let mut installed = macos_peer::SealedFiles::default();
     // Serialize transactions. Issue and claim are acknowledged after fsync.
+    // An interrupted Alfred save may have reached disk. End this broker
+    // before any unrelated operation can rewrite a stale in-memory journal.
+    let mut reopen_required = false;
     for stream in listener.incoming() {
         let Ok(mut stream) = stream else { continue };
         let _ = stream.set_read_timeout(Some(Duration::from_secs(3)));
@@ -420,6 +423,20 @@ fn run() -> Result<(), String> {
             let folder = request["dataDir"]
                 .as_str()
                 .ok_or("Missing data directory")?;
+            if matches!(request["op"].as_str(), Some("alfred_identity" | "alfred_off")) {
+                use alfred_membership::installed::{self, Peer as AlfredPeer};
+                let peer = AlfredPeer::authenticated(trusted, trusted_daemon)?;
+                let keys = alfred_keys::Files::new(root, uid, folder)?;
+                let result = installed::dispatch(&mut journal, &key, uid, peer, &request, &keys, |next| {
+                    let saved = store.commit(next, &key);
+                    reopen_required = saved.is_err();
+                    saved
+                });
+                if result.is_err() && !reopen_required {
+                    journal.rollback()?;
+                }
+                return result;
+            }
             if request["op"] == "host_lock" {
                 let payload = prepare_host_lock(daemon_uid, folder, request["nonce"].as_str().unwrap_or(""), trusted_daemon)?;
                 return sign(&key, &payload);
@@ -547,6 +564,9 @@ fn run() -> Result<(), String> {
             }
             result
         })();
+        if reopen_required {
+            return Err("Alfred save interrupted; reopening the protected journal".into());
+        }
         let response = match response {
             Ok(s) => serde_json::to_value(s).unwrap(),
             Err(e) => json!({"error":e}),
@@ -840,26 +860,38 @@ mod tests {
     fn alfred_enrollment_survives_the_service_log_and_a_lost_confirmation_reply() {
         use alfred_membership::roster::{
             enrollment::{Action, Enrollment, Frame, Installation, Prompt, Store as CheckStore},
-            signing_identity, Computer, Roots, Site,
+            signing_identity, Roots, Site,
         };
         let phone_dir = folder("check-phone");
         let pc_dir = folder("check-computer");
         let phone_key = new_key().unwrap();
-        let service = new_key().unwrap();
+        use alfred_membership::installed::{dispatch, Peer, Identity, ComputerService, KeyStore};
+        let authority = new_key().unwrap();
+        let keys = alfred_keys::Files::new(&pc_dir, 1, "/computer").unwrap();
         let roots = Roots {
             alfred: [1; 16], home: [2; 32], phone: signing_identity(&phone_key), phone_endpoint: [3; 32],
         };
-        let device = Computer { service: signing_identity(&service), endpoint: [4; 32], link: [5; 32] };
+        let device = {
+            let (mut store, mut journal) = start(&pc_dir, &authority).unwrap();
+            let request = json!({"op":"alfred_identity","dataDir":"/computer","nonce":NONCE});
+            let answer = dispatch(&mut journal, &authority, 1, Peer::Daemon, &request, &keys,
+                |j| store.commit(j, &authority)).unwrap();
+            let payload = verify(authority.public_key().as_ref(), &answer).unwrap();
+            let identity: Identity = serde_json::from_value(payload["identity"].clone()).unwrap();
+            identity.computer([4; 32]).unwrap()
+        };
+        assert_ne!(device.service, signing_identity(&authority));
+        let confirmed;
         let phone = Installation { uid: 1, folder: "/phone", roots, site: Site::Phone, signer: &phone_key };
-        let computer = Installation { uid: 1, folder: "/computer", roots, site: Site::Computer(device), signer: &service };
         let now = 1_800_000_000_000;
         {
             let (mut ps, pj) = start(&phone_dir, &phone_key).unwrap();
-            let (mut cs, cj) = start(&pc_dir, &service).unwrap();
+            let (mut cs, cj) = start(&pc_dir, &authority).unwrap();
+            let computer = ComputerService::open(&cj, 1, "/computer", device, &keys).unwrap();
             let mut p = CheckStore::new(pj, |j| ps.commit(j, &phone_key)).unwrap();
-            let mut c = CheckStore::new(cj, |j| cs.commit(j, &service)).unwrap();
+            let mut c = CheckStore::new(cj, |j| cs.commit(j, &authority)).unwrap();
             let mut left = Enrollment::connect(phone, device, device.endpoint, [6; 32]).unwrap();
-            let mut right = Enrollment::connect(computer, device, roots.phone_endpoint, [6; 32]).unwrap();
+            let mut right = computer.connect(roots, roots.phone_endpoint, [6; 32]).unwrap();
             let mut message = left.start(&mut p, now).unwrap();
             for _ in 0..2 {
                 let reply = right.receive(&mut c, message, now).unwrap().unwrap();
@@ -867,6 +899,7 @@ mod tests {
             }
             assert!(right.receive(&mut c, message, now).unwrap().is_none());
             let Some(Prompt::ShowNumber { attempt_id, code }) = right.prompt(&mut c, now).unwrap() else { panic!() };
+            confirmed = attempt_id;
             let selection = left.decide(&mut p, attempt_id, Action::Choose(code), now).unwrap();
             right.receive(&mut c, selection, now).unwrap();
             // Both decisions were committed but the computer did not transmit its answer.
@@ -875,20 +908,44 @@ mod tests {
         }
         {
             let (mut ps, pj) = start(&phone_dir, &phone_key).unwrap();
-            let (mut cs, cj) = start(&pc_dir, &service).unwrap();
+            let (mut cs, cj) = start(&pc_dir, &authority).unwrap();
+            let computer = ComputerService::open(&cj, 1, "/computer", device, &keys).unwrap();
             let mut p = CheckStore::new(pj, |j| ps.commit(j, &phone_key)).unwrap();
-            let mut c = CheckStore::new(cj, |j| cs.commit(j, &service)).unwrap();
+            let mut c = CheckStore::new(cj, |j| cs.commit(j, &authority)).unwrap();
             let mut left = Enrollment::connect(phone, device, device.endpoint, [7; 32]).unwrap();
-            let mut right = Enrollment::connect(computer, device, roots.phone_endpoint, [7; 32]).unwrap();
+            let mut right = computer.connect(roots, roots.phone_endpoint, [7; 32]).unwrap();
             let join = right.recover(&mut c, now).unwrap().unwrap();
             let update = left.receive(&mut p, join, now).unwrap().unwrap();
             right.receive(&mut c, update, now).unwrap();
-            c.off(computer.uid, computer.folder).unwrap();
         }
-        let (_, mut reopened) = start(&pc_dir, &service).unwrap();
-        let r = reopened.alfred_replica(computer.uid, computer.folder, roots, computer.site).unwrap();
+        {
+            let (mut store, mut journal) = start(&pc_dir, &authority).unwrap();
+            let off = json!({"op":"alfred_off","dataDir":"/computer","nonce":NONCE,"attemptId":confirmed});
+            dispatch(&mut journal, &authority, 1, Peer::App, &off, &keys,
+                |j| store.commit(j, &authority)).unwrap();
+            assert!(keys.link(false).is_err());
+            assert_eq!(signing_identity(&keys.service(false).unwrap()), device.service);
+        }
+        let (mut cs, mut reopened) = start(&pc_dir, &authority).unwrap();
+        let r = reopened.alfred_replica(1, "/computer", roots, Site::Computer(device)).unwrap();
         assert!(r.awaiting_off().is_some());
         assert_eq!(r.awaiting_off(), r.target(device.service));
+        // A restart after deleting the private link must still deliver Off.
+        let computer = ComputerService::open(&reopened, 1, "/computer", device, &keys).unwrap();
+        let mut c = CheckStore::new(reopened, |j| cs.commit(j, &authority)).unwrap();
+        let mut right = computer.connect(roots, roots.phone_endpoint, [8; 32]).unwrap();
+        let removal = right.recover(&mut c, now).unwrap().unwrap();
+        assert!(matches!(removal, Frame::Remove(_)));
+        let (mut ps, pj) = start(&phone_dir, &phone_key).unwrap();
+        let mut p = CheckStore::new(pj, |j| ps.commit(j, &phone_key)).unwrap();
+        let mut left = Enrollment::connect(phone, device, device.endpoint, [8; 32]).unwrap();
+        let update = left.receive(&mut p, removal, now).unwrap().unwrap();
+        let applied = right.receive(&mut c, update, now).unwrap().unwrap();
+        assert!(left.receive(&mut p, applied, now).unwrap().is_none());
+        let (_, mut reopened) = start(&pc_dir, &authority).unwrap();
+        let r = reopened.alfred_replica(1, "/computer", roots, Site::Computer(device)).unwrap();
+        assert!(r.awaiting_off().is_none());
+        assert!(r.target(device.service).is_none());
         std::fs::remove_dir_all(phone_dir).unwrap();
         std::fs::remove_dir_all(pc_dir).unwrap();
     }
