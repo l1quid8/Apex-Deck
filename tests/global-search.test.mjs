@@ -223,6 +223,12 @@ test('recent searches and places keep five, newest first, and can be cleared', (
   const back = loadRecents(storage);
   assert.deepEqual(back.searches, list);
   assert.equal(back.places[0].title, 'Installer QA');
+  const id = 'agent-test-copy2-123abc';
+  saveRecents(storage, { searches: [], places: [{ ...back.places[0], kind: 'message',
+    target: { type: 'message', room: 'r1', speaker: id }, detail: 'Installer QA · ' + id + ' · PC' }] });
+  const [recent] = loadRecents(storage).places;
+  assert.equal(recent.detail, 'Installer QA · Former agent · PC');
+  assert.equal(recent.target.speaker, id);
   store.set([...store.keys()][0], '{not json');
   assert.deepEqual(loadRecents(storage), { searches: [], places: [] });
 });

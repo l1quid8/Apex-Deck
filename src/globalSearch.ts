@@ -392,6 +392,14 @@ export function loadRecents(storage: Store): Recents {
     const saved = JSON.parse(storage.getItem(RECENTS_KEY) ?? "null") as Partial<Recents> | null;
     const searches = Array.isArray(saved?.searches) ? saved.searches.filter((s): s is string => typeof s === "string").slice(0, RECENT_LIMIT) : [];
     const places = Array.isArray(saved?.places) ? saved.places.filter((p) => p && typeof p.key === "string" && typeof p.title === "string" && p.target && typeof p.target.type === "string").slice(0, RECENT_LIMIT) : [];
+    // Older versions cached the rendered detail separately from the target.
+    for (const place of places) {
+      if (place.target.type !== "message" || typeof place.detail !== "string") continue;
+      const { speaker } = place.target;
+      if (typeof speaker === "string" && searchSpeaker(speaker) !== speaker) {
+        place.detail = place.detail.split(" · ").map(part => part === speaker ? searchSpeaker(part) : part).join(" · ");
+      }
+    }
     return { searches, places };
   } catch { return { searches: [], places: [] }; }
 }
