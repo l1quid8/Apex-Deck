@@ -4,6 +4,8 @@ use apex_provenance::{alfred_membership::roster::signing_identity, new_key, sign
 use tokio::io::{duplex, split, DuplexStream, ReadHalf, WriteHalf};
 
 const SSH: Key = [5; 32];
+#[cfg(unix)]
+mod registered;
 
 fn exec<'a>(devices: &'a Devices, endpoint: &'a SecretKey, roots: Roots) -> Exec<'a> {
     Exec {
@@ -12,6 +14,8 @@ fn exec<'a>(devices: &'a Devices, endpoint: &'a SecretKey, roots: Roots) -> Exec
         roots,
         pinned_ssh: SSH,
         local_ssh: SSH,
+        #[cfg(unix)]
+        lease: registration::Lease::Fixture,
     }
 }
 
@@ -29,15 +33,18 @@ impl Phone {
         }
     }
     async fn open(&mut self, pins: Roots, operation: Operation) -> Login {
+        self.open_pinned(pins, operation, SSH).await
+    }
+    async fn open_pinned(&mut self, pins: Roots, operation: Operation, ssh: Key) -> Login {
         let hello: Greeting = receive(&mut self.input, IO).await.unwrap();
         let client = [7; 32];
         send(&mut self.output, &Request { client, operation })
             .await
             .unwrap();
         Login::checked(
-            SSH,
-            SSH,
-            binding(hello.server, client, SSH, pins.home).unwrap(),
+            ssh,
+            ssh,
+            binding(hello.server, client, ssh, pins.home).unwrap(),
         )
         .unwrap()
     }
@@ -148,16 +155,11 @@ async fn changed_ssh_pin_wrong_words_incomplete_frame_or_crossed_stream_never_pu
     }
 }
 
-/// Exercise the actual Swift transcript parser, signing document and receipt
-/// checks against both server operations. Test pipes are not SSH attestation.
 #[cfg(target_os = "macos")]
-#[tokio::test]
-async fn ios_transcript_accepts_only_the_matching_server_and_recovers_on_a_new_channel() {
-    use std::process::Stdio;
+async fn build_phone(directory: &Path) -> std::path::PathBuf {
     use tokio::process::Command;
-    let (folder, devices, endpoint) = server();
     let root = Path::new(env!("CARGO_MANIFEST_DIR"));
-    let phone = folder.0.join("phone");
+    let phone = directory.join("phone");
     let build = Command::new("/usr/bin/xcrun")
         .arg("swiftc")
         .arg(root.join("../../iphone/ApexRemote/Sources/ApexRemote/AlfredHomeExchange.swift"))
@@ -168,7 +170,18 @@ async fn ios_transcript_accepts_only_the_matching_server_and_recovers_on_a_new_c
         .await
         .unwrap();
     assert!(build.success());
-    let mut child = Command::new(phone)
+    phone
+}
+
+/// Exercise the actual Swift transcript parser, signing document and receipt
+/// checks against both server operations. Test pipes are not SSH attestation.
+#[cfg(target_os = "macos")]
+#[tokio::test]
+async fn ios_transcript_accepts_only_the_matching_server_and_recovers_on_a_new_channel() {
+    use std::process::Stdio;
+    use tokio::process::Command;
+    let (folder, devices, endpoint) = server();
+    let mut child = Command::new(build_phone(&folder.0).await)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .kill_on_drop(true)

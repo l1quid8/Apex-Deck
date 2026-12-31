@@ -43,6 +43,49 @@ fn memory(id: &str, text: &str, at: u64) -> Fact {
 }
 
 #[tokio::test]
+async fn forgetting_or_correcting_a_memory_during_signing_stops_the_frame_and_its_retry() {
+    for forget in [true, false] {
+        let (source, dir, s) = delivery_machine(&format!("handoff-stale-{forget}"));
+        let service = new_key().unwrap();
+        let mut path = route(&s, "home", 2);
+        path.pins.source = signing_identity(&service);
+        let mut channel = Channel::fixture([5; 32], |_, _, _| Ok(()));
+        let words = "Private fact before change";
+        source.personal_memory_add(&s, words).unwrap();
+        let id = source
+            .personal_get(&s)
+            .unwrap()
+            .facts
+            .last()
+            .unwrap()
+            .id
+            .clone();
+        let turn = path.begin(&source, &mut channel).unwrap();
+        let sent = path.send(&source, turn, false, &mut channel, |doc| {
+            if forget {
+                source.personal_memory_forget(&s, &id)?;
+            } else {
+                source.personal_memory_correct(&s, &id, "New value")?;
+            }
+            sign(&service, doc)
+        });
+        assert!(sent.is_err(), "stale memory left the source");
+        drop(source);
+        let source = reopen(&dir);
+        let archive = Archive::open(&source).unwrap();
+        assert!(!serde_json::to_string(&archive).unwrap().contains(words));
+        assert!(path
+            .send(&source, turn, false, &mut channel, |_| panic!(
+                "signed a stale copy"
+            ))
+            .is_err());
+        assert!(quiet(&source.personal_get(&s).unwrap()));
+        drop(source);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+}
+
+#[tokio::test]
 async fn lost_done_and_new_messages_do_not_create_a_second_owner() {
     let (source, sdir, s) = delivery_machine("handoff-source");
     let (home, hdir, h) = delivery_machine("handoff-home");
@@ -447,7 +490,7 @@ async fn lost_line_receipt_replays_the_same_quote_without_creating_work() {
     source
         .change_assistant(&s, |a| {
             assert_eq!(a.events[8].id, "pe-9");
-            a.events[8].received_at = a.created_at + 1;
+            a.events[8].received_at = a.messages.last().unwrap().at;
             Ok(())
         })
         .unwrap();
@@ -511,6 +554,301 @@ async fn lost_line_receipt_replays_the_same_quote_without_creating_work() {
         );
     }
     assert!(quiet(&source.personal_get(&s).unwrap()));
+    drop((source, home));
+    std::fs::remove_dir_all(sdir).unwrap();
+    std::fs::remove_dir_all(hdir).unwrap();
+}
+
+#[tokio::test]
+async fn lost_commit_recovers_without_resending_or_republishing_a_forgotten_fact() {
+    let (source, sdir, s) = delivery_machine("reconcile-source");
+    let (home, hdir, h) = delivery_machine("reconcile-home");
+    let service = new_key().unwrap();
+    let home_key = new_key().unwrap();
+    let mut path = route(&s, &h, 2);
+    path.pins.source = signing_identity(&service);
+    path.pins.home = signing_identity(&home_key);
+    let mut channel = Channel::fixture([5; 32], |_, _, _| Ok(()));
+    source.personal_memory_add(&s, "remove this").unwrap();
+    let id = source
+        .personal_get(&s)
+        .unwrap()
+        .facts
+        .last()
+        .unwrap()
+        .id
+        .clone();
+    source.personal_memory_add(&s, "keep this").unwrap();
+    let turn = path.begin(&source, &mut channel).unwrap();
+    let frame = path
+        .send(&source, turn, false, &mut channel, |doc| {
+            sign(&service, doc)
+        })
+        .unwrap()
+        .unwrap();
+    let probe = path
+        .reconcile(&source, &mut channel, |doc| sign(&service, doc))
+        .unwrap();
+    assert!(path
+        .receive(&home, &probe, &mut channel, |_| panic!(
+            "uncommitted copy acknowledged"
+        ))
+        .is_err());
+    let lost = path
+        .receive(&home, &frame, &mut channel, |doc| sign(&home_key, doc))
+        .unwrap();
+    source.personal_memory_forget(&s, &id).unwrap();
+    assert!(path.confirm(&source, &lost, &mut channel).is_err());
+    let old = page(&home, &h, 0, 10, |_, _| Ok(())).unwrap();
+    assert_eq!(old.memories.len(), 2);
+    drop(source);
+    let source = reopen(&sdir);
+    let mut channel = Channel::fixture([6; 32], |_, _, _| Ok(()));
+    let probe = path
+        .reconcile(&source, &mut channel, |doc| sign(&service, doc))
+        .unwrap();
+    for words in ["remove this", "keep this"] {
+        assert!(!std::str::from_utf8(&probe).unwrap().contains(words));
+    }
+    let mut altered: serde_json::Value = serde_json::from_slice(&probe).unwrap();
+    altered["body"]["Check"]["withdrawn"] = serde_json::json!([]);
+    assert!(path
+        .receive(
+            &home,
+            &serde_json::to_vec(&altered).unwrap(),
+            &mut channel,
+            |_| panic!("signed altered withdrawal")
+        )
+        .is_err());
+    for _ in 0..2 {
+        let receipt = path
+            .receive(&home, &probe, &mut channel, |doc| sign(&home_key, doc))
+            .unwrap();
+        path.confirm(&source, &receipt, &mut channel).unwrap();
+    }
+    assert!(old
+        .with_current::<()>(&home, &h, || panic!("released a stale page"))
+        .is_err());
+    drop(home);
+    let home = reopen(&hdir);
+    let current = page(&home, &h, 0, 10, |_, _| Ok(())).unwrap();
+    assert!(
+        matches!(current.memories.as_slice(), [History::Memory { text, .. }] if text == "keep this")
+    );
+    assert!(
+        !PersonalAssistantView::from(&home.personal_get(&h).unwrap())
+            .extra
+            .contains_key(memory::WITHDRAWALS)
+    );
+    assert_eq!(
+        joined_route(&source.personal_get(&s).unwrap()).unwrap(),
+        path.pins
+    );
+    drop((source, home));
+    std::fs::remove_dir_all(sdir).unwrap();
+    std::fs::remove_dir_all(hdir).unwrap();
+}
+
+#[tokio::test]
+async fn source_rechecks_the_expiry_boundary_on_the_immutable_copy() {
+    let (source, dir, id) = delivery_machine("reconcile-expiry");
+    let mut a = source.personal_get(&id).unwrap();
+    let mut fact = memory("short", "not permanent", 1);
+    fact.expires_at = Some(42);
+    a.facts.push(fact);
+    let mut stored = capture(&a, &route(&id, "home", 2).pins, 1, 40)
+        .unwrap()
+        .references();
+    stored.require_current(&a, 41).unwrap();
+    assert!(stored.require_current(&a, 42).is_err());
+    assert!(stored.require_current(&a, 0).is_err());
+    drop(source);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[tokio::test]
+async fn withdrawal_before_first_commit_blocks_late_delivery_and_allows_a_fresh_seal() {
+    let (source, sdir, s) = delivery_machine("withdraw-first");
+    let (home, hdir, h) = delivery_machine("withdraw-empty");
+    let service = new_key().unwrap();
+    let home_key = new_key().unwrap();
+    let mut path = route(&s, &h, 2);
+    path.pins.source = signing_identity(&service);
+    path.pins.home = signing_identity(&home_key);
+    let mut c = Channel::fixture([5; 32], |_, _, _| Ok(()));
+    let from_source = |doc: &_| sign(&service, doc);
+    let from_home = |doc: &_| sign(&home_key, doc);
+    source.personal_memory_add(&s, "old").unwrap();
+    let id = source
+        .personal_get(&s)
+        .unwrap()
+        .facts
+        .last()
+        .unwrap()
+        .id
+        .clone();
+    let turn = path.begin(&source, &mut c).unwrap();
+    let first = path
+        .prepare(&source, turn, false, &mut c, from_source)
+        .unwrap()
+        .unwrap();
+    let late = first
+        .with_current(&source, &mut c, |bytes| Ok(bytes.to_vec()))
+        .unwrap();
+    source
+        .personal_memory_correct(&s, &id, "corrected")
+        .unwrap();
+    assert!(first
+        .with_current::<()>(&source, &mut c, |_| panic!("sent after correction"))
+        .is_err());
+    let check = path
+        .prepare_reconcile(&source, &mut c, from_source)
+        .unwrap();
+    let bytes = check
+        .with_current(&source, &mut c, |bytes| Ok(bytes.to_vec()))
+        .unwrap();
+    let retired = path.receive(&home, &bytes, &mut c, from_home).unwrap();
+    assert!(first.confirm(&path, &source, &retired, &mut c).is_err());
+    check.confirm(&path, &source, &retired, &mut c).unwrap();
+    let a = source.personal_get(&s).unwrap();
+    assert!(quiet(&a) && !may_finish(&a) && joined_route(&a).is_err());
+    drop((source, home));
+    let (source, home) = (reopen(&sdir), reopen(&hdir));
+    assert!(path
+        .receive(&home, &late, &mut c, |_| panic!(
+            "acknowledged withdrawn seal"
+        ))
+        .is_err());
+    let next = path.begin(&source, &mut c).unwrap();
+    assert_ne!(next, turn);
+    let bytes = path
+        .send(&source, next, false, &mut c, from_source)
+        .unwrap()
+        .unwrap();
+    let receipt = path.receive(&home, &bytes, &mut c, from_home).unwrap();
+    path.confirm(&source, &receipt, &mut c).unwrap();
+    assert!(
+        matches!(page(&home,&h,0,10,|_,_|Ok(())).unwrap().memories.as_slice(),
+        [History::Memory{text,..}] if text=="corrected")
+    );
+    // Changing models or narrowing a source policy can restrict new writes.
+    // Neither should keep forgotten words on a previously joined home.
+    let id = source
+        .personal_get(&s)
+        .unwrap()
+        .facts
+        .last()
+        .unwrap()
+        .id
+        .clone();
+    home.change_assistant(&h, |a| {
+        a.profile = Some(serde_json::from_value(serde_json::json!({
+            "id":"second","display_name":"Other","backend":{"kind":"agent","tool":"gemini"},"access":"ask"
+        })).unwrap());
+        Ok(())
+    }).unwrap();
+    source
+        .change_assistant(&s, |a| {
+            a.privacy.allowed_endpoints = vec!["api.openai.com".into()];
+            Ok(())
+        })
+        .unwrap();
+    source.personal_memory_forget(&s, &id).unwrap();
+    let probe = path.reconcile(&source, &mut c, from_source).unwrap();
+    path.receive(&home, &probe, &mut c, from_home).unwrap();
+    drop(home);
+    let home = reopen(&hdir);
+    assert!(page(&home, &h, 0, 10, |_, _| Ok(()))
+        .unwrap()
+        .memories
+        .is_empty());
+    assert!(!serde_json::to_string(&Archive::open(&home).unwrap())
+        .unwrap()
+        .contains("corrected"));
+    drop((source, home));
+    std::fs::remove_dir_all(sdir).unwrap();
+    std::fs::remove_dir_all(hdir).unwrap();
+}
+
+#[tokio::test]
+async fn a_stop_during_signing_or_a_blocked_write_preserves_the_next_message() {
+    let (source, sdir, s) = delivery_machine("stopped-forward");
+    let (home, hdir, h) = delivery_machine("stopped-receipt");
+    let service = new_key().unwrap();
+    let home_key = new_key().unwrap();
+    let mut path = route(&s, &h, 2);
+    path.pins.source = signing_identity(&service);
+    path.pins.home = signing_identity(&home_key);
+    let mut c = Channel::fixture([5; 32], |_, _, _| Ok(()));
+    let turn = path.begin(&source, &mut c).unwrap();
+    let from_source = |doc: &_| sign(&service, doc);
+    let from_home = |doc: &_| sign(&home_key, doc);
+    let packet = path
+        .send(&source, turn, false, &mut c, from_source)
+        .unwrap()
+        .unwrap();
+    let first = path.receive(&home, &packet, &mut c, from_home).unwrap();
+    path.confirm(&source, &first, &mut c).unwrap();
+    for step in 0..3 {
+        let words = format!("held line {step}");
+        let event = source
+            .personal_send(&s, &format!("request-{step}"), &words)
+            .unwrap()
+            .event_id;
+        let stop = || source.personal_reply_cancel(&s, &format!("stop-{step}"), &event);
+        if step == 0 {
+            assert!(path
+                .prepare(&source, turn, false, &mut c, |doc| {
+                    stop()?;
+                    from_source(doc)
+                })
+                .is_err());
+        } else {
+            let ready = path
+                .prepare(&source, turn, false, &mut c, from_source)
+                .unwrap()
+                .unwrap();
+            let bytes = ready
+                .with_current(&source, &mut c, |bytes| Ok(bytes.to_vec()))
+                .unwrap();
+            if step == 2 {
+                // Already committed. Lose the receipt before Stop.
+                path.receive(&home, &bytes, &mut c, from_home).unwrap();
+            }
+            stop().unwrap();
+            assert!(ready
+                .with_current::<()>(&source, &mut c, |_| panic!("stopped frame released"))
+                .is_err());
+        }
+        let skip = path
+            .prepare(&source, turn, false, &mut c, from_source)
+            .unwrap()
+            .unwrap();
+        let bytes = skip
+            .with_current(&source, &mut c, |bytes| Ok(bytes.to_vec()))
+            .unwrap();
+        assert!(!std::str::from_utf8(&bytes).unwrap().contains(&words));
+        assert!(skip.confirm(&path, &source, &first, &mut c).is_err());
+        let ack = path.receive(&home, &bytes, &mut c, from_home).unwrap();
+        skip.confirm(&path, &source, &ack, &mut c).unwrap();
+    }
+    source.personal_send(&s, "last", "next message").unwrap();
+    let bytes = path
+        .send(&source, turn, false, &mut c, from_source)
+        .unwrap()
+        .unwrap();
+    let ack = path.receive(&home, &bytes, &mut c, from_home).unwrap();
+    path.confirm(&source, &ack, &mut c).unwrap();
+    let shown = page(&home, &h, 0, 20, |_, _| Ok(())).unwrap();
+    let messages = shown
+        .quotes
+        .iter()
+        .filter_map(|r| match r {
+            History::Quote { role, text, .. } if role == "human" => Some(text.as_str()),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(messages, ["held line 2", "next message"]);
     drop((source, home));
     std::fs::remove_dir_all(sdir).unwrap();
     std::fs::remove_dir_all(hdir).unwrap();

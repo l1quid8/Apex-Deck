@@ -1,4 +1,4 @@
-//! Native outbound read gate. No production endpoint advertises this ALPN.
+//! Native read gates. No production endpoint advertises this ALPN.
 //! Hold the authoritative journal's lock for each call, including the final
 //! synchronous handoff. Persist a retired renewal even on refusal. Never hold
 //! that lock while waiting for a proof, writable transport or another item.
@@ -10,7 +10,9 @@ use apex_provenance::alfred_membership::roster::{
 use iroh::endpoint::Connection;
 
 mod delivery;
+mod reader;
 pub use delivery::Home;
+pub use reader::Reader;
 
 pub const ALPN: &[u8] = b"apex-deck/alfred-read/1";
 const LABEL: &[u8] = b"EXPORTER-apex-deck-alfred-read-v1";

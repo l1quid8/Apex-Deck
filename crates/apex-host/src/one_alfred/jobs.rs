@@ -1,4 +1,4 @@
-//! Staged One Alfred routing and target receipts. Only the native status
+//! Staged One Alfred routing, home queue and target receipts. Only the native status
 //! adapter can dispatch a read. There is no command or network entry point.
 use apex_provenance::alfred_membership::roster::work::Scope;
 use apex_provenance::{verify, Signed, DOMAIN};
@@ -111,7 +111,8 @@ pub(super) fn route(machines: &[Machine], home: Key, needs: &Needs, asked: u64, 
     }
 }
 
-#[derive(Clone, Copy, Serialize)]
+#[derive(Clone, Copy, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub(super) struct Job {
     id: Id,
     pub scope: Scope,
@@ -211,6 +212,9 @@ impl Row {
 struct Book {
     version: u8,
     scope: Scope,
+    // Off erases work, but the same service must never reopen a retired join.
+    #[serde(default)]
+    retired: BTreeSet<Id>,
     #[serde(default)]
     boot: Id,
     off: bool,
@@ -228,6 +232,12 @@ struct Target<F> {
 impl<F: FnMut(&[u8]) -> Result<(), String>> Target<F> {
     /// None means a genuinely new agreement, never a failed read.
     pub fn open(scope: Scope, saved: Option<&[u8]>, save: F) -> Result<Self, String> {
+        Self::load(scope, saved, save, false)
+    }
+
+    /// Only Worker may request rotation, after checking both live links and
+    /// the new, committed handoff. Never replace a ledger containing work.
+    fn load(scope: Scope, saved: Option<&[u8]>, save: F, first: bool) -> Result<Self, String> {
         let mut book = match saved {
             Some(bytes) if bytes.len() <= MAX_BYTES => {
                 serde_json::from_slice(bytes).map_err(|_| "Unreadable Alfred job receipts")?
@@ -236,17 +246,34 @@ impl<F: FnMut(&[u8]) -> Result<(), String>> Target<F> {
             None => Book {
                 version: 1,
                 scope,
+                retired: BTreeSet::new(),
                 boot: [0; 16],
                 off: false,
                 rows: vec![],
             },
         };
         if book.version != 1
-            || book.scope != scope
+            || book.retired.len() >= MAX_JOBS
+            || book.retired.contains(&book.scope.agreement)
+            || book.retired.contains(&scope.agreement)
             || book.rows.len() > MAX_JOBS
             || (book.off && !book.rows.is_empty())
         {
             return Err("Invalid Alfred job scope".into());
+        }
+        if book.scope != scope {
+            if !first
+                || !book.off
+                || book.scope.alfred != scope.alfred
+                || book.scope.home != scope.home
+                || book.scope.machine != scope.machine
+                || book.retired.len() + 1 >= MAX_JOBS
+            {
+                return Err("Changed Alfred job agreement".into());
+            }
+            book.retired.insert(book.scope.agreement);
+            book.scope = scope;
+            book.off = false;
         }
         let mut ids = BTreeSet::new();
         let mut consumed = BTreeSet::new();
@@ -355,9 +382,7 @@ impl<F: FnMut(&[u8]) -> Result<(), String>> Target<F> {
         if self.book.rows[self.index(ticket)?].phase != Phase::Held {
             return Err("Alfred job is not held".into());
         }
-        Ok(
-            json!({"domain":DOMAIN,"kind":"alfred.still-wanted.v1","boot":self.book.boot,"job":ticket}),
-        )
+        Ok(sync_document(ticket, self.book.boot))
     }
 
     pub fn resume(&mut self, ticket: Ticket, proof: &Signed) -> Result<(), String> {
@@ -469,6 +494,10 @@ impl<F: FnMut(&[u8]) -> Result<(), String>> Target<F> {
         self.book.rows.clear();
         self.persist()
     }
+}
+
+fn sync_document(ticket: Ticket, boot: Id) -> Value {
+    json!({"domain":DOMAIN,"kind":"alfred.still-wanted.v1","boot":boot,"job":ticket})
 }
 
 pub(super) fn receipt_document(ticket: Ticket, result: &Outcome) -> Value {

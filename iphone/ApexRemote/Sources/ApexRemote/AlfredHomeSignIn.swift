@@ -6,7 +6,7 @@ import NIOCore
 import UIKit
 
 /// Native-only. Never register a handle for this session in ApexSshPlugin.
-/// Account selection supplies trusted pins and a freshly unlocked credential.
+/// Native account selection supplies the installation, trusted pins and a freshly unlocked credential.
 @MainActor
 final class AlfredHomeSignIn {
     private typealias Exchange = AlfredHomeExchange
@@ -61,7 +61,8 @@ final class AlfredHomeSignIn {
     }
 
     static func verify(host: String, port: Int, authentication: SSHAuthenticationMethod,
-                       pins: AlfredHomeExchange.Pins, bridge: CAPBridgeProtocol,
+                       pins: AlfredHomeExchange.Pins, installation: AlfredHomeExchange.Installation,
+                       bridge: CAPBridgeProtocol,
                        appUnlocked: @escaping () -> Bool) async throws {
         let saved = try AlfredEnrollmentIdentity.expectation(pins, bridge: bridge, appUnlocked: appUnlocked)
         let check = HostKeyCheck(known: pins.fingerprint)
@@ -72,7 +73,7 @@ final class AlfredHomeSignIn {
                                        saved: saved, client: client, check: check)
         defer { session.close() }
         try session.requireLive()
-        try await withTaskCancellationHandler(operation: { try await session.run() },
+        try await withTaskCancellationHandler(operation: { try await session.run(installation: installation) },
                                               onCancel: { Task { @MainActor in session.close() } })
     }
 
@@ -106,7 +107,7 @@ final class AlfredHomeSignIn {
         }
     }
 
-    private func run() async throws {
+    private func run(installation: Exchange.Installation) async throws {
         let center = NotificationCenter.default
         let observers = [UIApplication.willResignActiveNotification,
                          UIApplication.didEnterBackgroundNotification,
@@ -123,7 +124,7 @@ final class AlfredHomeSignIn {
         client.onDisconnect { [weak self] in Task { @MainActor in self?.close() } }
         deadline(10)
         do {
-            try await client.withExec("apex-daemon alfred-home-ssh-v1") { inbound, outbound in
+            try await client.withExec(pins.command(for: installation)) { inbound, outbound in
                 // Citadel awaits channel close before propagating errors.
                 // Revoke the button and biometric callback first, even if
                 // the underlying SSH connection remains open.

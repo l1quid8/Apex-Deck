@@ -8,14 +8,20 @@ use crate::{
 use apex_provenance::{
     alfred_membership::{
         challenge::{PendingMatch, Side},
-        roster::{signing_identity, Computer, Renewal, Roots, Site},
+        roster::{Computer, Renewal, Roots, Site},
     },
-    new_key, sign, Journal,
+    new_key, Journal,
 };
-use ring::signature::Ed25519KeyPair;
 
 const NOW: u64 = 1_800_000_000_000;
 const THREAD: &str = "status-trial";
+
+struct Trial<'a> {
+    hub: &'a Host,
+    home: &'a Ed25519KeyPair,
+    service: &'a Ed25519KeyPair,
+    link: &'a Ed25519KeyPair,
+}
 
 fn trial(
     label: &str,
@@ -23,7 +29,7 @@ fn trial(
         &Host,
         &str,
         &mut Session<'_, '_>,
-        &Ed25519KeyPair,
+        Trial<'_>,
         &mut Replica<'_>,
         &Ed25519KeyPair,
     ) -> Result<(), String>,
@@ -117,7 +123,7 @@ fn trial(
         binding,
     };
 
-    assert!(Worker::open(&host, &id, &mut session, true, NOW).is_err());
+    assert!(Worker::open(&host, &id, &service, &mut session, true, NOW).is_err());
     let handoff = Handoff::new(
         roots.alfred,
         attempt.id,
@@ -150,7 +156,13 @@ fn trial(
             handoff.receive(&hub, &frame, &mut destination, |doc| sign(&home_key, doc))?;
         handoff.confirm(&host, &receipt, &mut source)?;
     }
-    let result = test(&host, &id, &mut session, &home_key, &mut phone, &phone_key);
+    let fixtures = Trial {
+        hub: &hub,
+        home: &home_key,
+        service: &service,
+        link: &link,
+    };
+    let result = test(&host, &id, &mut session, fixtures, &mut phone, &phone_key);
     drop((host, hub));
     std::fs::remove_dir_all(&root).unwrap();
     std::fs::remove_dir_all(other).unwrap();
@@ -162,7 +174,7 @@ fn request(worker: &mut Worker<'_>, session: &mut Session<'_, '_>) -> Result<Sta
     let key = offer.machine.id;
     offer.machine.awake = false;
     assert!(
-        matches!(plan(session.home, std::slice::from_ref(&offer), THREAD, NOW, NOW)?, Plan::Wait(id) if id == key)
+        matches!(plan(session.home, std::slice::from_ref(&offer), THREAD, NOW, NOW)?, Plan::Wait(saved) if saved.job.scope.machine == key)
     );
     offer.machine.awake = true;
     let Plan::Send(request) = plan(session.home, &[offer], THREAD, NOW, NOW)? else {
@@ -175,8 +187,8 @@ fn request(worker: &mut Worker<'_>, session: &mut Session<'_, '_>) -> Result<Sta
 #[tokio::test]
 async fn actual_thread_status_rechecks_policy_replays_results_and_retires_on_off(
 ) -> Result<(), String> {
-    trial("jobs-effects", |host, id, session, home_key, _, _| {
-        let mut worker = Worker::open(host, id, session, true, NOW)?;
+    trial("jobs-effects", |host, id, session, keys, _, _| {
+        let mut worker = Worker::open(host, id, keys.service, session, true, NOW)?;
         let mut stale = worker.offer(session, THREAD, NOW)?;
         stale.scope.agreement[0] ^= 1;
         assert!(matches!(
@@ -210,15 +222,15 @@ async fn actual_thread_status_rechecks_policy_replays_results_and_retires_on_off
         session.binding[0] ^= 1;
         worker.status(session, &req, Step::Dispatch, NOW)?;
         assert!(worker.status(session, &req, Step::Dispatch, NOW).is_err());
-        let mut reboot = Worker::open(host, id, session, false, NOW)?;
+        let mut reboot = Worker::open(host, id, keys.service, session, false, NOW)?;
         assert!(worker.status(session, &req, Step::Poll, NOW).is_err());
         let result = Outcome::Done("idle".into());
         for _ in 0..2 {
             assert!(
-                matches!(reboot.status(session,&req,Step::Poll,NOW)?, Reply::Pending(Some(saved)) if saved == result)
+                matches!(reboot.status(session,&req,Step::Poll,NOW)?, Reply::Pending(Some(saved)) if saved.result == result)
             );
         }
-        let ack = sign(home_key, &receipt_document(req.job.ticket()?, &result))?;
+        let ack = sign(keys.home, &receipt_document(req.job.ticket()?, &result))?;
         reboot.status(session, &req, Step::Acknowledge(&ack), NOW)?;
         assert!(matches!(
             reboot.status(session, &req, Step::Poll, NOW)?,
@@ -232,7 +244,7 @@ async fn actual_thread_status_rechecks_policy_replays_results_and_retires_on_off
         assert!(reboot.status(session, &last, Step::Poll, NOW).is_err());
         Worker::retire(host, session.computer)?;
         Worker::retire(host, session.computer)?;
-        assert!(Worker::open(host, id, session, false, NOW).is_err());
+        assert!(Worker::open(host, id, keys.service, session, false, NOW).is_err());
         let bytes = authority_file::read(&host.store().root().join(RECEIPTS)).unwrap();
         let saved: Book = serde_json::from_slice(&bytes).unwrap();
         assert!(saved.off && saved.rows.is_empty());
@@ -245,26 +257,29 @@ async fn durable_stop_fresh_resume_interrupted_dispatch_and_pending_removal() ->
 {
     trial(
         "jobs-recovery",
-        |host, id, session, home_key, phone, phone_key| {
-            let mut worker = Worker::open(host, id, session, true, NOW)?;
+        |host, id, session, keys, phone, phone_key| {
+            let mut worker = Worker::open(host, id, keys.service, session, true, NOW)?;
             let stopped = request(&mut worker, session)?;
             worker.status(session, &stopped, Step::Stop, NOW)?;
             let req = request(&mut worker, session)?;
             worker.status(session, &req, Step::Accept, NOW)?;
-            let mut reboot = Worker::open(host, id, session, false, NOW)?;
+            let mut reboot = Worker::open(host, id, keys.service, session, false, NOW)?;
             reboot.status(session, &stopped, Step::Accept, NOW)?;
             assert!(reboot
                 .status(session, &stopped, Step::Dispatch, NOW)
                 .is_err());
             assert!(matches!(
                 reboot.status(session, &stopped, Step::Poll, NOW)?,
-                Reply::Pending(Some(Outcome::Stopped))
+                Reply::Pending(Some(Report {
+                    result: Outcome::Stopped,
+                    ..
+                }))
             ));
-            let Reply::Held(doc) = reboot.status(session, &req, Step::Accept, NOW)? else {
+            let Reply::Held(boot) = reboot.status(session, &req, Step::Accept, NOW)? else {
                 panic!()
             };
             assert!(reboot.status(session, &req, Step::Dispatch, NOW).is_err());
-            let proof = sign(home_key, &doc)?;
+            let proof = sign(keys.home, &sync_document(req.job.ticket()?, boot))?;
             reboot.status(session, &req, Step::Resume(&proof), NOW)?;
             assert!(reboot
                 .status(session, &req, Step::Resume(&proof), NOW)
@@ -273,10 +288,13 @@ async fn durable_stop_fresh_resume_interrupted_dispatch_and_pending_removal() ->
             reboot.locked(session, THREAD, NOW, |target, local| {
                 target.start(&req.job, local, NOW)
             })?;
-            let mut next = Worker::open(host, id, session, false, NOW)?;
+            let mut next = Worker::open(host, id, keys.service, session, false, NOW)?;
             assert!(matches!(
                 next.status(session, &req, Step::Poll, NOW)?,
-                Reply::Pending(Some(Outcome::Unknown))
+                Reply::Pending(Some(Report {
+                    result: Outcome::Unknown,
+                    ..
+                }))
             ));
             assert!(next.status(session, &req, Step::Dispatch, NOW).is_err());
             let final_job = request(&mut next, session)?;
@@ -298,8 +316,8 @@ async fn durable_stop_fresh_resume_interrupted_dispatch_and_pending_removal() ->
 #[tokio::test]
 async fn expiration_retires_the_renewal_and_does_not_revive_on_clock_rollback() -> Result<(), String>
 {
-    trial("jobs-expiry", |host, id, session, _, _, _| {
-        let mut worker = Worker::open(host, id, session, true, NOW)?;
+    trial("jobs-expiry", |host, id, session, keys, _, _| {
+        let mut worker = Worker::open(host, id, keys.service, session, true, NOW)?;
         let req = request(&mut worker, session)?;
         worker.status(session, &req, Step::Accept, NOW)?;
         assert!(worker
@@ -309,3 +327,5 @@ async fn expiration_retires_the_renewal_and_does_not_revive_on_clock_rollback() 
         Ok(())
     })
 }
+
+mod home;

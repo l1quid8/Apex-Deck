@@ -10,7 +10,13 @@ use crate::{
     personal_worker::{gateway, rooms},
     Host,
 };
-use apex_provenance::alfred_membership::roster::{Link, Replica};
+use apex_provenance::{
+    alfred_membership::roster::{signing_identity, Link, Replica},
+    sign,
+};
+use ring::signature::Ed25519KeyPair;
+
+mod queue;
 
 const RECEIPTS: &str = "alfred-jobs-v1.json";
 type Writer = Box<dyn FnMut(&[u8]) -> Result<(), String>>;
@@ -50,6 +56,8 @@ struct Offer {
     operation: Key,
 }
 
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct Status {
     thread: String,
     job: Job,
@@ -57,7 +65,7 @@ struct Status {
 
 enum Plan {
     Ask,
-    Wait(Key),
+    Wait(Status),
     Send(Status),
 }
 
@@ -85,20 +93,27 @@ fn plan(
         resource: Some(resource(thread)),
         ..Needs::default()
     };
-    Ok(match route(&machines, owner, &needs, asked, now) {
+    let selected = route(&machines, owner, &needs, asked, now);
+    Ok(match selected {
         Route::Ask => Plan::Ask,
-        Route::Wait(id) => Plan::Wait(id),
-        Route::Send(id) => {
+        Route::Wait(id) | Route::Send(id) => {
             let offer = offers
                 .iter()
                 .find(|o| {
-                    o.scope == members[&id] && o.machine.resources.contains_key(&resource(thread))
+                    o.machine.id == id
+                        && o.scope == members[&id]
+                        && o.machine.resources.contains_key(&resource(thread))
                 })
                 .ok_or("Missing Alfred route")?;
-            Plan::Send(Status {
+            let status = Status {
                 thread: thread.to_owned(),
                 job: Job::new(offer.scope, asked, offer.operation, random_id()?)?,
-            })
+            };
+            if offer.machine.awake {
+                Plan::Send(status)
+            } else {
+                Plan::Wait(status)
+            }
         }
     })
 }
@@ -182,7 +197,33 @@ impl LocalPolicy for Local<'_> {
 struct Worker<'a> {
     host: &'a Host,
     assistant: &'a str,
+    service: &'a Ed25519KeyPair,
     target: Target<Writer>,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Report {
+    result: Outcome,
+    proof: Signed,
+}
+
+impl Report {
+    fn document(ticket: Ticket, result: &Outcome) -> Value {
+        json!({"domain":DOMAIN,"kind":"alfred.thread-status-result.v1","job":ticket,"result":result})
+    }
+
+    fn verify(&self, ticket: Ticket) -> Result<(), String> {
+        match &self.result {
+            Outcome::Done(text) if matches!(text.as_str(), "working" | "idle") => {}
+            Outcome::Unknown | Outcome::Stopped => {}
+            _ => return Err("Unexpected Alfred status result".into()),
+        }
+        if verify(&ticket.scope.machine, &self.proof)? != Self::document(ticket, &self.result) {
+            return Err("Wrong Alfred status result".into());
+        }
+        Ok(())
+    }
 }
 
 enum Step<'a> {
@@ -196,8 +237,8 @@ enum Step<'a> {
 
 enum Reply {
     Saved,
-    Held(Value),
-    Pending(Option<Outcome>),
+    Held(Id),
+    Pending(Option<Report>),
 }
 
 impl<'a> Worker<'a> {
@@ -206,12 +247,16 @@ impl<'a> Worker<'a> {
     fn open(
         host: &'a Host,
         assistant: &'a str,
+        service: &'a Ed25519KeyPair,
         session: &mut Session<'_, '_>,
         first: bool,
         now: u64,
     ) -> Result<Self, String> {
         host.change_assistant(assistant, |a| {
             let scope = session.current(now)?;
+            if signing_identity(service) != scope.machine {
+                return Err("Wrong Alfred job signer".into());
+            }
             joined(a, scope)?;
             let path = host.store().root().join(RECEIPTS);
             let saved = match authority_file::read(&path) {
@@ -222,11 +267,15 @@ impl<'a> Worker<'a> {
             let save: Writer = Box::new(move |bytes| {
                 authority_file::write(&path, bytes).map_err(|e| e.to_string())
             });
-            let mut target = Target::open(scope, saved.as_deref(), save)?;
+            let mut target = Target::load(scope, saved.as_deref(), save, first)?;
+            if target.book.off {
+                return Err("Retired Alfred job agreement".into());
+            }
             target.persist()?; // fence out any previous owner, even with no held jobs
             Ok(Self {
                 host,
                 assistant,
+                service,
                 target,
             })
         })
@@ -322,15 +371,36 @@ impl<'a> Worker<'a> {
         now: u64,
     ) -> Result<Reply, String> {
         let job = &request.job;
+        let service = self.service;
         self.locked(session, &request.thread, now, |target, local| {
             let ticket = job.ticket()?;
             local.current(job.scope, now)?;
+            let report = |result| -> Result<Report, String> {
+                let proof = sign(service, &Report::document(ticket, &result))?;
+                Ok(Report { result, proof })
+            };
             match step {
-                Step::Stop => target.stop(ticket)?,
+                Step::Stop => {
+                    // Stop first even if access to the thread changed. A
+                    // restored home may have missed an already acknowledged
+                    // completion, so return the actual saved outcome.
+                    target.stop(ticket)?;
+                    local.authorize(job, now)?;
+                    let row = &target.book.rows[target.index(ticket)?];
+                    return Ok(Reply::Pending(match &row.phase {
+                        Phase::Finished(result) => Some(report(result.clone())?),
+                        _ => None,
+                    }));
+                }
                 Step::Accept => {
                     local.authorize(job, now)?;
-                    if target.accept(job, local, now)? == Phase::Held {
-                        return Ok(Reply::Held(target.sync_request(ticket)?));
+                    match target.accept(job, local, now)? {
+                        Phase::Held => return Ok(Reply::Held(target.book.boot)),
+                        Phase::Finished(result) => {
+                            return Ok(Reply::Pending(Some(report(result)?)))
+                        }
+                        Phase::Attempted | Phase::Stopping => return Ok(Reply::Pending(None)),
+                        Phase::Accepted => {}
                     }
                 }
                 Step::Resume(proof) => {
@@ -345,7 +415,8 @@ impl<'a> Worker<'a> {
                 }
                 Step::Poll => {
                     local.authorize(job, now)?;
-                    return Ok(Reply::Pending(target.pending(ticket, local, now)?));
+                    let result = target.pending(ticket, local, now)?;
+                    return Ok(Reply::Pending(result.map(report).transpose()?));
                 }
                 Step::Acknowledge(proof) => target.acknowledge(ticket, proof)?,
             }

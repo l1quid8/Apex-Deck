@@ -176,10 +176,23 @@ impl<F: FnMut(&mut Journal) -> Result<(), String>> Home<'_, F> {
             .await
             .map_err(|_| "Alfred history write timed out")??;
         }
-        output
-            .stream
-            .finish()
-            .map_err(|_| "Alfred history closed")?;
+        // The reader presents only on a clean FIN. Treat that as a dispatch
+        // too, even for an empty page or a pause after the final data byte.
+        history.with_current(host, id, || {
+            self.access(|roster| {
+                gate.checked(roster, Read::Chat, |_| Ok(()))?;
+                gate.checked(roster, Read::Memory, |_| {
+                    let now = crate::devices::now_ms();
+                    for row in &history.memories {
+                        check_expiry(row, now)?;
+                    }
+                    output
+                        .stream
+                        .finish()
+                        .map_err(|_| "Alfred history closed".into())
+                })
+            })
+        })?;
         if timeout(WAIT, output.stream.stopped())
             .await
             .map_err(|_| "Alfred history acknowledgement timed out")?

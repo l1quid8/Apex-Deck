@@ -1,5 +1,6 @@
 //! Only the staged native adapter holds a Channel. Never install plain
 //! snapshots, acknowledge an uncommitted write, or dispatch a forwarded line.
+use super::memory::Reconcile;
 use super::*;
 use apex_provenance::{
     alfred_membership::roster::{Link, Replica},
@@ -7,9 +8,10 @@ use apex_provenance::{
 };
 use serde_json::{json, Value};
 
-const MAX_PROOF: usize = 16 * 1024;
 const SEND: &str = "alfred.handoff.send.v1";
 const COMMIT: &str = "alfred.handoff.committed.v1";
+const CHECK: &str = "alfred.handoff.check.v1";
+const RETIRED: &str = "alfred.handoff.retired.v1";
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Side {
@@ -89,16 +91,45 @@ struct Forward {
     event: u64,
     at: u64,
     text: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    stopped: Option<Key>,
 }
 
 impl Forward {
     fn cursor(&self) -> Result<Cursor, String> {
+        if let Some(digest) = self.stopped {
+            if !self.text.is_empty() || self.at != 0 {
+                return Err("A stopped message cannot carry text".into());
+            }
+            return Ok(Cursor {
+                event: self.event,
+                digest,
+            });
+        }
         let bytes = serde_json::to_vec(self).map_err(|e| e.to_string())?;
         Ok(Cursor {
             event: self.event,
             digest: Sha256::digest(bytes).into(),
         })
     }
+
+    fn current(&self, a: &PersonalAssistant) -> bool {
+        let id = format!("pe-{}", self.event);
+        let Some(event) = a.events.iter().find(|e| e.id == id) else {
+            return false;
+        };
+        if self.stopped.is_some() {
+            return stopped(a, event);
+        }
+        untouched(a, event)
+            && event.received_at == self.at
+            && matches!(&event.source, EventSource::Human { text, .. } if text == &self.text)
+    }
+}
+
+fn stopped(a: &PersonalAssistant, event: &PersonalEvent) -> bool {
+    event.state == EventState::Failed && a.events.iter().any(|e|
+        matches!(&e.source, EventSource::Internal { what } if what == &format!("reply-stop:{}", event.id)))
 }
 
 #[derive(Serialize, Deserialize)]
@@ -106,6 +137,7 @@ impl Forward {
 enum Body {
     Final(Snapshot),
     Line(Forward),
+    Check(Reconcile),
 }
 
 #[derive(Serialize, Deserialize)]
@@ -115,11 +147,84 @@ struct Frame {
     proof: Signed,
 }
 
+/// An immutable transfer for exactly one connection. A blocked stream must
+/// reacquire the source privacy and membership guards on every subsequent
+/// write, including FIN. No mutable assistant state escapes to the transport.
+pub struct Prepared {
+    bytes: Vec<u8>,
+    expected: Value,
+    pins: Route,
+    binding: Key,
+    revision: u64,
+    folder: std::path::PathBuf,
+    expires: Option<u64>,
+    withdrawal_only: bool,
+}
+
+impl Prepared {
+    /// A valid receipt for a different cursor on this stream is not success.
+    pub fn confirm(
+        &self,
+        path: &Handoff,
+        source: &Host,
+        bytes: &[u8],
+        channel: &mut Channel<'_>,
+    ) -> Result<(), String> {
+        if path.pins != self.pins
+            || channel.binding != self.binding
+            || source.store().folder() != self.folder
+        {
+            return Err("Wrong Alfred transfer receipt".into());
+        }
+        let proof = verify(&self.pins.home, &decode::<Signed>(bytes, MAX_PROOF)?)?;
+        let mut expected = self.expected.clone();
+        if self.withdrawal_only && proof["kind"] == RETIRED {
+            expected["kind"] = json!(RETIRED);
+        }
+        if expected != proof {
+            return Err("Receipt does not match the pending Alfred transfer".into());
+        }
+        path.confirm_verified(source, proof, channel)
+    }
+
+    pub fn with_current<T>(
+        &self,
+        source: &Host,
+        channel: &mut Channel<'_>,
+        write: impl FnOnce(&[u8]) -> Result<T, String>,
+    ) -> Result<T, String> {
+        let _guard = crate::personal::authority_guard(source.store().folder());
+        let doc = source.store().personal()?.ok_or("Missing Alfred")?;
+        let a = doc
+            .assistants
+            .iter()
+            .find(|a| a.id == self.pins.source_id)
+            .ok_or("Missing Alfred")?;
+        if self.folder != source.store().folder()
+            || channel.binding != self.binding
+            || self.revision != a.revision
+            || !quiet(a)
+        {
+            return Err("Stale Alfred transfer".into());
+        }
+        if !self.withdrawal_only {
+            check_source(a)?;
+        }
+        channel.authorize(Side::Source, &self.pins)?;
+        let at = now();
+        if at == 0 || self.expires.is_some_and(|end| at >= end) {
+            return Err("Alfred memory expired during transfer".into());
+        }
+        write(&self.bytes)
+    }
+}
+
 impl Body {
     fn ticket(&self) -> Result<(Key, Option<Cursor>), String> {
         match self {
             Self::Final(copy) => Ok((copy.manifest.digest, None)),
             Self::Line(line) => Ok((line.seal, Some(line.cursor()?))),
+            Self::Check(check) => Ok((check.seal, None)),
         }
     }
 }
@@ -152,6 +257,7 @@ fn inbox(a: &PersonalAssistant) -> Result<Vec<Forward>, String> {
 pub(super) fn quotes(a: &PersonalAssistant, index: &[Manifest]) -> Result<Vec<History>, String> {
     inbox(a)?
         .into_iter()
+        .filter(|line| line.stopped.is_none())
         .map(|line| {
             let m = index
                 .iter()
@@ -179,6 +285,94 @@ impl Handoff {
                "binding":binding, "seal":seal, "line":line})
     }
 
+    fn check_document(&self, kind: &str, binding: Key, check: &Reconcile) -> Value {
+        let mut doc = self.document(kind, binding, check.seal, None);
+        doc["withdrawn"] = json!(check.withdrawn);
+        doc
+    }
+
+    fn send_document(&self, binding: Key, body: &Body) -> Result<Value, String> {
+        let (seal, cursor) = body.ticket()?;
+        let mut doc = self.document(SEND, binding, seal, cursor);
+        if let Body::Line(Forward {
+            stopped: Some(_),
+            after,
+            ..
+        }) = body
+        {
+            doc["stoppedAfter"] = json!(after);
+        }
+        Ok(doc)
+    }
+
+    /// Ask what committed before retransmitting an uncertain seal. This also
+    /// withdraws stale facts after joining. Only row numbers cross the link.
+    pub fn prepare_reconcile(
+        &self,
+        source: &Host,
+        channel: &mut Channel<'_>,
+        sign: impl FnOnce(&Value) -> Result<Signed, String>,
+    ) -> Result<Prepared, String> {
+        let current = |a: &PersonalAssistant| -> Result<Reconcile, String> {
+            let Some(State::Sealed(m) | State::Joined { manifest: m, .. }) = state(a)? else {
+                return Err("Alfred has no sealed history".into());
+            };
+            if m.route != self.pins {
+                return Err("Changed Alfred handoff".into());
+            }
+            let check = Reconcile::current(source, a, &m)?;
+            if check.withdrawn.is_empty() {
+                check_source(a)?;
+                if m.allowed != a.privacy.allowed_endpoints {
+                    return Err("Changed Alfred privacy".into());
+                }
+            }
+            Ok(check)
+        };
+        channel.authorize(Side::Source, &self.pins)?;
+        let check = current(&source.personal_get(&self.pins.source_id)?)?;
+        let doc = self.check_document(CHECK, channel.binding, &check);
+        let proof = sign(&doc)?;
+        if verify(&self.pins.source, &proof)? != doc {
+            return Err("Wrong Alfred recovery signature".into());
+        }
+        source.change_assistant(&self.pins.source_id, |a| {
+            if current(a)? != check {
+                return Err("Alfred memory changed during recovery".into());
+            }
+            channel.authorize(Side::Source, &self.pins)?;
+            let withdrawal_only = !check.withdrawn.is_empty();
+            let expected = self.check_document(COMMIT, channel.binding, &check);
+            let bytes = encode(
+                &Frame {
+                    body: Body::Check(check),
+                    proof,
+                },
+                MAX_PROOF,
+            )?;
+            Ok(Prepared {
+                bytes,
+                expected,
+                pins: self.pins.clone(),
+                binding: channel.binding,
+                revision: a.revision,
+                folder: source.store().folder().to_owned(),
+                expires: None,
+                withdrawal_only,
+            })
+        })
+    }
+
+    #[cfg(test)]
+    pub(super) fn reconcile(
+        &self,
+        source: &Host,
+        channel: &mut Channel<'_>,
+        sign: impl FnOnce(&Value) -> Result<Signed, String>,
+    ) -> Result<Vec<u8>, String> {
+        Ok(self.prepare_reconcile(source, channel, sign)?.bytes)
+    }
+
     /// Return the durable turn even when recovering after a lost response.
     pub fn begin(&self, source: &Host, channel: &mut Channel<'_>) -> Result<u64, String> {
         channel.authorize(Side::Source, &self.pins)?;
@@ -187,14 +381,14 @@ impl Handoff {
 
     /// Send the immutable final copy, then one outstanding chat line at a
     /// time. Reconnect with a fresh Channel and sign the same content again.
-    pub fn send(
+    pub fn prepare(
         &self,
         source: &Host,
         turn: u64,
         call_active: bool,
         channel: &mut Channel<'_>,
         sign: impl FnOnce(&Value) -> Result<Signed, String>,
-    ) -> Result<Option<Vec<u8>>, String> {
+    ) -> Result<Option<Prepared>, String> {
         channel.authorize(Side::Source, &self.pins)?;
         let body = match state(&source.personal_get(&self.pins.source_id)?)? {
             Some(State::Joined { .. }) => match self.next_line(source, turn)? {
@@ -204,12 +398,13 @@ impl Handoff {
             _ => Body::Final(self.seal(source, turn, call_active)?),
         };
         let (seal, cursor) = body.ticket()?;
-        let doc = self.document(SEND, channel.binding, seal, cursor);
+        let doc = self.send_document(channel.binding, &body)?;
         let proof = sign(&doc)?;
         if verify(&self.pins.source, &proof)? != doc {
             return Err("Wrong Alfred source signature".into());
         }
-        let frame = encode(&Frame { body, proof }, MAX_BYTES + MAX_PROOF)?;
+        let mut packet = Frame { body, proof };
+        let frame = encode(&packet, MAX_PACKET)?;
         // Signing can block. A local privacy edit, removal or earlier
         // delivery winning that race must prevent releasing stale bytes.
         source.change_assistant(&self.pins.source_id, |a| {
@@ -226,8 +421,47 @@ impl Handoff {
                 return Err("Changed Alfred handoff".into());
             }
             channel.authorize(Side::Source, &self.pins)?;
-            Ok(Some(frame))
+            if matches!(&packet.body, Body::Line(line) if !line.current(a)) {
+                return Err("Queued Alfred message changed during signing".into());
+            }
+            let expires = if let Body::Final(copy) = &mut packet.body {
+                copy.require_current(a, now())?;
+                copy.rows
+                    .iter()
+                    .filter_map(|row| match row {
+                        History::Memory { expires, .. } => *expires,
+                        _ => None,
+                    })
+                    .min()
+            } else {
+                None
+            };
+            Ok(Some(Prepared {
+                bytes: frame,
+                expected: self.document(COMMIT, channel.binding, seal, cursor),
+                pins: self.pins.clone(),
+                binding: channel.binding,
+                revision: a.revision,
+                folder: source.store().folder().to_owned(),
+                expires,
+                withdrawal_only: false,
+            }))
         })
+    }
+
+    // Fixture-only access to bytes for malformed-frame and replay tests.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn send(
+        &self,
+        source: &Host,
+        turn: u64,
+        call_active: bool,
+        channel: &mut Channel<'_>,
+        sign: impl FnOnce(&Value) -> Result<Signed, String>,
+    ) -> Result<Option<Vec<u8>>, String> {
+        Ok(self
+            .prepare(source, turn, call_active, channel, sign)?
+            .map(|p| p.bytes))
     }
 
     /// The signing callback only sees a closed receipt after change_assistant
@@ -240,54 +474,104 @@ impl Handoff {
         sign: impl FnOnce(&Value) -> Result<Signed, String>,
     ) -> Result<Vec<u8>, String> {
         channel.authorize(Side::Home, &self.pins)?;
-        let Frame { body, proof } = decode(bytes, MAX_BYTES + MAX_PROOF)?;
+        let Frame { body, proof } = decode(bytes, MAX_PACKET)?;
         let (seal, cursor) = body.ticket()?;
+        let expected = match &body {
+            Body::Check(check) => self.check_document(CHECK, channel.binding, check),
+            _ => self.send_document(channel.binding, &body)?,
+        };
         if proof.payload.len() > MAX_PROOF
             || proof.signature.len() > 128
-            || verify(&self.pins.source, &proof)?
-                != self.document(SEND, channel.binding, seal, cursor)
+            || verify(&self.pins.source, &proof)? != expected
         {
             return Err("Wrong Alfred transfer proof".into());
         }
         channel.authorize(Side::Home, &self.pins)?;
+        let mut doc = self.document(COMMIT, channel.binding, seal, cursor);
         match body {
             Body::Final(copy) => self.install(home, &copy)?,
             Body::Line(line) => self.store_line(home, line)?,
+            Body::Check(check) => {
+                let kind = if check.apply(home, self)? {
+                    COMMIT
+                } else {
+                    RETIRED
+                };
+                doc = self.check_document(kind, channel.binding, &check);
+            }
         }
         channel.authorize(Side::Home, &self.pins)?;
-        let doc = self.document(COMMIT, channel.binding, seal, cursor);
         let receipt = sign(&doc)?;
         if verify(&self.pins.home, &receipt)? != doc {
             return Err("Wrong Alfred home signature".into());
         }
+        channel.authorize(Side::Home, &self.pins)?;
         encode(&receipt, MAX_PROOF)
     }
 
+    #[cfg(any(test, feature = "test-support"))]
     pub fn confirm(
         &self,
         source: &Host,
         bytes: &[u8],
         channel: &mut Channel<'_>,
     ) -> Result<(), String> {
-        channel.authorize(Side::Source, &self.pins)?;
         let proof = verify(&self.pins.home, &decode::<Signed>(bytes, MAX_PROOF)?)?;
+        self.confirm_verified(source, proof, channel)
+    }
+
+    fn confirm_verified(
+        &self,
+        source: &Host,
+        proof: Value,
+        channel: &mut Channel<'_>,
+    ) -> Result<(), String> {
+        channel.authorize(Side::Source, &self.pins)?;
         source.change_assistant(&self.pins.source_id, |a| {
             check_source(a)?;
-            let (manifest, delivered, pending) = match state(a)? {
-                Some(State::Sealed(m)) => (m, None, None),
+            let (manifest, delivered, pending, sealed) = match state(a)? {
+                Some(State::Sealed(m)) => (m, None, None, true),
                 Some(State::Joined {
                     manifest,
                     delivered,
                     pending,
-                }) => (manifest, delivered, pending),
+                }) => (manifest, delivered, pending, false),
                 _ => return Err("Alfred is not sealed".into()),
             };
             if manifest.route != self.pins || a.privacy.allowed_endpoints != manifest.allowed {
                 return Err("Changed Alfred handoff".into());
             }
-            let matches =
-                |cursor| proof == self.document(COMMIT, channel.binding, manifest.digest, cursor);
-            if matches(None) || delivered.is_some() && matches(delivered) {
+            let binding = channel.binding;
+            let matches = |cursor| proof == self.document(COMMIT, binding, manifest.digest, cursor);
+            let recovered = proof.get("withdrawn").is_some();
+            if sealed || recovered {
+                let check = Reconcile::current(source, a, &manifest)?;
+                if recovered {
+                    if sealed
+                        && !check.withdrawn.is_empty()
+                        && proof == self.check_document(RETIRED, channel.binding, &check)
+                    {
+                        // Home has durably barred this exact old seal. Permit
+                        // a fresh snapshot, never restart local reasoning.
+                        channel.authorize(Side::Source, &self.pins)?;
+                        return save(
+                            a,
+                            State::Leaving {
+                                route: self.pins.clone(),
+                                turn: a.revision.checked_add(1).ok_or("Alfred turn exhausted")?,
+                                until: 0,
+                            },
+                        );
+                    }
+                    if proof != self.check_document(COMMIT, channel.binding, &check) {
+                        return Err("Stale Alfred recovery receipt".into());
+                    }
+                } else if !check.withdrawn.is_empty() {
+                    return Err("Reconcile Alfred memory before joining".into());
+                }
+            }
+            channel.authorize(Side::Source, &self.pins)?;
+            if recovered || matches(None) || delivered.is_some() && matches(delivered) {
                 return save(
                     a,
                     State::Joined {
@@ -337,7 +621,23 @@ impl Handoff {
                     e.id.strip_prefix("pe-")
                         .and_then(|s| s.parse::<u64>().ok())
                         .ok_or("Invalid Alfred event")?;
-                if event <= after || !untouched(a, e) {
+                if event <= after {
+                    continue;
+                }
+                // A stopped pending line may already have arrived. Preserve
+                // its original cursor, never transmit its words again, and
+                // require the home's receipt before advancing past it.
+                if let Some(cursor) = pending.filter(|p| p.event == event && stopped(a, e)) {
+                    return Ok(Some(Forward {
+                        seal: manifest.digest,
+                        after,
+                        event,
+                        at: 0,
+                        text: String::new(),
+                        stopped: Some(cursor.digest),
+                    }));
+                }
+                if !untouched(a, e) {
                     continue;
                 }
                 let line = Forward {
@@ -346,6 +646,7 @@ impl Handoff {
                     event,
                     at: e.received_at,
                     text: text.clone(),
+                    stopped: None,
                 };
                 let cursor = line.cursor()?;
                 if event > a.counters.event || pending.is_some_and(|p| p != cursor) {
@@ -379,14 +680,18 @@ impl Handoff {
             let mut lines = inbox(a)?;
             let mut after = m.through_event;
             for old in lines.iter().filter(|l| l.seal == line.seal) {
-                if old == &line {
+                if old == &line
+                    || line.stopped.is_some()
+                        && line.after == old.after
+                        && line.cursor()? == old.cursor()?
+                {
                     return Ok(());
                 }
                 after = old.event;
             }
             if line.after != after
                 || line.event <= after
-                || line.text.trim().is_empty()
+                || (line.stopped.is_none() && line.text.trim().is_empty())
                 || line.text.len() > crate::personal::MAX_TEXT_BYTES
                 || lines.len() >= 256
             {

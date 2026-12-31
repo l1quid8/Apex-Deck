@@ -1,0 +1,260 @@
+//! One home-initiated page. Nothing reaches the caller until a clean FIN,
+//! validation of the entire page, and a final check in the reader's journal.
+use super::{evidence, now_ms, Connection, Evidence, ReadChallenge, Replica, MAX_PROOF_BYTES};
+use crate::alfred_link::WAIT;
+use apex_host::one_alfred::handoff::History;
+use apex_provenance::{
+    alfred_membership::roster::{
+        enrollment::{Installation, Store},
+        Head, Site,
+    },
+    Journal,
+};
+use iroh::endpoint::RecvStream;
+use std::{collections::BTreeSet, future::poll_fn, pin::Pin, task::Poll};
+use tokio::{
+    io::{AsyncBufReadExt, AsyncReadExt, BufReader},
+    sync::Mutex,
+    time::{timeout, timeout_at, Instant},
+};
+
+// Host pages each class separately. Allow the 8 MiB archive plus the 1 MiB
+// inbox and room for converting inbox entries to their quoted wire form.
+const PER_CLASS: usize = 100;
+const PAGE_BYTES: usize = 10 * 1024 * 1024;
+const INVALID: &str = "Invalid Alfred history page";
+
+/// Supplied by the protected phone or computer installation. Neither the
+/// signing identity nor the home pin comes from a stream or a Deck request.
+pub struct Reader<'a, F> {
+    pub local: Installation<'a>,
+    pub store: &'a Mutex<Store<F>>,
+}
+
+struct Session {
+    connection: Connection,
+    channel: Evidence,
+    head: Head,
+    deadline: u64,
+    last_ms: u64,
+}
+
+impl Session {
+    // A newer list or a later renewal cannot extend the original proof.
+    fn check(&mut self, roster: &mut Replica<'_>) -> Result<u64, String> {
+        let now = now_ms();
+        if roster.current_until(now)?.is_none()
+            || now == 0
+            || now < self.last_ms
+            || now >= self.deadline
+            || roster.head() != self.head
+            || evidence(&self.connection)? != self.channel
+        {
+            return Err("Alfred reader is no longer current".into());
+        }
+        self.last_ms = now;
+        Ok(now)
+    }
+}
+
+impl<F: FnMut(&mut Journal) -> Result<(), String>> Reader<'_, F> {
+    fn access<T>(
+        &self,
+        check: impl FnOnce(&mut Replica<'_>) -> Result<T, String>,
+    ) -> Result<T, String> {
+        let local = self.local;
+        self.store
+            .try_lock()
+            .map_err(|_| "Alfred membership is busy")?
+            .with_replica(local.uid, local.folder, local.roots, local.site, check)
+    }
+
+    async fn prove(&self, connection: Connection) -> Result<(Session, RecvStream), String> {
+        // answer_read also permits a joined machine serving its own data.
+        // Only the independently pinned home can serve this shared archive.
+        if self.local.site == Site::Home
+            || connection.remote_id().as_bytes() != &self.local.roots.home
+        {
+            return Err("Expected a reader connected to its Alfred home".into());
+        }
+        let channel = evidence(&connection)?;
+        let (mut output, mut input) = connection
+            .accept_bi()
+            .await
+            .map_err(|_| "Alfred read connection ended")?;
+        let mut header = [0; 4];
+        input
+            .read_exact(&mut header)
+            .await
+            .map_err(|_| "Missing Alfred challenge")?;
+        let size = u32::from_be_bytes(header) as usize;
+        if !(1..=MAX_PROOF_BYTES).contains(&size) {
+            return Err("Invalid Alfred challenge length".into());
+        }
+        let mut bytes = vec![0; size];
+        input
+            .read_exact(&mut bytes)
+            .await
+            .map_err(|_| "Incomplete Alfred challenge")?;
+        let challenge: ReadChallenge =
+            serde_json::from_slice(&bytes).map_err(|_| "Invalid Alfred challenge")?;
+        let (mut session, answer) = self.access(|roster| {
+            let now = now_ms();
+            let deadline = roster
+                .current_until(now)?
+                .ok_or("Alfred reader is not current")?;
+            let answer =
+                roster.answer_read(evidence(&connection)?, &challenge, self.local.signer, now)?;
+            Ok((
+                Session {
+                    connection,
+                    channel,
+                    head: roster.head(),
+                    deadline,
+                    last_ms: now,
+                },
+                answer,
+            ))
+        })?;
+        let proof = serde_json::to_vec(&answer).map_err(|_| "Invalid Alfred read proof")?;
+        if proof.len() > MAX_PROOF_BYTES {
+            return Err("Oversized Alfred read proof".into());
+        }
+        // Release the journal between polls, even on a short proof write.
+        // Finish the complete proof in the same check as its final byte.
+        let mut remaining = proof.as_slice();
+        while !remaining.is_empty() {
+            let n = poll_fn(|cx| {
+                let progress = self.access(|roster| {
+                    session.check(roster)?;
+                    match Pin::new(&mut output).poll_write(cx, remaining) {
+                        Poll::Pending => Ok(Poll::Pending),
+                        Poll::Ready(Err(_) | Ok(0)) => Err("Alfred read proof failed".into()),
+                        Poll::Ready(Ok(n)) => {
+                            if n == remaining.len() {
+                                output.finish().map_err(|_| "Alfred read proof closed")?;
+                            }
+                            Ok(Poll::Ready(n))
+                        }
+                    }
+                })?;
+                progress.map(Ok::<_, String>)
+            })
+            .await?;
+            remaining = &remaining[n..];
+        }
+        Ok((session, input))
+    }
+
+    /// Present borrowed, inert history exactly once, synchronously under the
+    /// local membership lock. The sink must not re-enter the store, enqueue
+    /// work or retain a copy. No page, bytes or reusable grant are returned.
+    pub async fn receive(
+        &self,
+        connection: Connection,
+        present: impl FnOnce(&[History]) -> Result<(), String>,
+    ) -> Result<usize, String> {
+        let (mut session, input) = timeout(WAIT, self.prove(connection))
+            .await
+            .map_err(|_| "Alfred read proof timed out")??;
+        let deadline = Instant::now() + WAIT;
+        let rows = timeout_at(
+            deadline,
+            read_page(input, || self.access(|roster| session.check(roster))),
+        )
+        .await
+        .map_err(|_| "Alfred history read timed out")??;
+        let expires = validate(&rows)?;
+        self.access(|roster| {
+            let now = session.check(roster)?;
+            if Instant::now() >= deadline || expires.is_some_and(|end| now >= end) {
+                return Err("Expired Alfred history page".into());
+            }
+            present(&rows)?;
+            Ok(rows.len())
+        })
+    }
+}
+
+async fn read_page(
+    input: impl tokio::io::AsyncRead + Unpin,
+    mut check: impl FnMut() -> Result<u64, String>,
+) -> Result<Vec<History>, String> {
+    // Read one byte beyond the budget so exhaustion cannot simulate FIN.
+    let mut input = BufReader::new(input.take(PAGE_BYTES as u64 + 1));
+    let mut remaining = PAGE_BYTES;
+    let mut rows = Vec::new();
+    let mut line = Vec::new();
+    loop {
+        line.clear();
+        let n = input
+            .read_until(b'\n', &mut line)
+            .await
+            .map_err(|_| "Incomplete Alfred history")?;
+        if n == 0 {
+            return Ok(rows);
+        }
+        remaining = remaining.checked_sub(n).ok_or(INVALID)?;
+        if line.pop() != Some(b'\n') || rows.len() >= 2 * PER_CLASS {
+            return Err(INVALID.into());
+        }
+        let now = check()?;
+        let row = serde_json::from_slice(&line).map_err(|_| INVALID)?;
+        if matches!(&row, History::Memory { expires: Some(end), .. } if now >= *end) {
+            return Err("Expired Alfred memory".into());
+        }
+        rows.push(row);
+    }
+}
+
+// Mirror the Host's page shape. Chat is oldest first, followed by unique
+// memories newest first. Pending work and interrupted events stay off wire.
+fn validate(rows: &[History]) -> Result<Option<u64>, String> {
+    let mut ids = BTreeSet::new();
+    let mut memories = BTreeSet::new();
+    let mut last_chat = 0;
+    let mut last_memory = u64::MAX;
+    let mut earliest = None;
+    for (index, row) in rows.iter().enumerate() {
+        let (id, text) = match row {
+            History::Quote { role, .. }
+                if !matches!(role.as_str(), "human" | "assistant" | "system") =>
+            {
+                return Err(INVALID.into())
+            }
+            History::Quote { id, at, text, .. } | History::SavedReply { id, at, text } => {
+                if index >= PER_CLASS || !memories.is_empty() || *at < last_chat {
+                    return Err(INVALID.into());
+                }
+                last_chat = *at;
+                (id, text)
+            }
+            History::Memory {
+                id,
+                at,
+                text,
+                expires,
+            } => {
+                if memories.len() >= PER_CLASS || !memories.insert(text) || *at > last_memory {
+                    return Err(INVALID.into());
+                }
+                last_memory = *at;
+                if let Some(end) = expires {
+                    if end <= at {
+                        return Err(INVALID.into());
+                    }
+                    earliest = Some(earliest.unwrap_or(*end).min(*end));
+                }
+                (id, text)
+            }
+            _ => return Err(INVALID.into()),
+        };
+        if id.trim().is_empty() || !ids.insert(id) || text.trim().is_empty() {
+            return Err(INVALID.into());
+        }
+    }
+    Ok(earliest)
+}
+
+#[cfg(test)]
+mod tests;

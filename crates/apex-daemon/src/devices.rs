@@ -96,6 +96,10 @@ pub struct Devices {
     /// and nothing is written, rather than forget a revoke.
     state: Mutex<Result<Registry, String>>,
     revoked: broadcast::Sender<String>,
+    // One private SSH prompt per running registry. Never hold the registry
+    // state lock while waiting for the person to make a decision.
+    #[cfg(all(unix, feature = "remote"))]
+    pub(crate) home_sign_in: tokio::sync::Mutex<()>,
     /// Tests: make the folder sync after the rename fail.
     #[cfg(test)]
     pub fail_sync: std::sync::atomic::AtomicBool,
@@ -166,6 +170,8 @@ impl Devices {
             path,
             state: Mutex::new(state),
             revoked: broadcast::channel(REVOKE_CAPACITY).0,
+            #[cfg(all(unix, feature = "remote"))]
+            home_sign_in: Default::default(),
             #[cfg(test)]
             fail_sync: Default::default(),
         }

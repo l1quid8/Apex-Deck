@@ -3,6 +3,7 @@
 import assert from "node:assert/strict";
 import { readFileSync, readdirSync } from "node:fs";
 import test from "node:test";
+import { hostChannelConfig } from "../src/phone/sshScripts.ts";
 
 const ios = "iphone/ApexRemote/Sources/ApexRemote";
 const android = "android/app/src/main/java/dev/apexdeck/phone";
@@ -26,10 +27,21 @@ test("only private native home verification may use the enrollment key", () => {
   assert.match(swift, /approveHome\(_ approval: AlfredHomeSignIn\.Approval[\s\S]+approval\.consume\(\)[\s\S]+intent\.decision\(\)[\s\S]+key\.signature\(for: bytes\)[\s\S]+SecItemAdd/);
 });
 
+test("iPhone home sign-in uses only the selected VPS binary for the pinned channel", () => {
+  assert.match(session, /installation: AlfredHomeExchange\.Installation/);
+  assert.match(session, /withExec\(pins\.command\(for: installation\)\)/);
+  assert.equal(session.match(/\.withExec\(/g)?.length, 1);
+  const commands = [...exchange.matchAll(/return #?"(exec .+?)"#?$/gm)].map(match => match[1]);
+  const expected = ["stable", "nightly"].flatMap(channel => {
+    const { systemBin, userBin } = hostChannelConfig(channel);
+    return [`exec ${systemBin} alfred-home-ssh-v1`, `exec "${userBin}" alfred-home-ssh-v1`];
+  });
+  assert.deepEqual(commands.sort(), expected.sort());
+});
+
 test("iPhone server authorization belongs to a fresh private SSH stream and a native press", () => {
   assert.match(session, /HostKeyCheck\(known: pins\.fingerprint\)[\s\S]+hostKeyValidator: \.custom\(check\), reconnect: \.never/);
   assert.doesNotMatch(session, /CAPPluginCall|connections\.|SavedSignIn|call\.get/);
-  assert.match(session, /withExec\("apex-daemon alfred-home-ssh-v1"\)/);
   assert.match(session, /withExec\([\s\S]+defer \{ if !completed \{ self\.close\(\) \} \}[\s\S]+for try await piece[\s\S]+case \.accepted = self\.phase[\s\S]+completed = true/);
   assert.match(session, /phase = \.closed[\s\S]+authorization\?\.cancel\(\)[\s\S]+alert\?\.dismiss[\s\S]+auth\?\.invalidate/);
   assert.match(session, /trust\.isEnabled = false[\s\S]+present\(sheet[\s\S]+trust\.isEnabled = true/);

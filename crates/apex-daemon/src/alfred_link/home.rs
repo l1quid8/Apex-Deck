@@ -27,7 +27,9 @@ const TTL: u64 = 10 * 60 * 1000;
 const LIMIT: usize = 16 * 1024;
 type Key = [u8; 32];
 
-pub mod ssh;
+#[cfg(any(unix, test))]
+#[allow(dead_code)] // No production SSH subsystem registers this yet.
+pub(crate) mod ssh;
 
 /// Native-only values from a completed SSH sign-in. Never accept the observed
 /// fingerprint or channel binding from the advertised machine or a web page.

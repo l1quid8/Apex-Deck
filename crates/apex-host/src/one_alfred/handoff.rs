@@ -16,12 +16,15 @@ const IMPORTS: &str = "alfredHistoryV1";
 const INBOX: &str = "alfredInboxV1";
 const DRAIN: u64 = 120_000;
 const MAX_BYTES: usize = 8 * 1024 * 1024;
+pub const MAX_PROOF: usize = 16 * 1024;
+pub const MAX_PACKET: usize = MAX_BYTES + MAX_PROOF;
 const HISTORY: &str = "alfred-history-v1.json";
 type Key = [u8; 32];
 
 mod exchange;
+mod memory;
 use exchange::Cursor;
-pub use exchange::{Channel, Side};
+pub use exchange::{Channel, Prepared, Side};
 
 /// Native code must establish these pins independently of any received copy.
 #[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
@@ -140,6 +143,7 @@ pub(crate) fn client_extra(a: &PersonalAssistant) -> serde_json::Map<String, ser
     extra.remove(SOURCE);
     extra.remove(IMPORTS);
     extra.remove(INBOX);
+    extra.remove(memory::WITHDRAWALS);
     extra
 }
 
@@ -157,6 +161,10 @@ pub enum History {
         at: u64,
         expires: Option<u64>,
         text: String,
+    },
+    /// Home archive only. Preserves the signed seal after retiring a fact.
+    Withdrawn {
+        digest: String,
     },
     // Kept distinct from quotes, approvals and executable events. Only a
     // request still awaiting its first answer may later be forwarded.
@@ -183,16 +191,32 @@ struct Snapshot {
     rows: Vec<History>,
 }
 
+fn memory_digest(row: &History) -> Result<String, String> {
+    let bytes = serde_json::to_vec(row).map_err(|e| e.to_string())?;
+    Ok(format!("{:x}", Sha256::digest(bytes)))
+}
+
 fn fingerprint(manifest: &Manifest, rows: &[History]) -> Result<Key, String> {
+    // Bind each memory individually. A withdrawal replaces the text with
+    // its commitment without changing the identity of the whole transfer.
+    let committed = rows
+        .iter()
+        .map(|row| match row {
+            History::Memory { .. } => Ok(std::borrow::Cow::Owned(History::Withdrawn {
+                digest: memory_digest(row)?,
+            })),
+            _ => Ok(std::borrow::Cow::Borrowed(row)),
+        })
+        .collect::<Result<Vec<_>, String>>()?;
     let data = serde_json::to_vec(&(
-        "apex.alfred.history.v1",
+        "apex.alfred.history.v2",
         &manifest.route,
         manifest.turn,
         manifest.revision,
         manifest.through_event,
         manifest.count,
         &manifest.allowed,
-        rows,
+        committed,
     ))
     .map_err(|e| e.to_string())?;
     if data.len() > MAX_BYTES {
@@ -348,19 +372,25 @@ impl Archive {
     // comes first. Only a committed pointer makes it readable or authoritative.
     fn stage(host: &Host, copy: &Snapshot) -> Result<(), String> {
         let mut archive = Self::open(host)?;
-        if archive.copies.iter().any(|s| s.manifest == copy.manifest) {
-            archive.load(&copy.manifest)?;
-            return Ok(());
+        if let Some(stored) = archive.copies.iter().find(|s| s.manifest == copy.manifest) {
+            return if stored.rows == copy.rows {
+                Ok(())
+            } else {
+                Err("Conflicting staged history".into())
+            };
         }
         archive.copies.push(copy.clone());
-        archive
-            .write_checked(&host.store().root().join(HISTORY), |bytes| {
-                if bytes.len() > MAX_BYTES {
-                    return Err(std::io::Error::other("Alfred history is full"));
-                }
-                Ok(())
-            })
-            .map_err(|e| e.to_string())
+        archive.persist(host)
+    }
+
+    fn persist(&self, host: &Host) -> Result<(), String> {
+        self.write_checked(&host.store().root().join(HISTORY), |bytes| {
+            if bytes.len() > MAX_BYTES {
+                return Err(std::io::Error::other("Alfred history is full"));
+            }
+            Ok(())
+        })
+        .map_err(|e| e.to_string())
     }
 }
 
@@ -450,11 +480,12 @@ impl Handoff {
                 }) if route == self.pins && t == turn => until,
                 Some(State::Sealed(m)) if m.route == self.pins && m.turn == turn => {
                     let archive = Archive::open(source)?;
-                    let original = archive.load(&m)?;
+                    let mut original = archive.staged(&m)?;
                     if a.privacy.allowed_endpoints != original.manifest.allowed {
                         return Err("Alfred privacy changed after the final copy".into());
                     }
-                    return Ok(original.clone());
+                    original.require_current(a, at)?;
+                    return Ok(original);
                 }
                 _ => return Err("Stale Alfred handoff".into()),
             };
@@ -471,7 +502,7 @@ impl Handoff {
                 return Err("Waiting for Alfred to finish".into());
             }
             let copy = capture(a, &self.pins, turn, at)?;
-            Archive::stage(source, &copy)?;
+            Archive::stage(source, &copy.references())?;
             save(a, State::Sealed(copy.manifest.clone()))?;
             Ok(copy)
         })
@@ -483,12 +514,19 @@ impl Handoff {
             || m.turn == 0
             || m.revision < m.turn
             || m.count != copy.rows.len()
+            || copy
+                .rows
+                .iter()
+                .any(|row| matches!(row, History::Withdrawn { .. }))
             || fingerprint(m, &copy.rows)? != m.digest
         {
             return Err("Wrong or incomplete Alfred handoff".into());
         }
         home.change_assistant(&self.pins.home_id, |a| {
             let mut index = self.home_index(a)?;
+            if !index.contains(m) && memory::withdrawals(a)?.iter().any(|w| w.seal == m.digest) {
+                return Err("This Alfred transfer was retired before it arrived".into());
+            }
             if index
                 .iter()
                 .any(|previous| previous.route.source == self.pins.source && previous != m)
@@ -613,6 +651,7 @@ pub fn page(
     let mut quotes = Vec::new();
     let mut memories = BTreeMap::new();
     let index = imports(a)?;
+    let withdrawals = memory::withdrawals(a)?;
     let scope = &index.first().ok_or("Missing Alfred history")?.route;
     let waiting = exchange::quotes(a, &index)?;
     for m in &index {
@@ -621,17 +660,21 @@ pub fn page(
         }
         let copy = archive.load(m)?;
         intersection(&a.privacy.allowed_endpoints, &copy.manifest.allowed, &model)?;
-        for row in &copy.rows {
+        let withdrawn = withdrawals.iter().find(|w| w.seal == m.digest);
+        for (position, row) in copy.rows.iter().enumerate() {
             match row {
                 History::Quote { id, at, .. } | History::SavedReply { id, at, .. } => {
-                    quotes.push((*at, id, row))
+                    quotes.push((*at, false, id, row))
                 }
                 History::Memory {
                     id,
                     at: created,
                     expires,
                     text,
-                } if expires.is_none_or(|limit| at < limit) => {
+                } if at > 0
+                    && expires.is_none_or(|limit| at < limit)
+                    && !withdrawn.is_some_and(|w| w.withdrawn.contains(&(position as u32))) =>
+                {
                     let candidate = (*created, id, row);
                     let kept = memories.entry(text).or_insert(candidate);
                     if (kept.0, kept.1) < (candidate.0, candidate.1) {
@@ -644,17 +687,17 @@ pub fn page(
     }
     for row in &waiting {
         if let History::Quote { id, at, .. } = row {
-            quotes.push((*at, id, row));
+            quotes.push((*at, true, id, row));
         }
     }
     // Preserve the source sequence on timestamp ties. Keep the stable ID
     // intact and order pe-9 before pe-10, including across page boundaries.
-    quotes.sort_by_key(|&(at, id, _)| {
+    quotes.sort_by_key(|&(at, forwarded, id, _)| {
         let (origin, sequence) = id
             .rsplit_once('-')
             .and_then(|(prefix, suffix)| suffix.parse::<u64>().ok().map(|n| (prefix, n)))
             .unwrap_or((id.as_str(), 0));
-        (at, origin, sequence, id)
+        (at, forwarded, origin, sequence, id)
     });
     let mut memories = memories.into_values().collect::<Vec<_>>();
     memories.sort_by_key(|(at, id, _)| (std::cmp::Reverse(*at), *id));
@@ -662,7 +705,7 @@ pub fn page(
         .into_iter()
         .skip(from)
         .take(size)
-        .map(|(_, _, row)| row.clone())
+        .map(|(_, _, _, row)| row.clone())
         .collect();
     let memories = memories
         .into_iter()

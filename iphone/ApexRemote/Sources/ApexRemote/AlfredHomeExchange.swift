@@ -12,23 +12,41 @@ struct AlfredHomeExchange {
         let alfred, home, phone, phone_endpoint: [UInt8]
     }
 
+    enum Installation { case system, user }
+
     struct Pins: Equatable {
-        let domain: String
+        private enum Channel: String {
+            case stable = "apex-provenance-v1"
+            case nightly = "apex-provenance-nightly-v1"
+        }
+
+        private let channel: Channel
+        var domain: String { channel.rawValue }
         let roots: Roots
         let ssh: [UInt8]
 
         init(domain: String, roots: Roots, ssh: [UInt8]) throws {
             let keys = [roots.home, roots.phone, roots.phone_endpoint, ssh]
-            guard ["apex-provenance-v1", "apex-provenance-nightly-v1"].contains(domain),
+            guard let channel = Channel(rawValue: domain),
                   Set(keys).count == keys.count, keys.allSatisfy(validKey),
                   roots.alfred.count == 16, roots.alfred.contains(where: { $0 != 0 })
             else { throw Failure.invalid }
-            self.domain = domain
+            self.channel = channel
             self.roots = roots
             self.ssh = ssh
         }
 
         var fingerprint: String { "SHA256:" + encoded(ssh) }
+
+        // Match the selected VPS install exactly. Never search PATH or try another binary.
+        func command(for installation: Installation) -> String {
+            switch (channel, installation) {
+            case (.stable, .system): return "exec /usr/local/bin/apex-daemon alfred-home-ssh-v1"
+            case (.stable, .user): return #"exec "$HOME/.local/bin/apex-daemon" alfred-home-ssh-v1"#
+            case (.nightly, .system): return "exec /usr/local/bin/apex-daemon-nightly alfred-home-ssh-v1"
+            case (.nightly, .user): return #"exec "$HOME/.local/bin/apex-daemon-nightly" alfred-home-ssh-v1"#
+            }
+        }
     }
 
     struct Signed: Codable {

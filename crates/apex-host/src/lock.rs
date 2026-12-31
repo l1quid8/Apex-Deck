@@ -82,6 +82,16 @@ fn try_lock(file: &File) -> Result<(), std::fs::TryLockError> {
 }
 
 impl DataLock {
+    /// A borrowed owner lock must still be the lock for this folder. Reject
+    /// a replaced file or a handle from a different running host.
+    #[cfg(unix)]
+    pub fn covers(&self, data: &Path) -> bool {
+        use std::os::unix::fs::MetadataExt;
+        let Ok(open) = self._file.metadata() else { return false };
+        let Ok(current) = std::fs::symlink_metadata(data.join(LOCK_FILE)) else { return false };
+        current.is_file() && open.dev() == current.dev() && open.ino() == current.ino()
+    }
+
     /// Take the lock on `data`, describing this process as `owner` (say
     /// "apex-daemon serve (pid 12)") for anyone who finds it taken.
     pub fn acquire(data: &Path, owner: &str) -> Result<DataLock, LockError> {

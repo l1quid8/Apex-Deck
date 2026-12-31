@@ -92,19 +92,33 @@ async fn send(
     .map_err(|_| CLOSED.into())
 }
 
-/// The registration for a single exec. No daemon command constructs this.
-/// The installed server must supply the SSH identity independently of the
-/// paired phone. A phone cannot enroll by sending a new list in a packet.
-pub struct Exec<'a> {
-    pub devices: &'a Devices,
-    pub endpoint: &'a SecretKey,
-    pub roots: Roots,
-    pub pinned_ssh: Key,
-    pub local_ssh: Key,
+#[cfg(unix)]
+pub(crate) mod registration;
+
+// Only the registration builds this from an authenticated exec. A stream
+// cannot select a different registry, key, phone or installation.
+struct Exec<'a> {
+    devices: &'a Devices,
+    endpoint: &'a SecretKey,
+    roots: Roots,
+    pinned_ssh: Key,
+    local_ssh: Key,
+    #[cfg(unix)]
+    lease: registration::Lease<'a>,
 }
 
 impl Exec<'_> {
-    pub async fn serve(
+    async fn commit(
+        &self,
+        action: impl FnOnce() -> Result<Signed, String>,
+    ) -> Result<Signed, String> {
+        #[cfg(unix)]
+        return self.lease.commit(action).await;
+        #[cfg(not(unix))]
+        action()
+    }
+
+    async fn serve(
         self,
         input: impl AsyncRead + Unpin,
         mut output: impl AsyncWrite + Unpin,
@@ -115,6 +129,7 @@ impl Exec<'_> {
             roots,
             pinned_ssh,
             local_ssh,
+            ..
         } = self;
         if pinned_ssh != local_ssh
             || local_ssh == [0; 32]
@@ -143,9 +158,12 @@ impl Exec<'_> {
                 let pending = login.begin(devices, endpoint, roots)?;
                 send(&mut output, &pending.challenge().proof).await?;
                 let approval = receive(&mut input, Duration::from_millis(TTL)).await?;
-                pending.finish(approval)?
+                self.commit(|| pending.finish(approval)).await?
             }
-            Operation::Recover => recover(devices, endpoint, roots, pinned_ssh)?,
+            Operation::Recover => {
+                self.commit(|| recover(devices, endpoint, roots, pinned_ssh))
+                    .await?
+            }
         };
         // The original receipt stays immutable. A fresh wrapper also proves
         // this result was rechecked against the live pairing on this login.
