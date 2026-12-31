@@ -5451,8 +5451,8 @@ export function PhoneApp() {
                 worktree={threadTree}
               />
             )}
-            {sheet === "worktree" && draftTrees && (
-              <WorktreeSheet state={worktreeState} choices={draftTrees.choices} current={draftTrees.current} project={openWorkspace.path} query={query} onQuery={setQuery}
+            {sheet === "worktree" && draftTrees && treesHost && (
+              <WorktreeSheet key={pending?.id} backend={treesHost.backend} state={worktreeState} choices={draftTrees.choices} current={draftTrees.current} project={openWorkspace.path} query={query} onQuery={setQuery}
                 onPick={(item) => { setPending((now) => now && { ...now, tree: samePath(item.path, openWorkspace.path) ? undefined : item.path }); setSheet(null); }} />
             )}
             {sheet === "tools" && (() => {
@@ -6411,7 +6411,7 @@ function ThreadView(props: {
   title: string; draftThread: boolean; emptyWorkerThread: boolean; project: string; machine: string; path: string; kind: MachineKind; link: LinkView;
   /** The worktree this thread works in. Null in the project's own folder. */
   worktree: string | null;
-  /** Where a new thread will start, to change under the opening question. Null when there is only the project's folder. */
+  /** Where a new thread will start, to change under the opening question. Null when no worktree is available. */
   startIn: string | null;
   cardHostId?: string; cardEpoch: string; cardSessionFresh: boolean;
   hostIcon: ReactNode; started: boolean; covered: boolean;
