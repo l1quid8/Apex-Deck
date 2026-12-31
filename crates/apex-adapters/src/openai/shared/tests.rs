@@ -107,7 +107,8 @@ async fn fixture() -> (TcpListener, Prepared) {
 async fn refusal_at_body_demand_releases_no_prompt() {
     let (listener, prepared) = fixture().await;
     timeout(Duration::from_secs(5), async {
-        let sending = prepared.send(|_handoff| async move { Err("Withdrawn".into()) });
+        let sending = prepared
+            .send(|handoff| async move { handoff.release_after(|| Err("Withdrawn".into())) });
         let receiving = async {
             let (mut socket, _) = listener.accept().await.unwrap();
             let mut wire = Vec::new();
@@ -121,6 +122,40 @@ async fn refusal_at_body_demand_releases_no_prompt() {
     })
     .await
     .unwrap();
+}
+
+#[test]
+fn transport_must_still_be_live_before_and_after_reserving() {
+    let body = |deadline| {
+        let (sender, receiver) = oneshot::channel();
+        (
+            Handoff {
+                sender,
+                bytes: vec![1],
+                deadline,
+            },
+            receiver,
+        )
+    };
+    let (expired, _waiting) = body(Instant::now());
+    assert!(expired
+        .release_after(|| panic!("expired body reserved"))
+        .is_err());
+    let (closed, peer) = body(Instant::now() + LIMIT);
+    drop(peer);
+    assert!(closed
+        .release_after(|| panic!("closed body reserved"))
+        .is_err());
+    let (live, peer) = body(Instant::now() + LIMIT);
+    let mut consumed = false;
+    assert!(live
+        .release_after(|| {
+            consumed = true;
+            drop(peer);
+            Ok(())
+        })
+        .is_err());
+    assert!(consumed);
 }
 
 #[tokio::test]

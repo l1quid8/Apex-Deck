@@ -251,6 +251,7 @@ async fn trial(end: End) -> Result<(), String> {
         roots,
         pinned_ssh: [5; 32],
         assistant: &target,
+        grant: &|_, _| Ok(()),
     };
     let (control, updates) = watch::channel(());
     assert!(joined

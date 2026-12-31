@@ -23,6 +23,18 @@ pub(super) fn withdrawals(a: &PersonalAssistant) -> Result<Vec<Reconcile>, Strin
         .map_err(|_| "Unreadable Alfred memory withdrawals".into())
 }
 
+pub(super) fn check_withdrawals(
+    roster: &apex_provenance::alfred_membership::roster::Replica<'_>,
+    manifest: &Manifest,
+    saved: &[Reconcile],
+) -> Result<(), String> {
+    let rows = saved
+        .iter()
+        .find(|w| w.seal == manifest.digest)
+        .map(|w| &w.withdrawn);
+    roster.require_withdrawals(manifest.digest, rows)
+}
+
 impl Snapshot {
     pub(super) fn references(&self) -> Self {
         let mut stored = self.clone();

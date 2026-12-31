@@ -707,3 +707,63 @@ fn signed_messages_follow_an_unbroken_agreement_across_unrelated_changes_only() 
         .check_message_origin(fresh, latest, true, NOW)
         .unwrap();
 }
+
+#[test]
+fn home_recovery_retires_saved_renewal_even_when_starting_behind_the_clock() {
+    let (mut phone, mut home, mut pc, _) = setup();
+    pc.enroll(&mut phone);
+    let old = renew(&mut phone, &mut home, &mut [&mut pc]);
+    assert!(pc.open().begin_home_recovery(NOW).is_err());
+    assert!(home.open().begin_home_recovery(NOW - 1).is_err());
+    home.restart();
+    assert_eq!(home.open().current_until(NOW).unwrap(), None);
+    assert!(home.open().renew(old, NOW).is_err());
+    home.open().begin_home_recovery(NOW).unwrap();
+    home.open().begin_home_recovery(NOW).unwrap();
+    let at = NOW + 1;
+    let renewal = Renewal {
+        issued: at,
+        signatures: vec![phone.attest(at).unwrap(), pc.attest(at).unwrap()],
+    };
+    home.open().renew(renewal, at).unwrap();
+    assert!(home.open().current_until(at).unwrap().is_some());
+}
+
+#[test]
+fn home_dispatch_and_memory_evidence_survive_restart_and_list_recovery() {
+    let (mut phone, mut home, mut pc, _) = setup();
+    pc.enroll(&mut phone);
+    renew(&mut phone, &mut home, &mut [&mut pc]);
+    let seal = [51; 32];
+    let send = [52; 32];
+    assert!(pc.open().reserve_reply("a", send, NOW).is_err());
+    assert!(phone
+        .open()
+        .protect_withdrawal(seal, &BTreeSet::from([1]))
+        .is_err());
+    home.open().reserve_reply("a", send, NOW).unwrap();
+    for i in [1, 2, 1] {
+        home.open()
+            .protect_withdrawal(seal, &BTreeSet::from([i]))
+            .unwrap();
+    }
+    home.restart();
+    assert!(home.open().reserve_reply("a", send, NOW).is_err());
+    home.open().reserve_reply("b", [53; 32], NOW).unwrap();
+    home.open().begin_home_recovery(NOW).unwrap();
+    home.restart();
+    let r = home.open();
+    r.require_settled_replies("a", &BTreeSet::from([send]))
+        .unwrap();
+    assert!(r
+        .require_settled_replies("b", &BTreeSet::from([send]))
+        .is_err());
+    assert!(r.require_settled_replies("a", &BTreeSet::new()).is_err());
+    assert_eq!(r.withdrawn_count(), 2);
+    assert!(r.require_withdrawals(seal, None).is_err());
+    assert!(r
+        .require_withdrawals(seal, Some(&BTreeSet::from([1])))
+        .is_err());
+    r.require_withdrawals(seal, Some(&BTreeSet::from([1, 2, 3])))
+        .unwrap();
+}

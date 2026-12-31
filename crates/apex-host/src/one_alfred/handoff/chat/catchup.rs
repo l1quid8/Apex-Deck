@@ -40,6 +40,6 @@ pub fn catchup_page(
         2 * MAX_CATCHUP_EXCHANGES,
         ChatSelection::Catchup,
         |_| false,
-        authorize,
+        |alfred, key, _, _| authorize(alfred, key),
     )
 }

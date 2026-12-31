@@ -14,6 +14,7 @@ use std::collections::BTreeMap;
 pub mod access;
 mod changes;
 mod checkpoints;
+mod home;
 pub use checkpoints::Checkpoint;
 pub mod enrollment;
 mod link;
@@ -166,6 +167,8 @@ struct State {
     observed_ms: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     enrollment: Option<enrollment::Checkpoint>,
+    #[serde(default, skip_serializing_if = "home::Protection::empty")]
+    protection: home::Protection,
 }
 
 pub struct Replica<'a> {
@@ -214,6 +217,7 @@ impl Journal {
                     clock_floor: 0,
                     observed_ms: 0,
                     enrollment: None,
+                    protection: Default::default(),
                 },
             ),
         };
@@ -224,6 +228,7 @@ impl Journal {
         {
             return Err("Invalid or changed Alfred installation".into());
         }
+        state.protection.validate(site)?;
         let mut replica = Replica {
             local: self.alfred_membership(uid, folder)?,
             key,

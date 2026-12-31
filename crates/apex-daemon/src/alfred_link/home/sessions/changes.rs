@@ -90,9 +90,18 @@ impl Inbox {
 }
 
 impl<F: FnMut(&mut Journal) -> Result<(), String>> Joined<'_, F> {
-    pub(super) fn apply_change(&self, mut incoming: Change, folder: &str) -> Result<(), String> {
+    // Only a verified, durably saved renewal may end startup synchronization.
+    pub(super) fn apply_change(
+        &self,
+        mut incoming: Change,
+        folder: &str,
+    ) -> Result<Option<u64>, String> {
         let Some(frame) = incoming.frame.take() else {
-            return Ok(());
+            return Ok(None);
+        };
+        let issued = match &frame {
+            Frame::Renew(renewal) => Some(renewal.issued),
+            _ => None,
         };
         let from_phone = incoming.connection.remote_id().as_bytes() == &self.roots.phone_endpoint;
         let _permit = self.daemon.host.maintenance.enter()?;
@@ -116,14 +125,23 @@ impl<F: FnMut(&mut Journal) -> Result<(), String>> Joined<'_, F> {
             })?;
         if accepted {
             incoming.connection.close(SAVED.into(), b"");
+            return Ok(issued);
         }
-        Ok(())
+        Ok(None)
     }
 
     /// An adopted home can receive its first signed list, or catch up after
     /// removal or expiry, before any data protocol or job ledger is opened.
     /// Only the independently pinned phone can use this recovery window.
-    pub async fn synchronize(&self, mut active: watch::Receiver<()>) -> Result<(), String> {
+    pub async fn synchronize(&self, active: watch::Receiver<()>) -> Result<(), String> {
+        self.synchronize_until(active, u64::MAX).await.map(|_| ())
+    }
+
+    pub(in crate::alfred_link::home) async fn synchronize_until(
+        &self,
+        mut active: watch::Receiver<()>,
+        after: u64,
+    ) -> Result<bool, String> {
         let daemon = self.daemon;
         let mut revoked = daemon.devices.subscribe();
         let folder = daemon.data.to_str().ok_or(ENDED)?;
@@ -149,13 +167,18 @@ impl<F: FnMut(&mut Journal) -> Result<(), String>> Joined<'_, F> {
                     self.check(&endpoint)?;
                 },
                 changed = active.changed() => {
-                    if changed.is_err() { return Ok(()); }
+                    if changed.is_err() { return Ok(false); }
                     self.check(&endpoint)?;
                 },
                 _ = audit.tick() => self.check(&endpoint)?,
                 Some(change) = changes.next(), if !changes.is_empty() => {
                     self.check(&endpoint)?;
-                    self.apply_change(change, folder)?;
+                    if self.apply_change(change, folder)?.is_some_and(|issued| issued > after) {
+                        self.check(&endpoint)?;
+                        if self.membership(folder).is_ok() {
+                            return Ok(true);
+                        }
+                    }
                 },
                 incoming = registration.pending.recv() => {
                     let link = incoming.ok_or(ENDED)?;

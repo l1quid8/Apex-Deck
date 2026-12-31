@@ -133,22 +133,39 @@ impl Drop for Pending<'_> {
                 if let Some(row) = rows.iter_mut().find(|row| digest(&row.note) == self.key) {
                     if matches!(row.reply, Reply::Dispatching { .. }) {
                         row.reply = Reply::Unknown { at: now() };
+                        row.accounted = true;
                         store(a, CHAT, &rows)?;
                     }
                 }
                 return Ok(());
             }
-            if let Some(charge) = self.charge.take() {
-                let mut rows = load::<Entry>(a, CHAT)?;
-                let Some(row) = rows.iter_mut().find(|row| digest(&row.note) == self.key) else {
-                    return Err("Missing Alfred claim".into());
-                };
-                let Reply::Dispatching { cost, .. } = &mut row.reply else {
-                    return Ok(());
-                };
-                cost.get_or_insert(charge);
-                store(a, CHAT, &rows)?;
-            }
+            let mut rows = load::<Entry>(a, CHAT)?;
+            let Some(row) = rows.iter_mut().find(|row| digest(&row.note) == self.key) else {
+                return Err("Missing Alfred claim".into());
+            };
+            let Reply::Dispatching {
+                cost,
+                endpoint,
+                bytes,
+            } = &mut row.reply
+            else {
+                return Ok(());
+            };
+            // This live owner witnessed the cancellation. It can account for
+            // unknown usage. A restart finding a bare claim cannot tell if
+            // the missing result was billed and later rolled back.
+            cost.get_or_insert_with(|| {
+                self.charge.take().unwrap_or_else(|| {
+                    personal_worker::cost_entry(
+                        "reply",
+                        &personal_worker::ReasonOut::default(),
+                        *bytes,
+                        endpoint.clone(),
+                        now(),
+                    )
+                })
+            });
+            store(a, CHAT, &rows)?;
             super::recover(a)
         });
         if result.is_err() {
@@ -343,6 +360,16 @@ impl<F: FnMut(&mut Journal) -> Result<(), String>> HomeChat<'_, F> {
                 return Err("Alfred is busy".into());
             }
             let mut rows = load::<Entry>(a, CHAT)?;
+            // A previous charge may be missing even when a later, distinct
+            // question is waiting. Never make a budget decision on that copy.
+            let terminal = rows
+                .iter()
+                .filter(|row| {
+                    row.accounted
+                        && matches!(row.reply, Reply::Answer { .. } | Reply::Unknown { .. })
+                })
+                .map(|row| digest(&row.note))
+                .collect();
             let mut changed = false;
             for i in 0..rows.len() {
                 if !matches!(rows[i].reply, Reply::Waiting) {
@@ -354,6 +381,7 @@ impl<F: FnMut(&mut Journal) -> Result<(), String>> HomeChat<'_, F> {
                 if note.kind != SEND {
                     continue;
                 }
+                roster.require_settled_replies(id, &terminal)?;
                 let at = now();
                 if !row.in_context
                     || at >= note.expires
@@ -594,6 +622,7 @@ impl<F: FnMut(&mut Journal) -> Result<(), String>> HomeChat<'_, F> {
                     })
                 }
             };
+            row.accounted = step.is_ok();
             store(a, CHAT, &rows)?;
             Ok(step)
         })?;
@@ -634,6 +663,7 @@ mod tests {
                     note,
                     ticket: None,
                     in_context: true,
+                    accounted: false,
                     reply: Reply::Dispatching {
                         endpoint: "api.openai.com".into(),
                         bytes: 123,
@@ -717,6 +747,7 @@ mod tests {
             ticket: None,
             note: sign(&key, &serde_json::to_value(&note).unwrap()).unwrap(),
             in_context: true,
+            accounted: true,
             reply: Reply::Answer {
                 at,
                 text: "Echo of local fact and shared fact".into(),
