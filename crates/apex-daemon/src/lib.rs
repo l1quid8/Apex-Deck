@@ -2,6 +2,8 @@
 //! app, a phone, an SSH session) drive it over one JSON protocol.
 
 pub mod authority;
+#[cfg(feature = "remote")]
+pub mod alfred_link;
 pub mod build_info;
 pub mod cli;
 pub mod devices;

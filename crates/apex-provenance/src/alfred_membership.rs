@@ -6,6 +6,7 @@
 //! As with claim_device_command the broker must serialize the transition and
 //! commit the journal before acknowledging it. Times come from its local clock.
 pub mod challenge;
+pub mod roster;
 
 use crate::{document_key, verify, Journal, Signed, DOMAIN};
 use challenge::{MatchedCode, Side};
@@ -16,6 +17,7 @@ use sha2::{Digest, Sha256};
 use std::collections::BTreeSet;
 
 pub(super) const LEDGER: &str = "alfred-membership-v1.json";
+pub(super) const ROSTER: &str = "alfred-roster-v1.json";
 const CHECK_MS: u64 = 10 * 60 * 1000;
 const FRESH_MS: u64 = 24 * 60 * 60 * 1000;
 const MAX_COMPUTERS: usize = 32;
@@ -169,10 +171,22 @@ enum Record {
         attempt: Attempt,
         confirmed_ms: u64,
         current_ms: Option<u64>,
+        // Keep both decisions for delivery after a restart. Older local-only
+        // matches have no proofs and cannot be published as a join.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        decisions: Option<Box<[Signed; 2]>>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        link: Option<Key>,
     },
     Removed {
         attempt: Attempt,
         acknowledged: bool,
+        // Public identity only. A withdrawal still binds the original link
+        // after Off has disposed of its private key.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        link: Option<Key>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        decisions: Option<Box<[Signed; 2]>>,
     },
 }
 
@@ -244,6 +258,7 @@ impl Membership<'_> {
             | Record::Removed {
                 attempt,
                 acknowledged: false,
+                ..
             } => Some(attempt),
             _ => None,
         }
@@ -260,6 +275,7 @@ impl Membership<'_> {
             Record::Removed {
                 acknowledged: true,
                 attempt,
+                ..
             } if pins.list_revision > attempt.list_revision => {}
             _ => return Err("Finish or remove the existing Alfred check first".into()),
         }
@@ -310,6 +326,8 @@ impl Membership<'_> {
             attempt: attempt.clone(),
             confirmed_ms: now,
             current_ms: None,
+            decisions: Some(Box::new([phone.clone(), computer.clone()])),
+            link: Some(pins.link),
         })
     }
 
@@ -328,6 +346,8 @@ impl Membership<'_> {
             attempt,
             confirmed_ms,
             current_ms,
+            decisions,
+            link,
         } = &self.record
         else {
             return Err("No confirmed Alfred match".into());
@@ -357,6 +377,8 @@ impl Membership<'_> {
             attempt: attempt.clone(),
             confirmed_ms: *confirmed_ms,
             current_ms: Some(issued_ms),
+            decisions: decisions.clone(),
+            link: *link,
         })
     }
 
@@ -369,6 +391,7 @@ impl Membership<'_> {
                 attempt,
                 confirmed_ms,
                 current_ms,
+                ..
             } if attempt.binding(pins).is_ok()
                 && attempt.live(*confirmed_ms)
                 && *confirmed_ms <= now =>
@@ -395,9 +418,16 @@ impl Membership<'_> {
             Record::Pending { attempt } => self.save(Record::Cancelled {
                 min_revision: attempt.list_revision,
             }),
-            Record::Matched { attempt, .. } => self.save(Record::Removed {
+            Record::Matched {
+                attempt,
+                link,
+                decisions,
+                ..
+            } => self.save(Record::Removed {
                 attempt: attempt.clone(),
                 acknowledged: false,
+                link: *link,
+                decisions: decisions.clone(),
             }),
             Record::Removed { .. } | Record::Cancelled { .. } => Ok(()),
         }
@@ -435,6 +465,8 @@ impl Membership<'_> {
         self.save(Record::Removed {
             attempt: attempt.clone(),
             acknowledged: true,
+            link: None,
+            decisions: None,
         })
     }
 }

@@ -804,7 +804,7 @@ fn broker_document_key(uid: u32, data_dir: &str, name: &str, trusted: bool) -> R
     }
     // This ledger has typed transitions. Neither generic broker operation
     // may read it, replace a pending match, or rewind a local removal.
-    if name == alfred_membership::LEDGER {
+    if matches!(name, alfred_membership::LEDGER | alfred_membership::ROSTER) {
         return Err("Alfred membership requires a device check".into());
     }
     document_key(uid, data_dir, name)
@@ -815,6 +815,7 @@ fn document_key(uid: u32, data_dir: &str, name: &str) -> Result<String, String> 
             name,
             "personal-assistants.json"
                 | alfred_membership::LEDGER
+                | alfred_membership::ROSTER
                 | "computer-enabled.json"
                 | "driver-preview-enabled.json"
                 // ApexDriver's per-capability switches (decide, supervised, voice).
