@@ -13,8 +13,8 @@ const ROOT = '/Users/you/apex-deck', TREES = '/Users/you/apex-deck-worktrees';
 const tree = (over = {}) => ({ path: `${TREES}/feat-x`, head: 'abcdef1234', branch: 'feat/x', main: false, locked: false, prunable: false, changes: 0, task: false, copy: null, ...over });
 const main = tree({ path: ROOT, branch: 'main', main: true });
 
-test('the choice shows once there is something to choose between, and starts on the project folder', () => {
-  assert.equal(draftWorktrees([main], ROOT, undefined).label, null, 'one folder: nothing to choose');
+test('the picker is available to add the first linked worktree and defaults to the project folder', () => {
+  assert.equal(draftWorktrees([main], ROOT, undefined).label, 'main');
   assert.equal(draftWorktrees([], ROOT, undefined).label, null, 'the list has not arrived');
   const both = draftWorktrees([main, tree()], ROOT, undefined);
   assert.equal(both.label, 'main');

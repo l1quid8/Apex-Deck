@@ -10,7 +10,7 @@ import { worktreeErrorMessage } from "../RightWorktrees";
 import { mountWorktree } from "../worktreeMount";
 import { copyText } from "../copyText";
 import { useBackLayer } from "../backLayers";
-import { folderOverride, preferredFolder, useWorktreePreferences } from "../worktreePreferences";
+import { folderOverride, preferredFolder, useWorktreePreferences, type WorktreePreferences } from "../worktreePreferences";
 import { hasChanges, projectTop, samePath, shortPath, startFrom, tailPath, worktreeActions, worktreeName, worktreeRow } from "./worktrees";
 
 export interface WorktreesState {
@@ -62,20 +62,82 @@ export function useWorktrees(backend: Backend | null, root: string, thread: stri
 /** Some agent copy of this project is stuck and needs a person: the amber dot on the title bar's icon. */
 export const copyNeedsYou = (listing: WorktreeList | null) => Boolean(listing?.items.some((item) => item.copy?.state === "needs_you"));
 
-/** Where a new thread starts, drawn like the Project sheet's rows. It only chooses: adding, removing and mounting stay in the pane below. */
-export function WorktreeSheet({ state, choices, current, project, query, onQuery, onPick }: {
-  state: WorktreesState; choices: Worktree[]; current: string;
+function AddWorktreeForm({ listing, root, prefs, busy, onAdd }: {
+  listing: WorktreeList | null; root: string; prefs: WorktreePreferences; busy: boolean; onAdd(request: WorktreeAdd): void;
+}) {
+  const items = listing?.items ?? [];
+  const [request, setRequest] = useState<WorktreeAdd>(() => ({ branch: "", newBranch: true, base: startFrom(items), folder: null }));
+  const top = projectTop(listing, root);
+  const folderFor = (branch: string) => preferredFolder(prefs, top, branch);
+  return (
+    <form className="ph-wt-form" onSubmit={(event) => {
+      event.preventDefault();
+      const branch = request.branch.trim();
+      if (!busy && branch) onAdd({ ...request, branch, base: request.newBranch ? request.base || null : null, folder: folderOverride(prefs, top, branch, request.folder) });
+    }}>
+      <label className="ph-label">Branch<input value={request.branch} autoCapitalize="off" autoCorrect="off" spellCheck={false} enterKeyHint="next"
+        onChange={(event) => { const branch = event.target.value; setRequest((now) => ({ ...now, branch })); }} /></label>
+      <div className="ph-segment" role="radiogroup" aria-label="Branch source">
+        <button type="button" role="radio" aria-checked={request.newBranch} onClick={() => setRequest((now) => ({ ...now, newBranch: true, base: now.base ?? startFrom(items) }))}>New branch</button>
+        <button type="button" role="radio" aria-checked={!request.newBranch} onClick={() => setRequest((now) => ({ ...now, newBranch: false }))}>Existing branch</button>
+      </div>
+      {request.newBranch && <label className="ph-label">Start from<input value={request.base ?? ""} autoCapitalize="off" autoCorrect="off" spellCheck={false} onChange={(event) => { const base = event.target.value; setRequest((now) => ({ ...now, base })); }} /></label>}
+      <label className="ph-label">Folder<input className="ph-wt-mono" value={request.folder ?? (request.branch.trim() ? folderFor(request.branch) : "")} placeholder={folderFor("branch-name")} autoCapitalize="off" autoCorrect="off" spellCheck={false}
+        onChange={(event) => { const folder = event.target.value; setRequest((now) => ({ ...now, folder: folder || null })); }} /></label>
+      <p className="ph-sheet-text">The folder fills in from the branch name. Change it if you like.</p>
+      <button type="submit" className="primary ph-wide" disabled={busy || !request.branch.trim()}>{busy ? "Adding…" : "Add worktree"}</button>
+    </form>
+  );
+}
+
+/** Choose or create the folder a new thread will use on its first send. */
+export function WorktreeSheet({ backend, state, choices, current, project, query, onQuery, onPick }: {
+  backend: Backend; state: WorktreesState; choices: Worktree[]; current: string;
   /** The project's own folder, which a new thread uses unless a worktree is chosen. */
   project: string;
   query: string; onQuery(value: string): void; onPick(item: Worktree): void;
 }) {
   // Read again each time the sheet opens, as the pane does.
   useEffect(() => { void state.load(); /* eslint-disable-next-line react-hooks/exhaustive-deps */ }, []);
+  const [adding, setAdding] = useState(false);
+  const [busy, setBusy] = useState(false);
+  const [problem, setProblem] = useState("");
+  const prefs = useWorktreePreferences(backend, adding);
+  // A dismissed sheet must never select a folder in a different draft.
+  const active = useRef(true);
+  useEffect(() => {
+    active.current = true;
+    return () => { active.current = false; };
+  }, []);
+  const add = async (request: WorktreeAdd) => {
+    setBusy(true);
+    setProblem("");
+    try {
+      const created = await backend.worktreeAdd(project, request);
+      if (!active.current) return;
+      void state.load();
+      onPick(created);
+    } catch (reason) {
+      setProblem(worktreeErrorMessage(reason));
+      setBusy(false);
+    }
+  };
+  if (adding) return (
+    <>
+      <AddWorktreeForm listing={state.listing} root={project} prefs={prefs} busy={busy} onAdd={add} />
+      {problem && <p className="ph-wt-error" role="alert">{problem}</p>}
+      <button type="button" className="ph-srow" disabled={busy} onClick={() => { setAdding(false); setProblem(""); }}>Cancel</button>
+    </>
+  );
   const wanted = query.trim().toLowerCase();
   const shown = choices.filter((item) => `${worktreeName(item)} ${item.path}`.toLowerCase().includes(wanted));
   return (
     <>
       {choices.length > 8 && <input className="ph-search" type="search" placeholder="Search worktrees…" value={query} onChange={(event) => onQuery(event.target.value)} aria-label="Search worktrees" />}
+      {state.listing && !state.error && choices.length > 0 && <button type="button" className="ph-srow" onClick={() => setAdding(true)}>
+        <span className="ph-srow-icon"><Plus size={18} /></span>
+        <span className="ph-grow"><strong>Add new worktree</strong></span>
+      </button>}
       {state.error && <p className="ph-sheet-text ph-amber" role="status">{state.error}</p>}
       {shown.length === 0 && !state.error && <p className="ph-sheet-text">{choices.length ? "No worktrees match." : state.listing ? "No worktrees found." : "Loading worktrees…"}</p>}
       {shown.map((item) => {
@@ -117,7 +179,6 @@ export function WorktreesPane(props: {
   const [ask, setAsk] = useState<Ask | null>(null);
   const [busy, setBusy] = useState(false);
   const [problem, setProblem] = useState("");
-  const [request, setRequest] = useState<WorktreeAdd>({ branch: "", newBranch: true, base: null, folder: null });
   // Read again each time the pane opens, so it never shows what was true an hour ago.
   useEffect(() => { void load(); /* eslint-disable-next-line react-hooks/exhaustive-deps */ }, []);
   // While an agent copy is working, its state moves on its own; follow it as the Mac's tab does.
@@ -146,7 +207,6 @@ export function WorktreesPane(props: {
   const copyPath = async (path: string) => { setAsk(null); props.onNotice((await copyText(path)) ? "Pathname copied" : "The phone couldn't copy that path."); };
   const openAdd = () => {
     setProblem("");
-    setRequest({ branch: "", newBranch: true, base: startFrom(listing?.items ?? []), folder: null });
     setAsk({ kind: "add" });
   };
 
@@ -170,10 +230,7 @@ export function WorktreesPane(props: {
   const up = () => { const far = dragX > 80; drag.current = null; setDragX(0); if (far) props.onClose(); };
 
   const items = listing?.items ?? [];
-  // New worktrees go beside the whole project, also from a thread in one of its subfolders.
-  const top = projectTop(listing, props.root);
   const prefs = useWorktreePreferences(props.backend, true);
-  const folderFor = (branch: string) => preferredFolder(prefs, top, branch);
   // This thread's copies first, then any that need you, as the Mac lists the rest.
   const rank = (item: Worktree) => item.copy?.thread === props.thread ? 0 : item.copy?.state === "needs_you" ? 1 : 2;
   const copies = items.filter((item) => item.copy).sort((a, b) => rank(a) - rank(b));
@@ -253,19 +310,8 @@ export function WorktreesPane(props: {
           <p className="ph-sheet-text">{ask.item.copy?.bot}’s copy has changes that never folded back. Discarding deletes the copy and all its changes.</p>
           <div className="ph-wt-sheet-list"><SheetRow danger label="Discard copy" disabled={busy} onClick={() => void run(() => props.backend.worktreeRemove(props.root, ask.item.path, true))} /></div>
         </>}
-        {ask.kind === "add" && <form className="ph-wt-form" onSubmit={(event) => { event.preventDefault(); if (request.branch.trim()) void run(() => props.backend.worktreeAdd(props.root, { ...request, branch: request.branch.trim(), base: request.newBranch ? request.base || null : null, folder: folderOverride(prefs, top, request.branch, request.folder) })); }}>
-          <label className="ph-label">Branch<input value={request.branch} autoCapitalize="off" autoCorrect="off" spellCheck={false} enterKeyHint="next"
-            onChange={(event) => { const branch = event.target.value; setRequest((now) => ({ ...now, branch })); }} /></label>
-          <div className="ph-segment" role="radiogroup" aria-label="Branch source">
-            <button type="button" role="radio" aria-checked={request.newBranch} onClick={() => setRequest((now) => ({ ...now, newBranch: true, base: now.base ?? startFrom(items) }))}>New branch</button>
-            <button type="button" role="radio" aria-checked={!request.newBranch} onClick={() => setRequest((now) => ({ ...now, newBranch: false }))}>Existing branch</button>
-          </div>
-          {request.newBranch && <label className="ph-label">Start from<input value={request.base ?? ""} autoCapitalize="off" autoCorrect="off" spellCheck={false} onChange={(event) => { const base = event.target.value; setRequest((now) => ({ ...now, base })); }} /></label>}
-          <label className="ph-label">Folder<input className="ph-wt-mono" value={request.folder ?? (request.branch.trim() ? folderFor(request.branch) : "")} placeholder={folderFor("branch-name")} autoCapitalize="off" autoCorrect="off" spellCheck={false}
-            onChange={(event) => { const folder = event.target.value; setRequest((now) => ({ ...now, folder: folder || null })); }} /></label>
-          <p className="ph-sheet-text">The folder fills in from the branch name. Change it if you like.</p>
-          <button type="submit" className="primary ph-wide" disabled={busy || !request.branch.trim()}>{busy ? "Adding…" : "Add worktree"}</button>
-        </form>}
+        {ask.kind === "add" && <AddWorktreeForm listing={listing} root={props.root} prefs={prefs} busy={busy}
+          onAdd={(request) => void run(() => props.backend.worktreeAdd(props.root, request))} />}
         {problem && <p className="ph-wt-error" role="alert">{problem}</p>}
         {ask.kind !== "add" && <button type="button" className="ph-wide ph-wt-cancel" disabled={busy} onClick={close}>Cancel</button>}
       </PaneSheet>}
