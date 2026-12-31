@@ -27,7 +27,9 @@ struct Marker {
 impl Drop for Marker {
     fn drop(&mut self) {
         // Best effort. A crash or failed unlink leaves an unlocked, inert file.
-        let _ = fs::remove_file(&self.path);
+        if self.visible() {
+            let _ = fs::remove_file(&self.path);
+        }
     }
 }
 
@@ -48,6 +50,24 @@ fn check_directory(root: &Path) -> io::Result<()> {
 }
 
 impl Marker {
+    // An open lock survives unlink. Re-register if a cleanup removed its path.
+    fn visible(&self) -> bool {
+        let Ok(current) = fs::symlink_metadata(&self.path) else {
+            return false;
+        };
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            let Ok(open) = self.lock.metadata() else {
+                return false;
+            };
+            if open.dev() != current.dev() || open.ino() != current.ino() {
+                return false;
+            }
+        }
+        current.is_file()
+    }
+
     fn acquire(root: &Path, line: &str) -> io::Result<Self> {
         let mut dir = fs::DirBuilder::new();
         dir.recursive(true);
@@ -84,7 +104,7 @@ impl Listeners {
         let Some(root) = root else { return };
         for line in wanted {
             let slot = held.entry(line.clone()).or_default();
-            if slot.is_none() {
+            if slot.as_ref().is_none_or(|marker| !marker.visible()) {
                 // Retry on the next worker tick. Status reports an unavailable check.
                 *slot = Marker::acquire(root, &line).ok();
             }
@@ -214,6 +234,21 @@ mod tests {
         );
         assert_eq!(fs::read_dir(&dir).unwrap().count(), 2);
         assert_eq!(listeners.warning(root, LINE), None);
+    }
+
+    #[test]
+    fn a_scheduled_pass_replaces_a_missing_marker() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("listeners");
+        let root = Some(dir.as_path());
+        let first = Listeners::default();
+        let second = Listeners::default();
+        first.sync(root, [LINE].into_iter());
+        let marker = fs::read_dir(&dir).unwrap().next().unwrap().unwrap().path();
+        fs::remove_file(marker).unwrap();
+        first.sync(root, [LINE].into_iter());
+        assert_eq!(second.warning(root, LINE).as_deref(), Some(DUPLICATE));
+        assert_eq!(first.warning(root, LINE), None);
     }
 
     #[test]
