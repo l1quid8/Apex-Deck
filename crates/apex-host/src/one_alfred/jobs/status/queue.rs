@@ -42,10 +42,6 @@ struct Entry {
     status: Status,
     ticket: Ticket,
     state: State,
-    // Only a start already offered for execution can need a remote
-    // cancellation after a conversation reset.
-    #[serde(default)]
-    dispatched: bool,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -253,7 +249,6 @@ impl<'a> Home<'a> {
             status,
             ticket,
             state: State::Queued,
-            dispatched: false,
         });
         self.save(&ledger)?;
         Ok(Some(ticket))
@@ -360,8 +355,6 @@ impl<'a> Home<'a> {
         self.check_chat(home, &ledger.entries[i])?;
         if matches!(ledger.entries[i].state, State::Queued) {
             ledger.entries[i].state = State::Sent;
-        } else if matches!(ledger.entries[i].state, State::Accepted) {
-            ledger.entries[i].dispatched = true;
         }
         self.save(&ledger)?;
         let e = ledger.entries.swap_remove(i);
@@ -530,7 +523,9 @@ impl Entry {
     }
 
     fn settling(&self) -> bool {
-        self.dispatched && (self.stopping() || matches!(self.state, State::Finished { .. }))
+        // A restored ledger may predate a dispatch the target already saw.
+        // Only a Stop or receipt can drain outside the original conversation.
+        self.stopping() || matches!(self.state, State::Finished { .. })
     }
 
     fn matches(&self, status: &Status, action: &Action) -> Result<bool, String> {

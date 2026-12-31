@@ -9641,7 +9641,7 @@ impl Host {
 
     /// End every terminal. Called on the way out.
     pub fn shutdown(&self) {
-        self.alfred_turns.retire(None);
+        self.alfred_turns.shutdown();
         for handle in self.rooms.lock().unwrap().values() {
             handle.context.retire_sessions(None);
         }

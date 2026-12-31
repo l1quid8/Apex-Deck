@@ -12,7 +12,8 @@ use apex_core::{
     ParticipantConfig, RoomKind,
 };
 use futures::FutureExt;
-use std::sync::{Arc, Mutex};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, Weak};
 use tokio::sync::oneshot;
 
 pub use status_request::ThreadTarget;
@@ -179,30 +180,41 @@ impl Drop for Active {
 
 type Runs = Mutex<BTreeMap<Id, Active>>;
 
-/// The host has one receipts ledger. Its current worker owns the turns.
-/// The weak reference lets a new boot fence a still-live predecessor
-/// without keeping a disconnected worker alive.
+// A live replacement Host may open the same folder while the old provider
+// is still running. The folder authority lock serializes retire and claim.
+// Weak entries keep neither the workers nor their Hosts alive.
+static OWNERS: Mutex<BTreeMap<PathBuf, (Scope, Weak<Runs>)>> = Mutex::new(BTreeMap::new());
+
 #[derive(Default)]
-pub(crate) struct TurnOwner(Mutex<Option<(Scope, std::sync::Weak<Runs>)>>);
+pub(crate) struct TurnOwner(Mutex<Weak<Runs>>);
 
 impl TurnOwner {
-    pub(crate) fn retire(&self, scope: Option<Scope>) {
-        let mut owner = self.0.lock().unwrap();
-        if owner
-            .as_ref()
-            .is_some_and(|(active, _)| scope.is_some_and(|s| s != *active))
-        {
-            return;
-        }
-        if let Some(runs) = owner.take().and_then(|(_, weak)| weak.upgrade()) {
-            runs.lock().unwrap().clear();
+    pub(super) fn retire(folder: &Path, scope: Scope) {
+        let key = crate::personal::canonical_personal_lock_key(folder);
+        let mut owners = OWNERS.lock().unwrap();
+        if owners.get(&key).is_some_and(|(active, _)| *active == scope) {
+            if let Some(runs) = owners.remove(&key).and_then(|(_, weak)| weak.upgrade()) {
+                runs.lock().unwrap().clear();
+            }
         }
     }
 
-    pub(super) fn claim(&self, scope: Scope) -> Runner<'static> {
+    pub(super) fn claim(&self, folder: &Path, scope: Scope) -> Runner<'static> {
+        let key = crate::personal::canonical_personal_lock_key(folder);
         let runner = Runner::default();
-        *self.0.lock().unwrap() = Some((scope, Arc::downgrade(&runner.active)));
+        let weak = Arc::downgrade(&runner.active);
+        let mut owners = OWNERS.lock().unwrap();
+        owners.retain(|_, (_, runs)| runs.strong_count() != 0);
+        owners.insert(key, (scope, weak.clone()));
+        *self.0.lock().unwrap() = weak;
         runner
+    }
+
+    // Shutdown of a replaced Host must never cancel its successor.
+    pub(crate) fn shutdown(&self) {
+        if let Some(runs) = self.0.lock().unwrap().upgrade() {
+            runs.lock().unwrap().clear();
+        }
     }
 }
 

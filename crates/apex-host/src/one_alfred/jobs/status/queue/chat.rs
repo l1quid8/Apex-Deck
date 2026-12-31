@@ -85,7 +85,6 @@ impl Home<'_> {
                             status,
                             ticket,
                             state: State::Queued,
-                            dispatched: false,
                         });
                         changed = true;
                         ledger.entries.len() - 1
@@ -96,8 +95,8 @@ impl Home<'_> {
                     return Err("Conflicting Alfred status request".into());
                 }
                 let scope = e.ticket.scope;
-                // Never dispatch after reset. A Stop for an already dispatched
-                // start and its receipt can still drain under the original
+                // Never dispatch after reset. A Stop for a signed start
+                // and its receipt can still drain under the original
                 // sender, ticket and target. Do not publish the old answer.
                 let settling = note.start.is_some() && e.settling();
                 if retired || (!active && !settling)

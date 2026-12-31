@@ -425,6 +425,7 @@ async fn exercise_signed(case: Scenario) -> Result<(), String> {
         let file =
             protected_fixture_path(&temp.0.join("home/saved-chats-v1/alfred-home-jobs-v1.json"));
         let initial = std::fs::read(&file).unwrap();
+        let reopened = std::sync::OnceLock::new();
         let mut worker = status::Computer::new(&dst, &worker_store, &dst_id, target, from_pc, true);
         // The replaced connections still look live but nobody serves them.
         let stale = if case == Scenario::Automatic {
@@ -456,6 +457,20 @@ async fn exercise_signed(case: Scenario) -> Result<(), String> {
                 assert_eq!(alfred_worker_threads(&dst)?.len(), 2);
                 let _first = timeout(WAIT, server.accept()).await.unwrap().unwrap();
                 let _second = timeout(WAIT, server.accept()).await.unwrap().unwrap();
+                // The first worker is still live. Refuse the next exchange
+                // and verify the home keeps its polling timer armed.
+                let (progress, served) = timeout(WAIT * 2, async {
+                    tokio::join!(queue.run_ready(&owner, &all[1..2]), async {
+                        worker.handle(local.clone()).await?;
+                        let (mut output, _input) =
+                            local.accept_bi().await.map_err(|e| e.to_string())?;
+                        output.reset(1u32.into()).map_err(|e| e.to_string())
+                    })
+                })
+                .await
+                .unwrap();
+                served?;
+                assert_eq!(progress?, Progress::Running);
                 // The previous round visited the second ticket last. Stop
                 // must jump ahead of a fresh poll for the first one.
                 queue.cancel(&owner, tickets[1])?;
@@ -499,28 +514,24 @@ async fn exercise_signed(case: Scenario) -> Result<(), String> {
                         ))
                     }
                 };
-                if case == Scenario::LateStop {
-                    if pass == 0 {
-                        accepted = Some(std::fs::read(&file).unwrap());
-                    } else if progress == Progress::Advanced {
-                        // The target finished but the home lost the result.
-                        // A later Stop cannot serve as a fresh project grant.
-                        std::fs::write(&file, accepted.take().unwrap()).unwrap();
-                        queue.cancel(&owner, ticket)?;
-                        seed_alfred_worker(
-                            &dst,
-                            &dst_id,
-                            json!({"kind":"scripted","lines":["Replacement"]}),
-                        )?;
-                        let (home, served) = tokio::join!(
-                            queue.step(&owner, &all[1..2]),
-                            worker.handle(local.clone())
-                        );
-                        assert_eq!(served.unwrap_err(), "Changed Alfred worker or project");
-                        assert!(home.is_err());
-                        assert!(exchange_page(&hub, &owner, message, |_, _| Ok(())).is_err());
-                        return Ok(());
-                    }
+                if pass == 0 && matches!(case, Scenario::LateStop | Scenario::StopAndReset) {
+                    accepted = Some(std::fs::read(&file).unwrap());
+                } else if case == Scenario::LateStop && progress == Progress::Advanced {
+                    // The target finished but the home lost the result.
+                    // A later Stop cannot serve as a fresh project grant.
+                    std::fs::write(&file, accepted.take().unwrap()).unwrap();
+                    queue.cancel(&owner, ticket)?;
+                    seed_alfred_worker(
+                        &dst,
+                        &dst_id,
+                        json!({"kind":"scripted","lines":["Replacement"]}),
+                    )?;
+                    let (home, served) =
+                        tokio::join!(queue.step(&owner, &all[1..2]), worker.handle(local.clone()));
+                    assert_eq!(served.unwrap_err(), "Changed Alfred worker or project");
+                    assert!(home.is_err());
+                    assert!(exchange_page(&hub, &owner, message, |_, _| Ok(())).is_err());
+                    return Ok(());
                 }
                 if case == Scenario::ChangeWorker && pass == 0 {
                     seed_alfred_worker(
@@ -544,10 +555,10 @@ async fn exercise_signed(case: Scenario) -> Result<(), String> {
                                     .unwrap(),
                             );
                             if case == Scenario::RestartRunning {
-                                // Keep the predecessor alive. The new ledger boot,
-                                // not a dropped owner, must stop its provider.
+                                // Reopen the folder with a separate Host while
+                                // keeping the old Host and its worker alive.
                                 let replacement = status::Computer::new(
-                                    &dst,
+                                    reopened.get_or_init(|| temp.reopen("pc")),
                                     &worker_store,
                                     &dst_id,
                                     target,
@@ -556,6 +567,10 @@ async fn exercise_signed(case: Scenario) -> Result<(), String> {
                                 );
                                 predecessor = Some(std::mem::replace(&mut worker, replacement));
                             } else {
+                                if case == Scenario::StopAndReset {
+                                    // A restored home may not remember dispatch.
+                                    std::fs::write(&file, accepted.take().unwrap()).unwrap();
+                                }
                                 queue.cancel(&owner, ticket)?;
                                 if case == Scenario::StopAndReset {
                                     hub.personal_conversation_new(&owner)?;

@@ -55,7 +55,7 @@ fn personal_locks() -> &'static Mutex<HashMap<PathBuf, Weak<FolderLock>>> {
     PERSONAL_LOCKS.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
-fn canonical_personal_lock_key(folder: &Path) -> PathBuf {
+pub(crate) fn canonical_personal_lock_key(folder: &Path) -> PathBuf {
     let absolute = std::path::absolute(folder).unwrap_or_else(|_| folder.to_path_buf());
     let mut current = absolute.as_path();
     let mut tail = Vec::new();

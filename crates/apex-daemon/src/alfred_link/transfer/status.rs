@@ -37,6 +37,9 @@ struct Scan {
     // A fresh Stop gets a turn even if we already polled the running
     // job in this scan. The ledger bounds the size of this list.
     polled: Vec<(Ticket, bool)>,
+    failed: Vec<(Ticket, bool)>,
+    search_failed: bool,
+    error: Option<String>,
 }
 
 // Session owners supply connections oldest first. Prefer a replacement
@@ -182,11 +185,24 @@ impl<'a, F: FnMut(&mut Journal) -> Result<(), String>> Home<'a, F> {
             .map(|r| std::mem::take(&mut r.scan))
             .unwrap_or_default();
         for _ in 0..DRAIN_LIMIT {
-            match self.step_once(assistant, connections, &mut scan).await? {
+            // A refused peer must not stop the polling timer for a sibling.
+            // Skip only the failed exchange for this scan. Fail immediately
+            // on a local scheduling/authority error.
+            let before = scan.failed.len() + usize::from(scan.search_failed);
+            let step = self.step_once(assistant, connections, &mut scan).await;
+            let progress = match step {
+                Err(why) if scan.failed.len() + usize::from(scan.search_failed) > before => {
+                    scan.error = Some(why);
+                    continue;
+                }
+                other => other?,
+            };
+            match progress {
                 Progress::Advanced | Progress::Searched(_) | Progress::Running => (),
                 Progress::WaitingForComputer if !scan.polled.is_empty() => {
                     return Ok(Progress::Running)
                 }
+                _ if scan.error.is_some() => return Err(scan.error.unwrap()),
                 Progress::Idle if scan.skipped.values().any(|r| *r == Resolution::Ambiguous) => {
                     return Ok(Progress::Searched(Resolution::Ambiguous))
                 }
@@ -239,11 +255,14 @@ impl<'a, F: FnMut(&mut Journal) -> Result<(), String>> Home<'a, F> {
             });
         }
         let cursor = self.rotation.entry(assistant.to_owned()).or_default();
-        waiting.retain(|p| !scan.polled.contains(&(p.ticket, p.stopping)));
+        waiting.retain(|p| {
+            let key = (p.ticket, p.stopping);
+            !scan.polled.contains(&key) && !scan.failed.contains(&key)
+        });
         let urgent = waiting
             .iter()
             .any(|p| p.stopping && connected(connections, &p.peer).is_some());
-        if let Some(search) = search.filter(|_| !urgent) {
+        if let Some(search) = search.filter(|_| !urgent && !scan.search_failed) {
             let peers = search
                 .endpoints()
                 .map(|peer| connected(connections, peer))
@@ -263,7 +282,8 @@ impl<'a, F: FnMut(&mut Journal) -> Result<(), String>> Home<'a, F> {
                         _ => Err(String::from("Expected an Alfred search response")),
                     }
                 }))
-                .await?;
+                .await
+                .inspect_err(|_| scan.search_failed = true)?;
                 let result = self
                     .local
                     .access(|roster| self.queue.finish_search(roster, search, results))?;
@@ -314,7 +334,7 @@ impl<'a, F: FnMut(&mut Journal) -> Result<(), String>> Home<'a, F> {
                     .map(|_| ())
             })?;
         }
-        step?;
+        step.inspect_err(|_| scan.failed.push((ticket, stopping)))?;
         Ok(Progress::Advanced)
     }
 

@@ -395,7 +395,7 @@ impl<'a> Worker<'a> {
             });
             // Reopening can persist a new boot before returning. Interrupt
             // any previous owner's turns first, even if it is still alive.
-            host.alfred_turns.retire(Some(scope));
+            TurnOwner::retire(host.store().folder(), scope);
             let mut target = Target::load(scope, saved.as_deref(), save, first)?;
             if target.book.off {
                 return Err("Retired Alfred job agreement".into());
@@ -406,7 +406,7 @@ impl<'a> Worker<'a> {
                 assistant,
                 service,
                 target,
-                runner: host.alfred_turns.claim(scope),
+                runner: host.alfred_turns.claim(host.store().folder(), scope),
                 admission,
             })
         })
@@ -431,7 +431,7 @@ impl<'a> Worker<'a> {
         let scope = computer
             .retired_work()
             .ok_or("Expected a retired local agreement")?;
-        host.alfred_turns.retire(Some(scope));
+        TurnOwner::retire(host.store().folder(), scope);
         let path = host.store().root().join(RECEIPTS);
         let saved = match authority_file::read(&path) {
             Ok(bytes) => Some(bytes),
