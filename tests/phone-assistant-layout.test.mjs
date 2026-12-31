@@ -167,7 +167,29 @@ test('phone assistant fits narrow and keyboard viewports with reachable message 
         assert.doesNotMatch(await run(()=>document.querySelector('.ph-live').textContent),/queued|steps|\d+s/);
         assert.ok(await run(()=>!!document.querySelector('.ph-live .thinking-glyph + .lc-phrase[aria-hidden=true]')));
         assert.equal(await run(()=>document.querySelector('.ph-live [role=status]').textContent),'Thinking');
-        assert.ok(await run(()=>!!document.querySelector('.ph-live .identicon.working')));
+        assert.equal(await run(()=>document.querySelectorAll('.ph-live .identicon.working i').length),100);
+        await run(()=>{
+          const f=window.fixture;
+          f.online=true;
+          f.backend.supports=cap=>cap==='assistant_avatar_generation_v1';
+          f.backend.call=async (cmd,input)=>{
+            if(cmd!=='personal_avatar_asset'||input.assistantId!=='a'||input.assetId!=='owl')throw Error('Wrong image request');
+            return {base64:document.createElement('canvas').toDataURL().split(',')[1]};
+          };
+          f.personal.assistant.look={kind:'image',image:{assetId:'owl',sha256:'hash',mime:'image/png',width:300,height:150}};
+          f.render();
+        });
+        await wait(()=>document.querySelector('.ph-live .identicon img')?.naturalWidth===300);
+        assert.equal(await run(()=>document.querySelectorAll('.ph-live .identicon i, .ph-live .identicon.working').length),0);
+        await run(()=>{
+          const f=window.fixture;
+          f.online=false;
+          delete f.backend.supports;
+          delete f.backend.call;
+          delete f.personal.assistant.look;
+          f.render();
+        });
+        await wait(()=>document.querySelectorAll('.ph-live .identicon.working i').length===100);
         for(const [width,height] of [[320,640],[393,852],[430,932],[393,430]]){
           await resize(width,height);
           assert.ok(await run(()=>document.querySelector('.ph-composer').getBoundingClientRect().height<=65));

@@ -53,6 +53,7 @@ import type { ChipStyle } from "../botChip";
 import { ApprovalCard } from "../ApprovalCard";
 import { Avatar } from "../Avatar";
 import { createAssistantAvatarApi } from "../assistantAvatar";
+import { AssistantWorkspaceAvatar } from "../AssistantWorkspaceAvatar";
 import { hasPhoneActions, observeShortcuts, PhoneActions } from "./PhoneActions";
 import type { PhoneLaunch } from "./phonePlan";
 import { AlfredWorkerReply } from "./AlfredWorkerReply";
@@ -4442,7 +4443,7 @@ export function PhoneApp() {
   const callWho: PhoneVoiceWho = (id) => (openRoom ? openRoom.participants : []).find((p) => p.id === id)?.look;
   const alfredCallSlot = usePhoneCallSlot({ voice: phoneVoice, hostId: alfredHostRoute ?? "", roomId: alfredRoomId });
   const alfredCallWho: PhoneVoiceWho = (id) => id === personalRef?.assistantId
-    ? { seed: alfredLook?.seed ?? alfredFallback.seed, color: alfredLook?.color ?? alfredFallback.color }
+    ? { seed: alfredLook?.seed ?? alfredFallback.seed, color: alfredLook?.color ?? alfredFallback.color, avatar: alfredAvatar }
     : undefined;
   const alfredCall = alfredHost && alfredHostRoute && personalRef &&
     (alfredCallSlot.live || (alfredBackend && personal?.sendRequest && personal.cancelReply && phoneVoice.canCall(alfredHostRoute)));
@@ -5238,10 +5239,14 @@ export function PhoneApp() {
           onThread={id => openAlfredThread(id, alfredEditor)}
           onOpen={ref => { personalCollection.select(ref); openAlfred(); }} onClose={() => setAlfredEditor(null)} />}
         <PhoneCallBar who={activeAssistantCall ? (id) => {
-          const record = personalVoiceRoute.current(activeAssistantCall.hostId, activeAssistantCall.roomId)?.assistant;
-          if (record?.id !== id) return undefined;
+          const lane = personalVoiceRoute.current(activeAssistantCall.hostId, activeAssistantCall.roomId);
+          if (lane?.assistant?.id !== id) return undefined;
+          const look = lane.assistant.look;
           const fallback = legacyAppearance(id);
-          return { seed: record.look?.seed ?? fallback.seed, color: record.look?.color ?? fallback.color };
+          return {
+            seed: look?.seed ?? fallback.seed, color: look?.color ?? fallback.color,
+            avatar: look?.kind === "image" ? <AssistantWorkspaceAvatar lane={lane} backend={phoneHost(activeAssistantCall.hostId)?.backend} /> : undefined,
+          };
         } : callWho} last={inChat}
           hidden={activeAssistantCall
             ? tab === "alfred" && alfredCallVisible && alfredCallSlot.live

@@ -59,7 +59,7 @@
 .composer-bots[data-chip-style="ledger"] .chip-description { display: none; }
 .composer-bots[data-chip-style="ledger"] .editor-badge { border: 0; padding: 0; color: var(--who); }
 .composer-bots[data-chip-style="two-line"] .chip-name { padding: 5px 12px 5px 5px; }
-.composer-bots[data-chip-style="two-line"] .identicon { --cell: 4px; width: 32px; height: 32px; }
+.composer-bots[data-chip-style="two-line"] .identicon { --cell: 2px; --gap: .5px; width: 32px; height: 32px; }
 .composer-bots[data-chip-style="two-line"] .chip.to { background: color-mix(in srgb,var(--who) 10%,var(--panel)); }
 
 .composer-bots[data-chip-style="terminal"] .chip { border: 0; border-radius: 0; background: transparent; }
@@ -94,7 +94,7 @@
 .composer-bots[data-chip-style="tiles"] .chip { overflow: visible; border: 1px solid transparent; border-radius: 10px; background: transparent; }
 .composer-bots[data-chip-style="tiles"] .chip-name { position: relative; flex-direction: column; min-width: 54px; padding: 5px 6px 4px; gap: 3px; font-size: 10.5px; }
 .composer-bots[data-chip-style="tiles"] .chip.to { border-color: var(--who); background: color-mix(in srgb,var(--who) 10%,transparent); }
-.composer-bots[data-chip-style="tiles"] .identicon { --cell: 4px; width: 32px; height: 32px; border-radius: 8px; }
+.composer-bots[data-chip-style="tiles"] .identicon { --cell: 2px; --gap: .5px; width: 32px; height: 32px; border-radius: 8px; }
 .composer-bots[data-chip-style="tiles"] :is(.chip-description,.chip-levels,.chip-queued-word) { display: none; }
 .composer-bots[data-chip-style="tiles"] .participant-status { position: absolute; top: 28px; right: 8px; box-shadow: 0 0 0 2px var(--panel); }
 .composer-bots[data-chip-style="tiles"] .chip-queued { position: absolute; top: 0; right: 0; background: var(--who); color: #111622; border-radius: 8px; padding: 1px 4px; }

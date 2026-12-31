@@ -1033,15 +1033,7 @@ html[data-platform="windows"] .titlebar {
   max-width: none;
   min-width: 0;
 }
-/* A participant's avatar: its 5×5 pattern in its colour (Avatar.tsx). */
 .identicon {
-  --cell: 5px;
-  --gap: 1px;
-  display: grid;
-  grid-template-columns: repeat(5, var(--cell));
-  grid-auto-rows: var(--cell);
-  gap: var(--gap);
-  place-content: center;
   flex: none;
   box-sizing: border-box;
   width: 36px;
@@ -1050,28 +1042,48 @@ html[data-platform="windows"] .titlebar {
   border: 1px solid color-mix(in srgb, var(--who) 32%, transparent);
   background: var(--panel);
 }
+/* A custom picture uses the same frame, without a pixel grid. */
+.identicon-image {
+  display: inline-block;
+  overflow: hidden;
+}
+.identicon-image img {
+  display: block;
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+}
+.identicon-pattern {
+  --cell: 2px;
+  --gap: 1px;
+  display: grid;
+  grid-template-columns: repeat(10, var(--cell));
+  grid-auto-rows: var(--cell);
+  gap: var(--gap);
+  place-content: center;
+}
 .identicon i {
-  border-radius: 1px;
   background: color-mix(in srgb, var(--who) 9%, transparent);
 }
 .identicon i.on {
   background: var(--who);
 }
+/* Too small for gaps: the squares touch, as a solid pixel picture. */
 .identicon-sm {
-  --cell: 3px;
+  --cell: 1.5px;
+  --gap: 0px;
   width: 21px;
   height: 21px;
   border-radius: 6px;
 }
-.identicon-sm i {
-  border-radius: 0;
-}
 .identicon-lg {
-  --cell: 7px;
-  --gap: 2px;
+  --cell: 3.5px;
   width: 52px;
   height: 52px;
   border-radius: 12px;
+}
+.identicon-lg i {
+  border-radius: 1px;
 }
 /* Working: the lit squares shimmer in a diagonal wave. */
 .identicon.working i.on {
@@ -4010,7 +4022,7 @@ div.ws-name:focus-visible { outline: 2px solid var(--accent); outline-offset: 1p
 .queued-inline .q-meta button:hover { color: var(--text); }
 .access-note { margin: 4px 0; font-size: 12px; text-align: center; }
 .queued-inline .q-for { display: inline-flex; align-items: center; gap: 5px; }
-.queued-inline .q-for .identicon { --cell: 2px; --gap: 0px; width: 14px; height: 14px; border-radius: 4px; }
+.queued-inline .q-for .identicon { --cell: 1px; --gap: 0px; width: 14px; height: 14px; border-radius: 4px; }
 .queued-inline .q-sep { width: 1px; height: 11px; background: var(--line); }
 /* Opens below the Steer link so it never covers the message. */
 .steer-pop { position: absolute; top: calc(100% + 6px); right: 0; z-index: 50; width: 300px; padding: 12px 14px; border: 1px solid var(--line); border-radius: 10px; background: var(--panel); box-shadow: 0 10px 28px #0009; font-size: 12px; line-height: 1.5; text-align: left; }

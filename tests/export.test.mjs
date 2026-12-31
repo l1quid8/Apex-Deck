@@ -1,5 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { identiconCells } from '../src/identicon.ts';
 import { exportMarkdown, exportHtml, exportJson, exportFileName } from '../src/exportThread.ts';
 
 const at = new Date('2026-10-03T15:00:00Z');
@@ -89,6 +90,12 @@ test('the PDF page draws bot avatars inline and keeps the user side plain', () =
     pins: [], compaction: null,
   }, new Date());
   assert.equal((html.match(/<svg class="avatar"/g) ?? []).length, 1);
-  assert.match(html, /fill="#22c55e"/);
+  const paths = [...html.matchAll(/<path fill="#22c55e"( fill-opacity="0.09")? d="([^"]+)"\/>/g)];
+  assert.equal(paths.length, 2);
+  const pixels = paths.flatMap(([, dim, path]) =>
+    [...path.matchAll(/M(\d+) (\d+)h2v2h-2z/g)].map(([, x, y]) => [+x, +y, !dim]));
+  assert.equal(pixels.length, 100);
+  pixels.sort(([x1, y1], [x2, y2]) => y1 - y2 || x1 - x2);
+  assert.deepEqual(pixels, identiconCells('s').map(({ on }, i) => [7 + (i % 10) * 3, 7 + Math.floor(i / 10) * 3, on]));
   assert.doesNotMatch(html, /https?:|src=/);
 });

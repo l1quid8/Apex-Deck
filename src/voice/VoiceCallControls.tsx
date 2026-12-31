@@ -6,11 +6,11 @@ import { CALL_LOOKS, callClock, callLine, pickNote, pickRows, readCallLook, voic
 import { subscribePlaybackLevel } from "./playbackLevel.ts";
 import { callEngine, startScreenShare, stopScreenShare, voiceController, voiceRegistration, warmVoice } from "./coordinator.ts";
 import { CALL_ENGINES, DEFAULT_REALTIME_MODEL, DEFAULT_REALTIME_VOICE, REALTIME_MODELS, REALTIME_VOICES, chatVoice, preferenceFor, readRealtimeModel, readRealtimeVoice, realtimeVoiceLabel, voiceFor, withChatPreference } from "./settings.ts";
-import type { VoiceCandidate, VoiceSettings } from "./types.ts";
+import type { CallScope, VoiceCandidate, VoiceSettings } from "./types.ts";
 import "./voice.css";
 
 /** A bot's avatar colours and kind, for the call's name and the Call who? menu. */
-export type VoiceWho = (participantId: string) => { seed: string; color: string; kind?: string };
+export type VoiceWho = (participantId: string, scope?: CallScope) => { seed: string; color: string; avatar?: ReactNode; kind?: string };
 type Props = { candidates: VoiceCandidate[]; settings?: VoiceSettings; who?: VoiceWho };
 
 // What the call's controls show beyond the call itself, shared by the mic, the bar and the capsule:
@@ -172,9 +172,9 @@ function End({ round = false }: { round?: boolean }) {
   );
 }
 
-function Who({ who, id }: { who?: VoiceWho; id?: string }) {
-  const look = id && who?.(id);
-  return look ? <Avatar seed={look.seed} color={look.color} size="sm" /> : null;
+function Who({ who, scope }: { who?: VoiceWho; scope?: CallScope }) {
+  const look = scope && who?.(scope.participantId, scope);
+  return look ? look.avatar ?? <Avatar seed={look.seed} color={look.color} size="sm" /> : null;
 }
 
 /** A small panel on `document.body`, beside `anchor`: below when there is room, else above. */
@@ -252,7 +252,7 @@ function PickMenu({ list, who, active, onDone, threadQuery }: { list: VoiceCandi
       {pickRows(list, (c) => who?.(c.participantId).kind ?? "", choosingThread).map(({ candidate: c, detail }) => (
         <button type="button" role="menuitem" className="voice-pick-row" key={JSON.stringify(c)} title={detail || undefined}
           onClick={() => { onDone(); choose(c, active); }}>
-          <Who who={who} id={c.participantId} />
+          <Who who={who} scope={c} />
           <b>{c.name}</b>
           <span>{detail}</span>
         </button>
@@ -396,7 +396,7 @@ export function VoiceCallBar(props: Props) {
   return (
     <div className={`voice-callbar voice-call-ui${toneClass(call.line.tone)}`} role="region" aria-label="Voice call" style={agentStyle(props.who, call.scope?.participantId)}>
       <span className="voice-live-dot" aria-hidden="true" />
-      <Who who={props.who} id={call.scope?.participantId} />
+      <Who who={props.who} scope={call.scope} />
       <span className="voice-who">{call.name}</span>
       <span className="voice-status" role="status">{call.line.status}</span>
       <Wave mode={call.line.wave} />
@@ -427,7 +427,7 @@ export function VoiceCallCapsule(props: Props) {
     <div ref={capsule} className={`voice-capsule voice-call-ui${toneClass(call.line.tone)}${call.ui.open ? " open" : ""}`} role="region" aria-label="Voice call"
       style={agentStyle(props.who, call.scope?.participantId)} onPointerDown={(e) => e.stopPropagation()}>
       <button type="button" className="voice-capsule-body" aria-expanded={call.ui.open} title="Call settings" onClick={() => setUi({ open: !ui.open })}>
-        <Who who={props.who} id={call.scope?.participantId} />
+        <Who who={props.who} scope={call.scope} />
         <span className="voice-who">{call.name}</span>
         <span className="voice-status" role="status">{call.line.status}</span>
         <Wave mode={call.line.wave} />

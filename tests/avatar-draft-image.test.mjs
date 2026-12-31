@@ -10,7 +10,7 @@ function mount(api){
  const states=[],deps=[],effects=[],cleanups=[],revoked=[];let cursor=0,counter=0;
  const useState=initial=>{const i=cursor++;if(!(i in states))states[i]=initial;return[states[i],v=>states[i]=v];};
  const useEffect=(fn,next)=>{const i=cursor++;if(!deps[i]||next.some((v,j)=>v!==deps[i][j])){deps[i]=next;effects.push(()=>{cleanups[i]?.();cleanups[i]=fn();});}};
- const hook=new Function('useState','useEffect','avatarOwnerKey','REFILL_STAGGER_MS','URL',`${compiled}\nreturn useAvatarImage;`)(useState,useEffect,avatarOwnerKey,0,{createObjectURL:()=>`blob:${++counter}`,revokeObjectURL:url=>revoked.push(url)});
+ const hook=new Function('useState','useEffect','avatarOwnerKey','GRID','REFILL_STAGGER_MS','URL',`${compiled}\nreturn useAvatarImage;`)(useState,useEffect,avatarOwnerKey,10,0,{createObjectURL:()=>`blob:${++counter}`,revokeObjectURL:url=>revoked.push(url)});
  return{revoked,render(assistant,image,draft){cursor=0;const result=hook(assistant,image,api,draft);effects.splice(0).forEach(fn=>fn());return result;},unmount(){cleanups.forEach(fn=>fn?.());}};
 }
 const image={assetId:'asset',sha256:'hash',mime:'image/png',width:512,height:512};
