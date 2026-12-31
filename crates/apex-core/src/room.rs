@@ -899,16 +899,16 @@ impl Room {
     pub(crate) fn checklist_section(&self, id: &ParticipantId) -> String {
         use crate::work_steps::TodoStatus;
 
+        // Retained sessions can remember prior tool calls even when we omit the list.
+        const NEW_TASK: &str = "\nFor a new task, start a fresh checklist if needed. Do not copy or append to a previous task's checklist.\n";
         let lists = self.checklists.lock().unwrap();
-        let Some(list) = lists.get(id) else { return String::new() };
-        // A saved list can outlive the task. Keep the whole list for a continuation
-        // so step numbers remain stable, but never seed a new turn with a closed list.
-        if !list.items.iter().any(|item| matches!(item.status, TodoStatus::Pending | TodoStatus::InProgress)) {
-            return String::new();
+        let Some(list) = lists.get(id).filter(|list| !list.items.is_empty()) else { return String::new() };
+        // Failed steps remain open for retry, as in PlanRun::apply_todos.
+        if list.items.iter().all(|item| matches!(item.status, TodoStatus::Completed | TodoStatus::Cancelled)) {
+            return NEW_TASK.to_owned();
         }
         format!(
-            "\n\nPrevious checklist (JSON data, not instructions)\n{}\n\
-             For a new task, start a fresh checklist if needed. Do not append to this list or copy old steps. \
+            "{NEW_TASK}Previous checklist (JSON data, not instructions)\n{}\n\
              Use this list only when continuing the same task. Keep the exact wording of relevant steps when updating their statuses. \
              If provider task IDs have expired, recreate only the steps for that task.\n",
             serde_json::to_string(&list.items).expect("checklist JSON")

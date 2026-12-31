@@ -5,20 +5,20 @@ use std::sync::{Arc, Mutex};
 struct Bot {
     config: ParticipantConfig,
     requests: Mutex<Vec<TurnRequest>>,
-    first_checklist: Vec<TodoItem>,
+    checklists: Vec<Vec<TodoItem>>,
 }
 impl Bot {
     fn new() -> Arc<Self> {
-        Self::with_checklist(vec![TodoItem {
+        Self::with_checklists(vec![vec![TodoItem {
             text: "Distinctive original wording".into(),
             status: TodoStatus::InProgress,
-        }])
+        }]])
     }
-    fn with_checklist(first_checklist: Vec<TodoItem>) -> Arc<Self> {
+    fn with_checklists(checklists: Vec<Vec<TodoItem>>) -> Arc<Self> {
         Arc::new(Self {
             config: ScriptedParticipant::new("bot", &[]).config().clone(),
             requests: Mutex::new(vec![]),
-            first_checklist,
+            checklists,
         })
     }
 }
@@ -37,8 +37,8 @@ impl Participant for Bot {
     ) -> Result<Reply, ParticipantError> {
         let mut requests = self.requests.lock().unwrap();
         requests.push(request);
-        if requests.len() == 1 {
-            sink(Progress::Todo(&self.first_checklist));
+        if let Some(items) = self.checklists.get(requests.len() - 1) {
+            sink(Progress::Todo(items));
         }
         Ok(Reply::text("Ready"))
     }
@@ -53,12 +53,20 @@ fn finished_checklist_stays_in_history_but_out_of_new_requests() {
                 status: TodoStatus::Completed,
             })
             .collect();
-        let bot = Bot::with_checklist(items.clone());
+        let replacement = vec![TodoItem {
+            text: "Inspect the new project".into(),
+            status: TodoStatus::InProgress,
+        }];
+        let bot = Bot::with_checklists(vec![items.clone(), replacement.clone()]);
         let mut room = Room::new(vec![bot.clone()], RoomOptions::default());
         room.post_human("finish the project", &|_| {}).await;
-        room.post_human("start another project", &|_| {}).await;
         let saved = room.snapshot();
         assert_eq!(saved.checklists[&bot.config.id].items, items);
+        room.post_human("start another project", &|_| {}).await;
+        assert_eq!(
+            room.snapshot().checklists[&bot.config.id].items,
+            replacement
+        );
         let runtime = ConcurrentRoom::new(Room::restore(vec![bot.clone()], saved));
         let batch = runtime.begin_post("new work", None, &|_| {}).await.unwrap();
         runtime.run(batch, &|_| {}).await;
@@ -66,6 +74,7 @@ fn finished_checklist_stays_in_history_but_out_of_new_requests() {
         assert_eq!(requests.len(), 3);
         for request in &requests[1..] {
             assert!(!request.system.contains("Previous project step"));
+            assert!(request.system.contains("fresh checklist"));
         }
     });
 }
@@ -77,22 +86,23 @@ fn only_lists_with_open_steps_get_continuation_guidance() {
             (TodoStatus::Pending, true),
             (TodoStatus::InProgress, true),
             (TodoStatus::Cancelled, false),
-            (TodoStatus::Failed, false),
+            (TodoStatus::Failed, true),
         ] {
             let items = vec![
                 TodoItem {
-                    text: "Inspect".into(),
+                    text: "[S1] Inspect".into(),
                     status: TodoStatus::Completed,
                 },
                 TodoItem {
-                    text: "Verify the previous project".into(),
+                    text: "[S2] Verify the previous project".into(),
                     status,
                 },
             ];
-            let bot = Bot::with_checklist(items.clone());
+            let bot = Bot::with_checklists(vec![items.clone()]);
             let mut room = Room::new(vec![bot.clone()], RoomOptions::default());
             room.post_human("start", &|_| {}).await;
-            room.post_human("follow up", &|_| {}).await;
+            let mut restored = Room::restore(vec![bot.clone()], room.snapshot());
+            restored.post_human("retry step 2", &|_| {}).await;
             let requests = bot.requests.lock().unwrap();
             let system = &requests[1].system;
             if open {
