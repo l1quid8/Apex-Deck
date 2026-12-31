@@ -661,7 +661,7 @@ export function PhoneApp() {
   const machinesRef = useRef(machines);
   machinesRef.current = machines;
   const scanner = useMemo(() => qrScanner(), []);
-  const [pairing, setPairing] = useState<{ link: string; kind: MachineKind; id: string; name: string; customRelay?: string; attempt: number } | null>(null);
+  const [pairing, setPairing] = useState<{ link: string; kind: MachineKind; id: string; name: string; os: string; customRelay?: string; attempt: number } | null>(null);
   const pairingRef = useRef(pairing);
   pairingRef.current = pairing;
   const attemptSeq = useRef(0);
@@ -5355,7 +5355,7 @@ export function PhoneApp() {
         {!pairing && pairedRoute && <PairedAlfred collection={personalCollection} routeId={pairedRoute} onOpen={openAlfred} onClose={() => setPairedEndpoint(null)} />}
         {pairing && plugin && (
           <Sheet title={`Pair ${pairing.name}`} onClose={() => endLink("cancelled")}>
-            <PairSheet key={pairing.attempt} plugin={plugin} link={pairing.link} label={deviceLabel} customRelay={pairing.customRelay} nameForEndpoint={endpoint => pairedMachineFor(endpoint)?.name} ready={ready} onFailed={() => settle("failed", false)} onClose={(why) => endLink(why === "failed" ? "failed" : "cancelled")} onPaired={(paired) => {
+            <PairSheet key={pairing.attempt} plugin={plugin} link={pairing.link} os={pairing.os} label={deviceLabel} customRelay={pairing.customRelay} nameForEndpoint={endpoint => pairedMachineFor(endpoint)?.name} ready={ready} onFailed={() => settle("failed", false)} onClose={(why) => endLink(why === "failed" ? "failed" : "cancelled")} onPaired={(paired) => {
               const made: PairedMachine = { id: pairing.id, name: pairing.name, kind: pairing.kind, transport: "iroh", hostEndpointId: paired.hostEndpointId, addrs: paired.addrs, ...(paired.relay ? { relay: paired.relay } : {}), pairedAt: Date.now() };
               setMachines((list) => { try { return withPairedMachine(list, made); } catch (error) { setNotice(words(error)); return list; } });
               setPairedEndpoint(paired.hostEndpointId);
@@ -7480,7 +7480,7 @@ function Machines({ machines, links, routes, covered, machineIcon, missing, pair
   /** The slot was taken, then the link was rejected before a sheet opened. */
   giveBack(link: string): void;
   onSelect(id: string): void;
-  onAdd(machine: DirectMachine): void; onPair(request: { link: string; kind: MachineKind; id: string; name: string; customRelay?: string }): void;
+  onAdd(machine: DirectMachine): void; onPair(request: { link: string; kind: MachineKind; id: string; name: string; os: string; customRelay?: string }): void;
   onRetry(id: string): void; onError(message: string): void;
 }) {
   const hasMac = machines.some((machine) => machine.kind === "mac");
@@ -7503,7 +7503,7 @@ function Machines({ machines, links, routes, covered, machineIcon, missing, pair
       const { kind, name, id } = identityFor(machines, preview);
       // Checked now, so a bad name or id doesn't surface only after the machine approved.
       withPairedMachine(machines, { id, name, kind, transport: "iroh", hostEndpointId: preview.host, addrs: preview.addrs, relay: preview.relay, pairedAt: 0 });
-      onPair({ link: trimmed, kind, id, name, ...(preview.customRelay ? { customRelay: preview.relay } : {}) });
+      onPair({ link: trimmed, kind, id, name, os: preview.os, ...(preview.customRelay ? { customRelay: preview.relay } : {}) });
       setAdding(false);
       setPasted("");
       return true;

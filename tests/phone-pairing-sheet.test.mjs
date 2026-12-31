@@ -57,7 +57,8 @@ function useEffect(fn, deps) {
   else old.pending = false;
 }
 const React = { createElement, Fragment };
-const { PairSheet } = new Function("React", "useState", "useEffect", "useRef", "startPairing", "writeClipboard", `${compiled}\nreturn { PairSheet };`)(React, useState, useEffect, useRef, startPairing, async () => true);
+const PairingArt = ({ machine, phase, caption }) => React.createElement("pairing-art", { machine, phase, caption });
+const { PairSheet } = new Function("React", "useState", "useEffect", "useRef", "startPairing", "writeClipboard", "PairingArt", `${compiled}\nreturn { PairSheet };`)(React, useState, useEffect, useRef, startPairing, async () => true, PairingArt);
 
 function createHost() {
   const slots = new Map();
@@ -359,17 +360,22 @@ test("pairing confirms the saved machine name before Done opens the shared conve
     host.draw(View);
     await flush();
     listener({ type: "pairCode", handle: 1, code: "123 456", hostName: "Tyler's Mac Studio" });
-    assert.match(text(host.draw(View)), /Check that Tyler's Mac Studio shows this code/);
+    const codeView = host.draw(View);
+    assert.match(text(codeView), /Check that Tyler's Mac Studio shows this code/);
+    assert.deepEqual(find(codeView, node => node.type === "pairing-art").props, { machine: "mac", phase: "pair", caption: "Device check" });
+    assert.match(text(codeView), /123 456/);
     listener({ type: "pairDone", handle: 1, hostEndpointId: HOST, addrs: ["192.168.1.20:41641"], name: "Mac", hostName: "Tyler's Mac Studio" });
     listener({ type: "closed", handle: 1, code: 0, reason: "bye" });
     const missing = host.draw(View);
     assert.match(text(find(missing, node => node.props.role === "alert")), /missing from your saved list/);
     assert.doesNotMatch(text(missing), /Paired with/);
+    assert.equal(find(missing, node => node.type === "pairing-art"), null);
     const remote = { host: HOST, name: "Tyler's Mac Studio", os: "macos" };
     saved = identityFor([], remote);
     assert.equal(text(find(host.draw(View), node => node.type === "p")), "Paired with Tyler's Mac Studio.");
     saved = identityFor([{ id: "local", kind: "mac", name: remote.name, url: "ws://fixture", token: "" }], remote);
     const done = host.draw(View);
+    assert.deepEqual(find(done, node => node.type === "pairing-art").props, { machine: "mac", phase: "paired", caption: "Connect" });
     const updated = find(done, node => node.type === "p" && node.props.className === "ph-sheet-text");
     assert.equal(text(updated), "Paired with Tyler's Mac Studio 2.");
     assert.equal(find(done, node => node.type === "chooser"), null);

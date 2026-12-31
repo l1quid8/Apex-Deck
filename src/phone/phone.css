@@ -1085,10 +1085,20 @@
 .ph-input textarea::placeholder { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 
 /* The 6-digit pairing code, to compare with the machine's. */
-.ph-pair-code {
-  margin: 12px 0;
+.ph-app .ph-pair-title { display: block; margin: 14px 0 8px; font-size: 20px; text-align: center; }
+.ph-sheet-body:has(> .pairing-art) { text-align: center; overflow-wrap: anywhere; }
+.ph-sheet-body > .pairing-art + p { margin-top: 14px; }
+.ph-sheet-body > .ph-pair-code + .ph-muted { margin: 10px 0 4px; }
+.ph-app .ph-pair-code {
+  margin: 12px auto;
+  max-width: 390px;
+  padding: 12px 4px;
+  background: var(--bg);
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  white-space: nowrap;
   text-align: center;
-  font: 600 34px/1.2 ui-monospace, SFMono-Regular, Menlo, monospace;
+  font: 600 clamp(28px, 9vw, 38px)/1.2 ui-monospace, SFMono-Regular, Menlo, monospace;
   letter-spacing: 0.08em;
 }
 

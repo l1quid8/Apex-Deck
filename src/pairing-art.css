@@ -1,0 +1,29 @@
+.pairing-art { display: grid; grid-template-columns: minmax(0, 1fr); justify-items: center; gap: 10px; }
+.pairing-art-brand {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  color: var(--muted);
+  font-size: 12px;
+  line-height: 22px;
+  font-weight: 450;
+}
+.pairing-art-brand strong { color: var(--text); font-weight: 570; }
+.pairing-art-mark { display: block; width: 22px; height: 22px; }
+.pairing-art-divider { height: 13px; width: 1px; background: var(--line); margin-inline: 2px; }
+.pairing-art-devices { display: block; width: min(100%, 224px); height: auto; }
+.pairing-art-signal { transform-box: fill-box; transform-origin: center; }
+.pairing-art:not([data-phase="paired"]) .pairing-art-signal {
+  animation: pairing-art-pulse .48s ease-out calc(.18s + var(--pairing-step) * .074s) both;
+}
+@keyframes pairing-art-pulse { 45% { transform: scale(1.65); } }
+@media (max-height: 800px) {
+  .pairing-art-devices { width: min(100%, 188px); }
+}
+@media (max-height: 640px) {
+  .pairing-art { gap: 4px; }
+  .pairing-art-devices { width: min(100%, 164px); }
+}
+@media (prefers-reduced-motion: reduce) {
+  .pairing-art:not([data-phase="paired"]) .pairing-art-signal { animation: none; }
+}

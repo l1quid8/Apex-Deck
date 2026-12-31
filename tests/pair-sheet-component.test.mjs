@@ -60,6 +60,7 @@ test('Pair phone shows the QR without the link, renews an expired code, and appr
         // Waiting: the QR, the scan line, the renew timer, Copy link, and no access controls.
         await wait(()=>document.querySelector('.pair-qr svg'),'QR');
         await wait(()=>document.querySelector('.pair-timer')?.textContent.startsWith('New code in'),'timer');
+        assert.equal(await truthy(()=>document.querySelector('.pairing-art')),false,'the QR screen stays clear');
         assert.match(await text(),/Scan with the iPhone camera or the Apex Deck app\\./);
         assert.match(await run(()=>document.querySelector('.pair-timer').textContent),/^New code in 4:3\\d$/);
         assert.doesNotMatch(await run(()=>document.querySelector('.pair-sheet').outerHTML),/SECRET|apexdeck:/,'the link is nowhere in the sheet');
@@ -84,6 +85,9 @@ test('Pair phone shows the QR without the link, renews an expired code, and appr
         await wait(()=>!!window.fixture.waits.inv2,'waiting on inv2');
         await run(()=>window.fixture.claim('inv2',Date.UTC(2026,9,14)));
         await wait(()=>document.querySelector('.pair-claim-code'),'claim card');
+        assert.equal(await run(()=>document.querySelector('.pairing-art').dataset.machine),process.platform==='win32'?'pc':'mac');
+        assert.equal(await run(()=>document.querySelector('.pairing-art').dataset.phase),'pair');
+        assert.equal(await run(()=>document.querySelector('.pairing-art-brand img').getAttribute('src')),'/branding/mark.svg');
         assert.equal(await run(()=>document.querySelector('.pair-claim-code').textContent),'673 149');
         assert.match(await text(),/iPhone 16 Pro wants to pair/);
         assert.match(await text(),/Approve if your phone shows the same code\\./);
@@ -96,7 +100,8 @@ test('Pair phone shows the QR without the link, renews an expired code, and appr
 
         // Approve: the Paired state with Done.
         await click('Approve');
-        await wait(()=>document.querySelector('.pair-done'),'paired');
+        await wait(()=>document.querySelector('.pairing-art[data-phase=paired]'),'paired');
+        assert.equal(await run(()=>document.querySelector('.pairing-art').dataset.phase),'paired');
         assert.match(await text(),/iPhone 16 Pro is paired/);
         assert.match(await text(),/Manage it any time in Settings → Machines → Phones\\./);
         assert.doesNotMatch(await text(),/It has|Read only|Chat and approvals|All threads/);
