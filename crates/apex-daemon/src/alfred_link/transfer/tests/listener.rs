@@ -35,6 +35,7 @@ enum End {
     Removed,
     ChangedTrust,
     TrustAfterPull,
+    TrustDuringProof,
     Budget,
     BudgetAfterPull,
 }
@@ -55,6 +56,14 @@ async fn reconnecting_a_reader_and_worker_preserves_the_paid_reply_with_an_idle_
 #[tokio::test]
 async fn losing_trust_at_the_queue_receipt_stops_delivery_and_routing_before_the_next_audit() {
     timeout(WAIT * 6, trial(End::TrustAfterPull))
+        .await
+        .unwrap()
+        .unwrap();
+}
+
+#[tokio::test]
+async fn changing_trust_while_the_reader_is_answering_a_challenge_stops_the_first_page_byte() {
+    timeout(WAIT * 6, trial(End::TrustDuringProof))
         .await
         .unwrap()
         .unwrap();
@@ -282,7 +291,7 @@ async fn trial(end: End) -> Result<(), String> {
                 Box::pin(async move {
                     if end == End::Reconnect {
                         release.notified().await;
-                    } else if end != End::Stop {
+                    } else if !matches!(end, End::Stop | End::TrustDuringProof) {
                         std::future::pending::<()>().await;
                     }
                     Ok(ReasonOut {
@@ -369,6 +378,47 @@ async fn trial(end: End) -> Result<(), String> {
             }
             match end {
                 End::TrustAfterPull => unreachable!(),
+                End::TrustDuringProof => {
+                    // First establish a completed exchange ready for catch-up.
+                    let rows: Vec<History> = seen.recv().await.unwrap();
+                    assert!(matches!(&rows[1], History::Quote { text, .. } if text == ANSWER));
+                    let next = connect(&mobile, reads::ALPN).await;
+                    screen.closed().await;
+                    let (mut send, mut input) = next.accept_bi().await.unwrap();
+                    let mut header = [0; 4];
+                    input.read_exact(&mut header).await.unwrap();
+                    let size = u32::from_be_bytes(header) as usize;
+                    assert!((1..=8192).contains(&size));
+                    let mut bytes = vec![0; size];
+                    input.read_exact(&mut bytes).await.unwrap();
+                    let challenge = serde_json::from_slice(&bytes).unwrap();
+                    let proof = phone_store.try_lock().unwrap().with_replica(
+                        1,
+                        "/phone",
+                        roots,
+                        Site::Phone,
+                        |r| {
+                            r.answer_read(
+                                reads::evidence(&next)?,
+                                &challenge,
+                                phone.signer,
+                                now_ms(),
+                            )
+                        },
+                    )?;
+                    // The proof is correct and the signed roster has not
+                    // changed. Only the server's local trust has been retired.
+                    send.write_all(&serde_json::to_vec(&proof).unwrap())
+                        .await
+                        .unwrap();
+                    trust("changed-before-proof-finish")?;
+                    send.finish().unwrap();
+                    assert!(
+                        input.read_exact(&mut [0]).await.is_err(),
+                        "released a page after trust changed"
+                    );
+                    next.closed().await;
+                }
                 End::Reconnect => {
                     // Leave the authenticated queue up, but do not answer any
                     // extra pull. Replacing a display or status link cannot
@@ -494,7 +544,7 @@ async fn trial(end: End) -> Result<(), String> {
         assert!(src.personal_get(&id)?.extra["alfredOutgoingV1"][0]["pending"].is_object());
     } else if matches!(end, End::BudgetAfterPull | End::TrustAfterPull) {
         assert_eq!(assistant.extra["alfredChatV1"][0]["reply"], "Waiting");
-    } else if !matches!(end, End::Stop | End::Reconnect) {
+    } else if !matches!(end, End::Stop | End::Reconnect | End::TrustDuringProof) {
         assert!(assistant.extra["alfredChatV1"][0]["reply"]
             .get("Unknown")
             .is_some());

@@ -5,7 +5,10 @@ use super::*;
 use crate::alfred_link::reads;
 use apex_host::one_alfred::handoff::{HomeChat, ReplyProvider, ReplyStep, MAX_CATCHUP_EXCHANGES};
 use futures::future::join_all;
-use std::sync::Arc;
+use std::{
+    future::{poll_fn, Future},
+    sync::Arc,
+};
 use tokio::sync::{watch, Notify};
 
 /// Distinct from explicit migration. A background wake must never start a
@@ -148,6 +151,21 @@ async fn refresh(feed: &mut Option<Feed>) -> Result<(), watch::error::RecvError>
     }
 }
 
+// A valid remote proof may arrive after the local installation lost trust.
+// Recheck on every resume, including after waiting for stream credit. A
+// refusal drops the in-flight wire, which resets any unfinished output.
+async fn guarded<T>(
+    live: &impl Fn() -> Result<(), String>,
+    operation: impl Future<Output = T>,
+) -> Result<T, String> {
+    tokio::pin!(operation);
+    poll_fn(|cx| {
+        live()?;
+        operation.as_mut().poll(cx).map(Ok)
+    })
+    .await
+}
+
 impl Ready {
     fn current(&self) -> bool {
         !self.version.has_changed().unwrap_or(true)
@@ -276,9 +294,8 @@ impl<'a, F: FnMut(&mut Journal) -> Result<(), String>> Home<'a, F> {
         let result = {
             let ingress = async {
                 loop {
-                    live()?;
                     let links = sessions.borrow_and_update().clone();
-                    let admit = match pull(owner, id, key, &links).await {
+                    let admit = match guarded(&live, pull(owner, id, key, &links)).await? {
                         Ok(count) => {
                             report(Event::Received(count));
                             true
@@ -318,13 +335,12 @@ impl<'a, F: FnMut(&mut Journal) -> Result<(), String>> Home<'a, F> {
                         continue;
                     };
                     while ready.current() {
-                        live()?;
                         let Ok(_maintenance) = owner.home.maintenance.enter() else {
                             report(Event::RoutingFailed);
                             break;
                         };
                         let links = ready.latest(&mut workers);
-                        let result = queue.run_ready(id, &links).await;
+                        let result = guarded(&live, queue.run_ready(id, &links)).await?;
                         live()?;
                         let more = matches!(result, Ok(status::Progress::Yielded));
                         report(result.map(Event::Routing).unwrap_or(Event::RoutingFailed));
@@ -394,9 +410,8 @@ impl<'a, F: FnMut(&mut Journal) -> Result<(), String>> Home<'a, F> {
                     updates.borrow_and_update();
                     let ready = settled.borrow().clone();
                     if let Some(ready) = ready.filter(Ready::current) {
-                        live()?;
                         let links = ready.latest(&mut readers);
-                        publish(owner, id, &links, &report).await;
+                        guarded(&live, publish(owner, id, &links, &report)).await?;
                         live()?;
                     }
                 }
