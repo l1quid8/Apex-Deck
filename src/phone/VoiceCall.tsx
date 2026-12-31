@@ -9,7 +9,7 @@ import { voiceCallView } from "./voiceCallView.ts";
 import "./voice-call.css";
 
 /** A bot's avatar seed and colour, for the call's name and Call who?. */
-export type PhoneVoiceWho = (participantId: string) => { seed: string; color: string } | undefined;
+export type PhoneVoiceWho = (participantId: string) => { seed: string; color: string; avatar?: ReactNode } | undefined;
 type SheetProps = { title: string; tag?: ReactNode; onClose(): void; children: ReactNode };
 type Base = { voice: PhoneVoice; hostId: string; roomId: string; who?: PhoneVoiceWho };
 export type PhoneCallHeader = (onClick: () => void, live: boolean, connecting?: boolean) => ReactNode;
@@ -110,7 +110,7 @@ const agentStyle = (who: PhoneVoiceWho | undefined, id?: string) =>
   ({ "--agent": (id && who?.(id)?.color) || "var(--mint)" }) as CSSProperties;
 function Face({ who, id }: { who?: PhoneVoiceWho; id?: string }) {
   const look = id ? who?.(id) : undefined;
-  return look ? <Avatar seed={look.seed} color={look.color} size="sm" /> : null;
+  return look ? look.avatar ?? <Avatar seed={look.seed} color={look.color} size="sm" /> : null;
 }
 
 /** Whether a call is running in this thread: the composer renders the in-box call pill beside Send. */

@@ -125,11 +125,17 @@ function stamp(at: number | undefined, exported: Date): string {
 function avatarSvg(id: string, participants: ParticipantConfig[]): string {
   const look = participants.find((p) => p.id === id)?.appearance ?? legacyAppearance(id);
   const color = /^#[0-9a-f]{3,8}$/i.test(look.color) ? look.color : "#91a0af";
-  const cells = identiconCells(look.seed).map((cell, i) => {
+  // Each reply repeats its avatar. Share one path per opacity instead of
+  // repeating the full SVG element and colour for every square.
+  let lit = "", dim = "";
+  identiconCells(look.seed).forEach((cell, i) => {
     const x = 7 + (i % GRID) * 3;
     const y = 7 + Math.floor(i / GRID) * 3;
-    return `<rect x="${x}" y="${y}" width="2" height="2" fill="${color}"${cell.on ? "" : ' fill-opacity="0.09"'}/>`;
-  }).join("");
+    const square = `M${x} ${y}h2v2h-2z`;
+    if (cell.on) lit += square;
+    else dim += square;
+  });
+  const cells = `<path fill="${color}" d="${lit}"/><path fill="${color}" fill-opacity="0.09" d="${dim}"/>`;
   return `<svg class="avatar" viewBox="0 0 43 43" width="32" height="32" aria-hidden="true"><rect x="0.5" y="0.5" width="42" height="42" rx="10" fill="#0e141b" stroke="${color}" stroke-opacity="0.32"/>${cells}</svg>`;
 }
 

@@ -18,14 +18,41 @@ const SHIMMER_STEP_MS = 36;
 /** The top row starts last, then takes as long as one cell. */
 const REFILL_MS = (GRID - 1) * REFILL_STAGGER_MS + 420;
 
-/** A participant's avatar: a 10×10 pattern drawn from its saved seed, in its
- *  colour. The lit squares shimmer while it is working. Given `levels`, it
- *  is also a battery: context left on the left half, plan left on the right
- *  (see battery.ts). */
-export function Avatar({ seed, color, size = "md", working = false, levels, refills, scramble, image, assistant, avatarApi, draftImage }: { seed: string; color: string; size?: "sm" | "md" | "lg"; working?: boolean; levels?: Levels; refills?: Refills; scramble?: number; image?: AssistantAvatarAsset; assistant?: AssistantRef; avatarApi?: AssistantAvatarApi; draftImage?: {owner:AvatarDraftOwner;generationId:string} }) {
+type AvatarProps = {
+  seed: string;
+  color: string;
+  size?: "sm" | "md" | "lg";
+  working?: boolean;
+  levels?: Levels;
+  refills?: Refills;
+  scramble?: number;
+  image?: AssistantAvatarAsset;
+  assistant?: AssistantRef;
+  avatarApi?: AssistantAvatarApi;
+  draftImage?: { owner: AvatarDraftOwner; generationId: string };
+};
+
+/** Only Deck's seeded patterns use the grid, battery and animations. */
+export function Avatar(props: AvatarProps) {
+  return props.image ? <ImageAvatar {...props} /> : <PatternAvatar {...props} />;
+}
+
+function ImageAvatar({ seed, color, size = "md", image, assistant, avatarApi, draftImage }: AvatarProps) {
   const [failedImage, setFailedImage] = useState<string>();
-  const imageUrl = useAvatarImage(assistant, image, avatarApi, draftImage);
-  const photo = imageUrl !== failedImage ? imageUrl : undefined;
+  const photo = useAvatarImage(assistant, image, avatarApi, draftImage);
+  // Reserve the image's space during the fetch. Only use the saved pattern
+  // when the host or the image decoder actually fails.
+  if (photo === null || (photo && photo === failedImage)) {
+    return <PatternAvatar seed={seed} color={color} size={size} />;
+  }
+  return (
+    <span className={`identicon identicon-${size} identicon-image`} style={{ "--who": color } as CSSProperties} aria-hidden="true">
+      {photo && <img src={photo} alt="" onError={() => setFailedImage(photo)} />}
+    </span>
+  );
+}
+
+function PatternAvatar({ seed, color, size = "md", working = false, levels, refills, scramble }: AvatarProps) {
   const frame = useScramble(scramble);
   const contextRefill = useRefill(refills?.context);
   const planRefill = useRefill(refills?.plan);
@@ -37,16 +64,8 @@ export function Avatar({ seed, color, size = "md", working = false, levels, refi
   // The chat clock ticks even for finished replies. Keep the whole rendered
   // grid stable between changes, including when the caller rebuilds levels.
   return useMemo(() => {
-    const base = `identicon identicon-${size}${working ? " working" : ""}`;
+    const base = `identicon identicon-${size} identicon-pattern${working ? " working" : ""}`;
     const style = { "--who": color } as CSSProperties;
-    if (photo) {
-      return (
-        <span className={base} style={{ ...style, display: "inline-block", overflow: "hidden" }} aria-hidden="true">
-          <img src={photo} alt="" style={{ width: "100%", height: "100%", objectFit: "cover" }} onError={() => setFailedImage(photo)} />
-        </span>
-      );
-    }
-
     const cells = identiconCells(seed);
     if (context === undefined || plan === undefined) {
       return (
@@ -74,7 +93,7 @@ export function Avatar({ seed, color, size = "md", working = false, levels, refi
         {shell === "critical" && <b className="identicon-low">low</b>}
       </span>
     );
-  }, [seed, color, size, working, photo, frame, context, plan, contextRefill, planRefill, bothRefill]);
+  }, [seed, color, size, working, frame, context, plan, contextRefill, planRefill, bothRefill]);
 }
 
 /** Restart only the side whose counter advanced. Cancel its old timeout so
@@ -125,13 +144,33 @@ function useScramble(scramble: number | undefined): boolean[] | null {
   return frame;
 }
 
-/** Authenticated host fetch. Never persist browser URLs. A failed/offline fetch
- * falls back to the original seeded pixel avatar, and every object URL is revoked. */
-function useAvatarImage(assistant:AssistantRef|undefined, image:AssistantAvatarAsset|undefined, api:AssistantAvatarApi|undefined,draftImage?:{owner:AvatarDraftOwner;generationId:string}):string|undefined {
- const [resolved,setResolved]=useState<{key:string;url:string}>();
- const key=image&&(draftImage||assistant)?JSON.stringify([draftImage?avatarOwnerKey(draftImage.owner):[assistant!.hostId,assistant!.assistantId],draftImage?.generationId,image.assetId,image.sha256]):"";
- useEffect(()=>{let disposed=false;let url:string|undefined;setResolved(undefined);
- if(api&&image&&(draftImage||assistant))api.asset({...draftImage?{owner:draftImage.owner,generationId:draftImage.generationId}:{assistantId:assistant!.assistantId},assetId:image.assetId,sha256:image.sha256}).then(blob=>{if(disposed)return;url=URL.createObjectURL(blob);setResolved({key,url});}).catch(()=>{});
- return()=>{disposed=true;if(url)URL.revokeObjectURL(url);};},[api,key]);
- return resolved?.key===key?resolved.url:undefined;
+/** Undefined while loading, null on failure. A URL belongs only to the
+ *  requested owner and asset, and is revoked when either changes. */
+function useAvatarImage(assistant: AssistantRef | undefined, image: AssistantAvatarAsset | undefined,
+  api: AssistantAvatarApi | undefined, draftImage?: AvatarProps["draftImage"]): string | null | undefined {
+  const [resolved, setResolved] = useState<{ key: string; api: AssistantAvatarApi; url: string | null }>();
+  const owner = draftImage ? avatarOwnerKey(draftImage.owner) : [assistant?.hostId, assistant?.assistantId];
+  const key = JSON.stringify([owner, draftImage?.generationId, image?.assetId, image?.sha256]);
+  useEffect(() => {
+    setResolved(undefined);
+    if (!api || !image || (!draftImage && !assistant)) return;
+    let disposed = false;
+    let url: string | undefined;
+    const source = draftImage
+      ? { owner: draftImage.owner, generationId: draftImage.generationId }
+      : { assistantId: assistant!.assistantId };
+    api.asset({ ...source, assetId: image.assetId, sha256: image.sha256 }).then(blob => {
+      if (disposed) return;
+      url = URL.createObjectURL(blob);
+      setResolved({ key, api, url });
+    }).catch(() => {
+      if (!disposed) setResolved({ key, api, url: null });
+    });
+    return () => {
+      disposed = true;
+      if (url) URL.revokeObjectURL(url);
+    };
+  }, [api, key]);
+  if (!api || !image || (!draftImage && !assistant)) return null;
+  return resolved?.key === key && resolved.api === api ? resolved.url : undefined;
 }

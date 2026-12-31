@@ -1045,7 +1045,7 @@ export function ApexAgentAll({ workspaces, monitors, onReply, onMutate, onSetUp,
           </div>
         </article>
       )}
-      {phone && pendingReply && personal && <AssistantWorkingTurn thinkingIndicator={thinkingIndicator} key={pendingReply.id} lane={personal} event={pendingReply} busy={busy} onStop={personal.cancelReply ? () => void run(() => personal.cancelReply!(pendingReply.id)) : undefined} />}
+      {phone && pendingReply && personal && <AssistantWorkingTurn backend={phoneAssistantBackend} thinkingIndicator={thinkingIndicator} key={pendingReply.id} lane={personal} event={pendingReply} busy={busy} onStop={personal.cancelReply ? () => void run(() => personal.cancelReply!(pendingReply.id)) : undefined} />}
       {pendingDelivery && pendingCount > 0 && <PendingMessages delivery={pendingDelivery} offline={!!personal?.offline} />}
       {!filterWorkspaceId && personal?.problem && <article className="assistant-chat-message assistant"><small>{personal.name} · {personal.hostName}</small><p>{personal.problem}</p></article>}
       {!filterWorkspaceId && personal?.setUp && !monitors.length && <div className="apex-agent-intro"><strong>Your assistant can live on {personal.hostName}.</strong><p>It keeps one conversation that stays there when {LOCAL_HOST_REFERENCE} is closed. Choose “Set up assistant on {personal.hostName}” from ⋯.</p></div>}

@@ -108,7 +108,7 @@ export async function assertOfflinePixelFallback(assistant, asset) {
   const source = fs.readFileSync(new URL('../../src/Avatar.tsx', import.meta.url), 'utf8');
   const compiled = transform(source.replace(/^import .*;\n/gm, '').replace(/^export /gm, ''), { transforms: ['typescript', 'jsx'], jsxRuntime: 'classic' }).code;
   const states = [], effects = []; let cursor = 0;
-  const React = { createElement: (type, props, ...children) => ({ type, props: props ?? {}, children: children.flat(Infinity) }) };
+  const React = { createElement: (type, props, ...children) => typeof type === 'function' ? type(props) : ({ type, props: props ?? {}, children: children.flat(Infinity) }) };
   const useState = initial => { const i = cursor++; if (!(i in states)) states[i] = initial; return [states[i], value => { states[i] = typeof value === 'function' ? value(states[i]) : value; }]; };
   const Avatar = new Function('React', 'useMemo', 'useRef', 'useState', 'useEffect', 'GRID', 'identiconCells', 'REFILL_STAGGER_MS', `${compiled}; return Avatar;`)(React, fn => fn(), value => ({ current: value }), useState, fn => effects.push(fn), GRID, identiconCells, REFILL_STAGGER_MS);
   const props = { seed: assistant.look.seed, color: assistant.look.color, assistant: ref(assistant), image: asset, avatarApi: { asset: async () => { throw new Error('host offline'); } } };
