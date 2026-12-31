@@ -252,6 +252,7 @@ pub struct Host {
     pub(crate) thread_titles: crate::thread_titles::ThreadTitles,
     pub(crate) ship_relay: crate::ship_relay::ShipRelay,
     pub(crate) alfred_projects: crate::alfred::projects::State,
+    pub(crate) alfred_turns: crate::one_alfred::TurnOwner,
     pub(crate) search: crate::search::Search,
     pub(crate) deck_viewer: crate::deck_viewer::DeckViewer,
     snapshots: Arc<checkpoints::Snapshots>,
@@ -577,6 +578,7 @@ impl Host {
             thread_titles: crate::thread_titles::ThreadTitles::new(),
             ship_relay: Default::default(),
             alfred_projects: Default::default(),
+            alfred_turns: Default::default(),
             search: Default::default(),
             deck_viewer: Default::default(),
             #[cfg(all(
@@ -9639,6 +9641,7 @@ impl Host {
 
     /// End every terminal. Called on the way out.
     pub fn shutdown(&self) {
+        self.alfred_turns.retire(None);
         for handle in self.rooms.lock().unwrap().values() {
             handle.context.retire_sessions(None);
         }

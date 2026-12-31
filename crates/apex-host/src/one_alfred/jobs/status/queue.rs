@@ -42,6 +42,10 @@ struct Entry {
     status: Status,
     ticket: Ticket,
     state: State,
+    // Only a start already offered for execution can need a remote
+    // cancellation after a conversation reset.
+    #[serde(default)]
+    dispatched: bool,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -249,6 +253,7 @@ impl<'a> Home<'a> {
             status,
             ticket,
             state: State::Queued,
+            dispatched: false,
         });
         self.save(&ledger)?;
         Ok(Some(ticket))
@@ -273,7 +278,7 @@ impl<'a> Home<'a> {
                                 ..
                             }
                     )
-                    && self.check_chat(home, &e.status).is_ok()
+                    && self.check_chat(home, e).is_ok()
             })
             .map(|e| e.ticket)
             .collect())
@@ -352,9 +357,11 @@ impl<'a> Home<'a> {
         if scope != ticket.scope {
             return Err("Changed Alfred work link".into());
         }
-        self.check_chat(home, &ledger.entries[i].status)?;
+        self.check_chat(home, &ledger.entries[i])?;
         if matches!(ledger.entries[i].state, State::Queued) {
             ledger.entries[i].state = State::Sent;
+        } else if matches!(ledger.entries[i].state, State::Accepted) {
+            ledger.entries[i].dispatched = true;
         }
         self.save(&ledger)?;
         let e = ledger.entries.swap_remove(i);
@@ -390,7 +397,7 @@ impl<'a> Home<'a> {
         if !ledger.entries[i].matches(status, action)? || home.read_home()? != self.owner {
             return Err("Changed Alfred job before dispatch".into());
         }
-        self.check_chat(home, &ledger.entries[i].status)?;
+        self.check_chat(home, &ledger.entries[i])?;
         // Ownership locks and checking the entire ledger can take time.
         // Sample membership and the job clock after all blocking work.
         let at = check(home)?;
@@ -429,7 +436,7 @@ impl<'a> Home<'a> {
         if e.status.thread != status.thread {
             return Err("Changed Alfred status target".into());
         }
-        self.check_chat(home, &e.status)?;
+        self.check_chat(home, e)?;
         let current = e.matches(status, action)?;
         match reply {
             Reply::Pending(Some(report)) if !matches!(action, Action::Ack(_)) => {
@@ -518,6 +525,14 @@ impl<'a> Home<'a> {
 }
 
 impl Entry {
+    fn stopping(&self) -> bool {
+        matches!(self.state, State::Stopping | State::Expiring)
+    }
+
+    fn settling(&self) -> bool {
+        self.dispatched && (self.stopping() || matches!(self.state, State::Finished { .. }))
+    }
+
     fn matches(&self, status: &Status, action: &Action) -> Result<bool, String> {
         if self.status.thread != status.thread || self.ticket != status.job.ticket()? {
             return Ok(false);

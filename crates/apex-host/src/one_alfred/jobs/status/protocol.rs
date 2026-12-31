@@ -6,7 +6,7 @@ pub use super::launch::ThreadTarget;
 pub use super::Offer;
 use super::*;
 pub use super::{
-    discovery::{Located, Resolution, Schedule, Search},
+    discovery::{Located, Pending, Resolution, Schedule, Search},
     queue::Home,
     Admission, Worker,
 };
@@ -388,9 +388,20 @@ impl<'a> Worker<'a> {
                 // A receipt confirms a result the home already saved. Even
                 // if the thread is gone, confirm the receipt without
                 // exposing the result or reading the thread again.
-                let operation = if matches!(action, Action::Ack(_))
-                    || (start.is_some() && matches!(action, Action::Stop))
-                {
+                // Stop remains available after a local grant change. A late
+                // Stop may instead find a saved work result. Revalidate that
+                // result exactly as we would for an ordinary poll.
+                let cancelling = start.is_some()
+                    && matches!(action, Action::Stop)
+                    && matches!(
+                        &reply,
+                        Reply::Running
+                            | Reply::Pending(Some(Report {
+                                result: Outcome::Stopped,
+                                ..
+                            }))
+                    );
+                let operation = if matches!(action, Action::Ack(_)) || cancelling {
                     None
                 } else {
                     Some(status.job.operation)

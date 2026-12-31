@@ -126,6 +126,7 @@ impl Verified {
         &self,
         host: &Host,
         ticket: Option<Key>,
+        settling: bool,
     ) -> Result<(), String> {
         let doc = host.store().personal()?.ok_or("Missing Alfred")?;
         let a = doc
@@ -138,7 +139,7 @@ impl Verified {
         let row = rows
             .iter()
             .find(|row| {
-                row.in_context
+                (row.in_context || (settling && self.start.is_some() && ticket.is_some()))
                     && row.ticket == ticket
                     && matches!(row.reply, Reply::Waiting)
                     && row.sender == self.origin.machine

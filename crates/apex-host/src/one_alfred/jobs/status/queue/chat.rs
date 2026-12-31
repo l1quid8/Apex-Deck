@@ -10,9 +10,9 @@ const EXPIRED: &str = "That status check expired. Ask again to check the thread.
 impl Home<'_> {
     // The caller holds the assistant folder lock. A reset or pause must
     // stop even an already prepared request while it is blocked on I/O.
-    pub(super) fn check_chat(&self, home: &mut Replica<'_>, status: &Status) -> Result<(), String> {
-        if let Some(note) = status.verify_request(self.admission)? {
-            note.check_waiting(self.host, Some(status.job.ticket()?.content))?;
+    pub(super) fn check_chat(&self, home: &mut Replica<'_>, e: &Entry) -> Result<(), String> {
+        if let Some(note) = e.status.verify_request(self.admission)? {
+            note.check_waiting(self.host, Some(e.ticket.content), e.settling())?;
             home.check_message_origin(note.origin, note.head, true, crate::personal::now())?;
         }
         Ok(())
@@ -25,7 +25,7 @@ impl Home<'_> {
         home: &mut Replica<'_>,
         assistant: &str,
         mut choose: impl FnMut(&mut Replica<'_>, &Verified, u64, &[Scope]) -> Result<Plan, String>,
-    ) -> Result<(Vec<(Ticket, Key)>, bool), String> {
+    ) -> Result<(Vec<discovery::Pending>, bool), String> {
         use crate::personal::now;
         self.host.change_assistant(assistant, |a| {
             let (mut ledger, members) = self.refresh(home, now())?;
@@ -38,15 +38,15 @@ impl Home<'_> {
                 // cannot mint another ticket or spend another authorization.
                 let mut request = [0; 16];
                 request.copy_from_slice(&note.digest[..16]);
-                let retired = !active || members.get(&note.origin.machine) != Some(&note.origin);
-                if !retired {
+                let retired = members.get(&note.origin.machine) != Some(&note.origin);
+                if active && !retired {
                     home.check_message_origin(note.origin, note.head, true, now())?;
                 }
                 let i = match ledger.entries.iter().position(|e| e.request == request) {
                     Some(i) => i,
                     // Missing evidence after the chat saw a route. Never
                     // pick another machine, even with a fresh set of offers.
-                    None if retired || bound.is_some() => return Ok(Some(Resolution::Unknown)),
+                    None if !active || retired || bound.is_some() => return Ok(Some(Resolution::Unknown)),
                     None => {
                         let at = now();
                         if at.saturating_sub(note.issued) >= DAY {
@@ -85,6 +85,7 @@ impl Home<'_> {
                             status,
                             ticket,
                             state: State::Queued,
+                            dispatched: false,
                         });
                         changed = true;
                         ledger.entries.len() - 1
@@ -95,7 +96,11 @@ impl Home<'_> {
                     return Err("Conflicting Alfred status request".into());
                 }
                 let scope = e.ticket.scope;
-                if retired
+                // Never dispatch after reset. A Stop for an already dispatched
+                // start and its receipt can still drain under the original
+                // sender, ticket and target. Do not publish the old answer.
+                let settling = note.start.is_some() && e.settling();
+                if retired || (!active && !settling)
                     || !sources.contains(&scope)
                     || members.get(&scope.machine) != Some(&scope)
                     || matches!(e.state, State::Retired)
@@ -108,6 +113,9 @@ impl Home<'_> {
                     changed = true;
                     return Ok(Some(Resolution::Unknown));
                 }
+                if !active {
+                    home.check_message_origin(note.origin, note.head, true, now())?;
+                }
                 *bound = Some(e.ticket.content);
                 let peer = home.work_endpoint(scope, now())?;
                 if let State::Finished {
@@ -116,6 +124,9 @@ impl Home<'_> {
                     expired,
                 } = &e.state
                 {
+                    if !active {
+                        return Ok(Some(Resolution::Unknown));
+                    }
                     // load() verified this exact ticket, signer and result.
                     let answer = match &report.result {
                         Outcome::Done(s) if s == "finished" && note.start.is_some() => {
@@ -140,7 +151,7 @@ impl Home<'_> {
                     changed = true;
                     return Ok(Some(answer));
                 }
-                waiting.push((e.ticket, peer));
+                waiting.push(discovery::Pending { ticket: e.ticket, peer, stopping: e.stopping() });
                 Ok(None)
             })?;
             if changed {

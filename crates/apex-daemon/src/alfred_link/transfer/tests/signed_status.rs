@@ -15,6 +15,9 @@ const THREAD: &str = "target-only";
 enum Scenario {
     Launch,
     StopRunning,
+    StopAndReset,
+    PollBatch,
+    LateStop,
     RestartRunning,
     ChangeWorker,
     StopOffline,
@@ -141,6 +144,21 @@ async fn signed_start_reopening_an_attempted_job_never_runs_it_twice() -> Result
     exercise_signed(Scenario::RestartRunning).await
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+async fn signed_start_pending_stop_survives_conversation_reset() -> Result<(), String> {
+    exercise_signed(Scenario::StopAndReset).await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+async fn signed_start_polls_each_running_turn_before_sleeping() -> Result<(), String> {
+    exercise_signed(Scenario::PollBatch).await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+async fn signed_start_late_stop_rechecks_access_before_releasing_a_result() -> Result<(), String> {
+    exercise_signed(Scenario::LateStop).await
+}
+
 #[tokio::test]
 async fn signed_start_never_adopts_another_worker_under_the_same_id() -> Result<(), String> {
     exercise_signed(Scenario::ChangeWorker).await
@@ -209,11 +227,20 @@ async fn exercise_signed(case: Scenario) -> Result<(), String> {
         case,
         Scenario::Launch
             | Scenario::StopRunning
+            | Scenario::StopAndReset
+            | Scenario::PollBatch
+            | Scenario::LateStop
             | Scenario::RestartRunning
             | Scenario::ChangeWorker
             | Scenario::StopOffline
     );
-    let listener = if matches!(case, Scenario::StopRunning | Scenario::RestartRunning) {
+    let listener = if matches!(
+        case,
+        Scenario::StopRunning
+            | Scenario::RestartRunning
+            | Scenario::StopAndReset
+            | Scenario::PollBatch
+    ) {
         Some(tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap())
     } else {
         None
@@ -270,12 +297,14 @@ async fn exercise_signed(case: Scenario) -> Result<(), String> {
                 path,
             };
             let (out, incoming) = dial(endpoint, &server, ALPN).await;
+            // Keep both connection owners alive through the peer's FIN
+            // acknowledgement, including on a multi-thread runtime.
             let (sent, received) = tokio::join!(
-                local.send(out, service, key, NEXT),
-                remote.receive(incoming, 1, "/home", roots, server.secret_key())
+                local.send(out.clone(), service, key, NEXT),
+                remote.receive(incoming.clone(), 1, "/home", roots, server.secret_key())
             );
-            sent?;
-            received?;
+            sent.map_err(|why| format!("Initial contributor send failed: {why}"))?;
+            received.map_err(|why| format!("Initial home receive failed: {why}"))?;
         }
         let missing = match case {
             Scenario::MissingFirst => 1,
@@ -340,6 +369,15 @@ async fn exercise_signed(case: Scenario) -> Result<(), String> {
                     }
                 }
                 let key = send_path.queue_message(&src, r, sign(&mac_key, &doc)?)?;
+                if case == Scenario::PollBatch {
+                    let second = send_path.start_thread_document(
+                        &src,
+                        r.head(),
+                        serde_json::from_value(doc["start"].clone()).unwrap(),
+                        "Check another build",
+                    )?;
+                    send_path.queue_message(&src, r, sign(&mac_key, &second)?)?;
+                }
                 if case == Scenario::Refusal {
                     let second = send_path.fixture_status(&src, r.head(), THREAD)?;
                     send_path.queue_message(&src, r, sign(&mac_key, &second)?)?;
@@ -362,15 +400,25 @@ async fn exercise_signed(case: Scenario) -> Result<(), String> {
             host: &hub,
             path: &send_path,
         };
-        let total = 1 + missing + usize::from(case == Scenario::Refusal || question.is_some());
+        let total = 1
+            + missing
+            + usize::from(
+                matches!(case, Scenario::Refusal | Scenario::PollBatch) || question.is_some(),
+            );
         for start in (0..total).step_by(DRAIN_LIMIT) {
             let (sent, received) = tokio::join!(
                 source.drain(out.clone(), author, from_mac, false),
                 remote.receive_batch(incoming.clone(), 1, "/home", roots, server.secret_key())
             );
             let expected = DRAIN_LIMIT.min(total - start);
-            assert_eq!(sent?, expected);
-            assert_eq!(received?, expected);
+            assert_eq!(
+                sent.map_err(|why| format!("Queue send failed: {why}"))?,
+                expected
+            );
+            assert_eq!(
+                received.map_err(|why| format!("Queue receive failed: {why}"))?,
+                expected
+            );
         }
         let mut queue =
             status::Home::open(&hub, &home, 1, "/home", roots, server.secret_key(), true)?;
@@ -397,12 +445,43 @@ async fn exercise_signed(case: Scenario) -> Result<(), String> {
             // The home saves the exact target while it is offline. No
             // discovery or live connection to the sender is required.
             assert_eq!(queue.step(&owner, &[]).await?, Progress::WaitingForComputer);
+            if case == Scenario::PollBatch {
+                let server = listener.as_ref().unwrap();
+                let tickets = queue.pending()?;
+                assert_eq!(tickets.len(), 2);
+                tokio::select! {
+                    result = queue.run_ready(&owner, &all[1..2]) => assert_eq!(result?, Progress::Running),
+                    result = worker.serve_connection(local.clone()) => panic!("Worker ended early: {result:?}"),
+                }
+                assert_eq!(alfred_worker_threads(&dst)?.len(), 2);
+                let _first = timeout(WAIT, server.accept()).await.unwrap().unwrap();
+                let _second = timeout(WAIT, server.accept()).await.unwrap().unwrap();
+                // The previous round visited the second ticket last. Stop
+                // must jump ahead of a fresh poll for the first one.
+                queue.cancel(&owner, tickets[1])?;
+                let (progress, handled) =
+                    tokio::join!(queue.step(&owner, &all[1..2]), worker.handle(local.clone()));
+                handled?;
+                assert!(matches!(progress?, Progress::Running | Progress::Advanced));
+                let receipts =
+                    protected_fixture_path(&temp.0.join("pc/saved-chats-v1/alfred-jobs-v1.json"));
+                let book: serde_json::Value =
+                    serde_json::from_slice(&std::fs::read(receipts).unwrap()).unwrap();
+                assert_eq!(book["rows"][0]["phase"], "Attempted");
+                assert!(
+                    book["rows"][1]["phase"] == "Stopping"
+                        || book["rows"][1]["phase"]["Finished"] == "Stopped"
+                );
+                return Ok(());
+            }
             let ticket = queue.pending()?[0];
             assert!(queue.cancel("another-alfred", ticket).is_err());
             if case == Scenario::StopOffline {
                 queue.cancel(&owner, ticket)?;
             }
             let mut held = None;
+            let mut predecessor = None;
+            let mut accepted = None;
             for pass in 0..15 {
                 let (progress, handled) =
                     tokio::join!(queue.step(&owner, &all[1..2]), worker.handle(local.clone()));
@@ -420,6 +499,29 @@ async fn exercise_signed(case: Scenario) -> Result<(), String> {
                         ))
                     }
                 };
+                if case == Scenario::LateStop {
+                    if pass == 0 {
+                        accepted = Some(std::fs::read(&file).unwrap());
+                    } else if progress == Progress::Advanced {
+                        // The target finished but the home lost the result.
+                        // A later Stop cannot serve as a fresh project grant.
+                        std::fs::write(&file, accepted.take().unwrap()).unwrap();
+                        queue.cancel(&owner, ticket)?;
+                        seed_alfred_worker(
+                            &dst,
+                            &dst_id,
+                            json!({"kind":"scripted","lines":["Replacement"]}),
+                        )?;
+                        let (home, served) = tokio::join!(
+                            queue.step(&owner, &all[1..2]),
+                            worker.handle(local.clone())
+                        );
+                        assert_eq!(served.unwrap_err(), "Changed Alfred worker or project");
+                        assert!(home.is_err());
+                        assert!(exchange_page(&hub, &owner, message, |_, _| Ok(())).is_err());
+                        return Ok(());
+                    }
+                }
                 if case == Scenario::ChangeWorker && pass == 0 {
                     seed_alfred_worker(
                         &dst,
@@ -442,8 +544,9 @@ async fn exercise_signed(case: Scenario) -> Result<(), String> {
                                     .unwrap(),
                             );
                             if case == Scenario::RestartRunning {
-                                // Lose the executor after dispatch but before a receipt.
-                                worker = status::Computer::new(
+                                // Keep the predecessor alive. The new ledger boot,
+                                // not a dropped owner, must stop its provider.
+                                let replacement = status::Computer::new(
                                     &dst,
                                     &worker_store,
                                     &dst_id,
@@ -451,8 +554,16 @@ async fn exercise_signed(case: Scenario) -> Result<(), String> {
                                     from_pc,
                                     false,
                                 );
+                                predecessor = Some(std::mem::replace(&mut worker, replacement));
                             } else {
                                 queue.cancel(&owner, ticket)?;
+                                if case == Scenario::StopAndReset {
+                                    hub.personal_conversation_new(&owner)?;
+                                    assert_eq!(
+                                        queue.step(&owner, &[]).await?,
+                                        Progress::WaitingForComputer
+                                    );
+                                }
                             }
                         }
                     }
@@ -469,7 +580,7 @@ async fn exercise_signed(case: Scenario) -> Result<(), String> {
             assert_eq!(threads.len(), usize::from(case != Scenario::StopOffline));
             assert!(alfred_worker_threads(&src)?.is_empty());
             assert!(alfred_worker_threads(&hub)?.is_empty());
-            if case == Scenario::RestartRunning {
+            if matches!(case, Scenario::RestartRunning | Scenario::StopAndReset) {
                 assert!(result.is_err());
                 let saved = hub.personal_get(&owner)?;
                 assert!(saved.extra["alfredChatV1"][0]["reply"]["Unknown"].is_object());
@@ -488,6 +599,7 @@ async fn exercise_signed(case: Scenario) -> Result<(), String> {
                 assert!(
                     matches!(server.accept(), Err(e) if e.kind() == std::io::ErrorKind::WouldBlock)
                 );
+                drop(predecessor);
                 return Ok(());
             }
             let History::Quote { text, .. } = &result?.quotes[1] else {

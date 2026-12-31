@@ -22,6 +22,7 @@ use ring::signature::Ed25519KeyPair;
 
 mod discovery;
 mod launch;
+pub(crate) use launch::TurnOwner;
 pub mod protocol;
 mod queue;
 
@@ -392,6 +393,9 @@ impl<'a> Worker<'a> {
             let save: Writer = Box::new(move |bytes| {
                 authority_file::write(&path, bytes).map_err(|e| e.to_string())
             });
+            // Reopening can persist a new boot before returning. Interrupt
+            // any previous owner's turns first, even if it is still alive.
+            host.alfred_turns.retire(Some(scope));
             let mut target = Target::load(scope, saved.as_deref(), save, first)?;
             if target.book.off {
                 return Err("Retired Alfred job agreement".into());
@@ -402,7 +406,7 @@ impl<'a> Worker<'a> {
                 assistant,
                 service,
                 target,
-                runner: Default::default(),
+                runner: host.alfred_turns.claim(scope),
                 admission,
             })
         })
@@ -427,6 +431,7 @@ impl<'a> Worker<'a> {
         let scope = computer
             .retired_work()
             .ok_or("Expected a retired local agreement")?;
+        host.alfred_turns.retire(Some(scope));
         let path = host.store().root().join(RECEIPTS);
         let saved = match authority_file::read(&path) {
             Ok(bytes) => Some(bytes),

@@ -177,10 +177,39 @@ impl Drop for Active {
     }
 }
 
+type Runs = Mutex<BTreeMap<Id, Active>>;
+
+/// The host has one receipts ledger. Its current worker owns the turns.
+/// The weak reference lets a new boot fence a still-live predecessor
+/// without keeping a disconnected worker alive.
+#[derive(Default)]
+pub(crate) struct TurnOwner(Mutex<Option<(Scope, std::sync::Weak<Runs>)>>);
+
+impl TurnOwner {
+    pub(crate) fn retire(&self, scope: Option<Scope>) {
+        let mut owner = self.0.lock().unwrap();
+        if owner
+            .as_ref()
+            .is_some_and(|(active, _)| scope.is_some_and(|s| s != *active))
+        {
+            return;
+        }
+        if let Some(runs) = owner.take().and_then(|(_, weak)| weak.upgrade()) {
+            runs.lock().unwrap().clear();
+        }
+    }
+
+    pub(super) fn claim(&self, scope: Scope) -> Runner<'static> {
+        let runner = Runner::default();
+        *self.0.lock().unwrap() = Some((scope, Arc::downgrade(&runner.active)));
+        runner
+    }
+}
+
 #[derive(Default, Clone)]
 pub(super) struct Runner<'a> {
     pub(super) host: Option<&'a Arc<Host>>,
-    active: Arc<Mutex<BTreeMap<Id, Active>>>,
+    active: Arc<Runs>,
 }
 
 impl Runner<'_> {

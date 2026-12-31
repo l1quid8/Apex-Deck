@@ -195,7 +195,7 @@ async fn start_requires_local_project_authority_and_an_unambiguous_worker() -> R
             "backend":{"kind":"scripted","lines":["Done"]}
         });
         session["profiles"] = json!([profile]);
-        host.store().save_session(&session)?;
+        session = host.store().save_session_snapshot(&session)?;
         let select = || launch::ThreadTarget::local(host, id, "w", vec!["coder".into()]);
         assert!(select().is_err());
         host.change_assistant(id, |a| {
@@ -206,10 +206,12 @@ async fn start_requires_local_project_authority_and_an_unambiguous_worker() -> R
         })?;
         select()?;
         session["profiles"] = json!([profile, profile]);
-        host.store().save_session(&session)?;
+        session = host.store().save_session_snapshot(&session)?;
+        assert_eq!(session["profiles"].as_array().unwrap().len(), 2);
         assert!(select().is_err());
         session["profiles"] = json!([profile]);
         host.store().save_session(&session)?;
+        select()?;
         host.change_assistant(id, |a| {
             a.budget.daily_limit_micros = Some(1_000_000);
             Ok(())
