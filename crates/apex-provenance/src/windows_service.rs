@@ -3,6 +3,7 @@ use apex_provenance::{
     channel::{PRODUCT, WINDOWS_DAEMON, WINDOWS_HELPER, WINDOWS_SERVICE as NAME},
     windows as win, *,
 };
+use apex_provenance::alfred_membership::installed::{self, Desktop};
 use ring::{
     rand::SystemRandom,
     signature::{Ed25519KeyPair, KeyPair},
@@ -179,6 +180,7 @@ impl State {
         ui: bool,
         daemon: bool,
         sid: &str,
+        desktop: &Desktop,
     ) -> Result<Value, String> {
         if request["op"] == "identity" {
             return Ok(json!({"ready":true}));
@@ -196,12 +198,12 @@ impl State {
         {
             return Err("Invalid canonical Windows scope".into());
         }
-        if matches!(request["op"].as_str(), Some("alfred_identity" | "alfred_off")) {
-            use alfred_membership::installed::{self, Peer};
+        if installed::handles(request) {
+            use alfred_membership::installed::Peer;
             let peer = Peer::authenticated(ui, daemon)?;
             let private = self.path.parent().ok_or("Missing protected directory")?;
             let keys = crate::alfred_keys::Files::new(private, 0, folder)?;
-            let answer = installed::dispatch(&mut self.journal, &self.key, 0, peer, request, &keys, |next| {
+            let answer = desktop.dispatch(&mut self.journal, &self.key, 0, peer, request, &keys, |next| {
                 broker::fit(next, &self.key, JOURNAL_BYTES)?;
                 let bytes = serde_json::to_vec(next).map_err(|e| e.to_string())?;
                 let note = journal_head::note(next.generation(), None)?;
@@ -297,6 +299,7 @@ async fn serve(
         return Err("Installed authority build does not match protected pins".into());
     }
     let config = Arc::new(config);
+    let desktop = Arc::new(Desktop::default());
     let clients = Arc::new(Semaphore::new(MAX_CLIENTS));
     let mut listener = pipe(true)?;
     running()?;
@@ -329,10 +332,11 @@ async fn serve(
         };
         let mut stream = std::mem::replace(&mut listener, fresh);
         let config = config.clone();
+        let desktop = desktop.clone();
         tokio::spawn(async move {
             let _permit = permit;
             let response =
-                tokio::time::timeout(Duration::from_secs(10), answer(&mut stream, &config))
+                tokio::time::timeout(Duration::from_secs(10), answer(&mut stream, &config, &desktop))
                     .await
                     .unwrap_or_else(|_| Err("Authority client timed out".into()));
             let wait = Duration::from_millis(if response.is_ok() { 2000 } else { 500 });
@@ -352,7 +356,7 @@ async fn serve(
     }
     Ok(())
 }
-async fn answer(stream: &mut NamedPipeServer, config: &Config) -> Result<Value, String> {
+async fn answer(stream: &mut NamedPipeServer, config: &Config, desktop: &Desktop) -> Result<Value, String> {
     let mut pid = 0;
     if unsafe { GetNamedPipeClientProcessId(stream.as_raw_handle(), &mut pid) } == 0 {
         return Err("No kernel pipe peer".into());
@@ -422,7 +426,7 @@ async fn answer(stream: &mut NamedPipeServer, config: &Config) -> Result<Value, 
     // Open each transaction from durable state, with no await before it commits.
     // The service runs on one thread, so requests that wait on their clients side
     // by side still reach the journal one at a time and lose no claims.
-    State::open(&sid)?.apply(&request, ui, daemon, &sid)
+    State::open(&sid)?.apply(&request, ui, daemon, &sid, desktop)
 }
 define_windows_service!(ffi_main, service_main);
 fn service_main(_args: Vec<OsString>) {

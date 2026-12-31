@@ -60,10 +60,10 @@ enum AlfredEnrollmentIdentity {
         return key
     }
 
-    /// One device-only expectation per phone identity. Never overwrite an
-    /// uncertain decision on a retry, even if the SSH connection was lost.
-    static func expectation(_ pins: AlfredHomeExchange.Pins, bridge: CAPBridgeProtocol,
-                            appUnlocked: () -> Bool) throws -> AlfredHomeExchange.Expected? {
+    /// One device-only record per phone identity. Recheck the installation
+    /// and any stored server signature every time this record is opened.
+    static func savedHome(_ pins: AlfredHomeExchange.Pins, bridge: CAPBridgeProtocol,
+                          appUnlocked: () -> Bool) throws -> AlfredHomeExchange.Saved? {
         let service = try requireAccess(bridge, appUnlocked)
         let domain = service.hasPrefix("dev.apexdeck.phone.nightly.") ?
             "apex-provenance-nightly-v1" : "apex-provenance-v1"
@@ -74,12 +74,26 @@ enum AlfredEnrollmentIdentity {
         item[kSecMatchLimit as String] = kSecMatchLimitOne
         var result: CFTypeRef?
         let status = SecItemCopyMatching(item as CFDictionary, &result)
+        _ = try requireAccess(bridge, appUnlocked)
         if status == errSecItemNotFound { return nil }
-        guard status == errSecSuccess, let bytes = result as? Data,
-              bytes.count < AlfredHomeExchange.limit else { throw Failure.unavailable }
-        let expected = try JSONDecoder().decode(AlfredHomeExchange.Expected.self, from: bytes)
-        try expected.validate(pins)
-        return expected
+        guard status == errSecSuccess, let bytes = result as? Data else { throw Failure.unavailable }
+        return try AlfredHomeExchange.Saved(reading: bytes, pins: pins)
+    }
+
+    /// This synchronous MainActor operation is the only writer after approval.
+    /// Upgrade in place so an interrupted save can recover the same decision.
+    static func confirmHome(_ result: AlfredHomeExchange.Accepted, pins: AlfredHomeExchange.Pins,
+                            bridge: CAPBridgeProtocol, appUnlocked: () -> Bool) throws -> AlfredHomeExchange.Receipt {
+        guard let saved = try savedHome(pins, bridge: bridge, appUnlocked: appUnlocked)
+        else { throw Failure.invalidIdentity }
+        guard let bytes = try saved.confirming(result) else { return result.receipt }
+        let service = try requireAccess(bridge, appUnlocked)
+        let item = query(service + ".home", Data(pins.roots.phone))
+        let changes = [kSecValueData as String: bytes]
+        guard SecItemUpdate(item as CFDictionary, changes as CFDictionary) == errSecSuccess,
+              case .confirmed(let stored)? = try savedHome(pins, bridge: bridge, appUnlocked: appUnlocked),
+              stored == result.receipt else { throw Failure.unavailable }
+        return stored
     }
 
     static func approveHome(_ approval: AlfredHomeSignIn.Approval, bridge: CAPBridgeProtocol,

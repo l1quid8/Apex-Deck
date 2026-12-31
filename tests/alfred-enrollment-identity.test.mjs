@@ -46,7 +46,18 @@ test("iPhone server authorization belongs to a fresh private SSH stream and a na
   assert.match(session, /phase = \.closed[\s\S]+authorization\?\.cancel\(\)[\s\S]+alert\?\.dismiss[\s\S]+auth\?\.invalidate/);
   assert.match(session, /trust\.isEnabled = false[\s\S]+present\(sheet[\s\S]+trust\.isEnabled = true/);
   assert.match(session, /evaluatePolicy\(\.deviceOwnerAuthenticationWithBiometrics[\s\S]+\.approveHome\([\s\S]+requireLive\(\)[\s\S]+output\.write/);
-  assert.match(session, /try exchange\.accept\(line, expected: expected\)[\s\S]+\.expectation\([\s\S]+== expected/);
+  assert.match(session, /let result = try exchange\.accept\(line, expected: expected\)[\s\S]+\.confirmHome\(result,[\s\S]+try requireLive\(\)[\s\S]+phase = \.accepted\(receipt\)/);
+});
+
+test("iPhone upgrades only the matching pending home and rechecks the receipt after saving", () => {
+  assert.match(session, /\.savedHome\(pins,[^\n]+\?\.expected[\s\S]+recovering: saved != nil/);
+  assert.match(session, /guard case \.accepted\(let receipt\) = session\.phase[\s\S]+return receipt/);
+  const home = swift.slice(swift.indexOf("static func savedHome"), swift.indexOf("static func approveHome"));
+  assert.match(home, /pins\.domain == domain, key == Data\(pins\.roots\.phone\)[\s\S]+SecItemCopyMatching[\s\S]+Saved\(reading: bytes, pins: pins\)/);
+  assert.match(home, /confirmHome\(_ result: AlfredHomeExchange\.Accepted[\s\S]+try savedHome\(pins,[\s\S]+try saved\.confirming\(result\)/);
+  assert.match(home, /query\(service \+ "\.home", Data\(pins\.roots\.phone\)\)[\s\S]+SecItemUpdate[\s\S]+case \.confirmed\(let stored\)\? = try savedHome\(pins,[\s\S]+stored == result\.receipt/);
+  assert.doesNotMatch(home, /SecItemDelete|SecItemAdd|\.signature\(/);
+  assert.equal(swift.match(/SecItemUpdate\(/g)?.length, 1);
 });
 
 test("iPhone requires the installed, active, unlocked app and a matching device-only identity", () => {
@@ -55,7 +66,7 @@ test("iPhone requires the installed, active, unlocked app and a matching device-
   assert.match(swift, /\.foregroundActive[\s\S]+isProtectedDataAvailable, appUnlocked\(\)/);
   assert.match(swift, /kSecAttrAccessibleWhenUnlockedThisDeviceOnly/);
   assert.match(swift, /isExcludedFromBackup = true[\s\S]+\.withoutOverwriting[\s\S]+SecItemAdd/);
-  const load = swift.slice(swift.indexOf("static func publicKey"), swift.indexOf("static func expectation"));
+  const load = swift.slice(swift.indexOf("static func publicKey"), swift.indexOf("static func savedHome"));
   assert.match(load, /requireAccess\([\s\S]+SecItemCopyMatching[\s\S]+publicKey\.rawRepresentation == pin[\s\S]+requireAccess\(/);
   assert.doesNotMatch(load, /\bcreate\(|SecItemAdd|SecItemUpdate|SecItemDelete/);
 });

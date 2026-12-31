@@ -315,6 +315,43 @@ impl<'a> Enrollment<'a> {
         Ok(Some(prompt))
     }
 
+    /// Derive the native desktop question from this live controller while
+    /// holding the same store lock as Off. No app or daemon can post a view.
+    pub fn present_desktop<F>(
+        &self,
+        store: &mut Store<F>,
+        desktop: &installed::Desktop,
+        authority: Key,
+        send: impl FnOnce(Action) -> Result<(), String> + Send + 'static,
+    ) -> Result<(Prompt, installed::Presentation), String>
+    where
+        F: FnMut(&mut Journal) -> Result<(), String>,
+    {
+        store.transaction(|journal| {
+            let now = crate::now_ms();
+            let r = self.local.open(journal)?;
+            let prompt = self.display(&r, now)?.ok_or("Missing Alfred prompt")?;
+            let attempt = self.attempt.as_ref().ok_or("Missing local attempt")?;
+            let installed = r
+                .local
+                .installation
+                .as_ref()
+                .ok_or("No installed Alfred identity")?;
+            installed.allow_start(&r.pins_for(self.device)?)?;
+            let check = self.current(&r, now)?;
+            let lease = desktop.present(
+                authority,
+                self.local,
+                attempt,
+                check.issued,
+                (r.key.clone(), r.revision),
+                prompt.clone(),
+                send,
+            )?;
+            Ok((prompt, lease))
+        })
+    }
+
     /// A local trusted gesture on the exact displayed prompt. No wire
     /// message or generic renderer command maps to this method.
     pub fn decide<F>(

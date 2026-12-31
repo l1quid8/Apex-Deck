@@ -355,6 +355,7 @@ fn run() -> Result<(), String> {
     // An interrupted Alfred save may have reached disk. End this broker
     // before any unrelated operation can rewrite a stale in-memory journal.
     let mut reopen_required = false;
+    let desktop = alfred_membership::installed::Desktop::default();
     for stream in listener.incoming() {
         let Ok(mut stream) = stream else { continue };
         let _ = stream.set_read_timeout(Some(Duration::from_secs(3)));
@@ -423,11 +424,11 @@ fn run() -> Result<(), String> {
             let folder = request["dataDir"]
                 .as_str()
                 .ok_or("Missing data directory")?;
-            if matches!(request["op"].as_str(), Some("alfred_identity" | "alfred_off")) {
-                use alfred_membership::installed::{self, Peer as AlfredPeer};
+            if alfred_membership::installed::handles(&request) {
+                use alfred_membership::installed::Peer as AlfredPeer;
                 let peer = AlfredPeer::authenticated(trusted, trusted_daemon)?;
                 let keys = alfred_keys::Files::new(root, uid, folder)?;
-                let result = installed::dispatch(&mut journal, &key, uid, peer, &request, &keys, |next| {
+                let result = desktop.dispatch(&mut journal, &key, uid, peer, &request, &keys, |next| {
                     let saved = store.commit(next, &key);
                     reopen_required = saved.is_err();
                     saved
@@ -865,7 +866,8 @@ mod tests {
         let phone_dir = folder("check-phone");
         let pc_dir = folder("check-computer");
         let phone_key = new_key().unwrap();
-        use alfred_membership::installed::{dispatch, Peer, Identity, ComputerService, KeyStore};
+        use alfred_membership::installed::{Desktop, Peer, Identity, ComputerService, KeyStore};
+        let desktop = Desktop::default();
         let authority = new_key().unwrap();
         let keys = alfred_keys::Files::new(&pc_dir, 1, "/computer").unwrap();
         let roots = Roots {
@@ -874,7 +876,7 @@ mod tests {
         let device = {
             let (mut store, mut journal) = start(&pc_dir, &authority).unwrap();
             let request = json!({"op":"alfred_identity","dataDir":"/computer","nonce":NONCE});
-            let answer = dispatch(&mut journal, &authority, 1, Peer::Daemon, &request, &keys,
+            let answer = desktop.dispatch(&mut journal, &authority, 1, Peer::Daemon, &request, &keys,
                 |j| store.commit(j, &authority)).unwrap();
             let payload = verify(authority.public_key().as_ref(), &answer).unwrap();
             let identity: Identity = serde_json::from_value(payload["identity"].clone()).unwrap();
@@ -921,7 +923,7 @@ mod tests {
         {
             let (mut store, mut journal) = start(&pc_dir, &authority).unwrap();
             let off = json!({"op":"alfred_off","dataDir":"/computer","nonce":NONCE,"attemptId":confirmed});
-            dispatch(&mut journal, &authority, 1, Peer::App, &off, &keys,
+            desktop.dispatch(&mut journal, &authority, 1, Peer::App, &off, &keys,
                 |j| store.commit(j, &authority)).unwrap();
             assert!(keys.link(false).is_err());
             assert_eq!(signing_identity(&keys.service(false).unwrap()), device.service);

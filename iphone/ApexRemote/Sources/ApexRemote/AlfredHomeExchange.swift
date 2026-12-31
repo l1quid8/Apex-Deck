@@ -49,7 +49,7 @@ struct AlfredHomeExchange {
         }
     }
 
-    struct Signed: Codable {
+    struct Signed: Codable, Equatable {
         let payload: String
         let signature: String
     }
@@ -122,6 +122,68 @@ struct AlfredHomeExchange {
         }
     }
 
+    /// Evidence of the original adoption only. It grants no session or membership.
+    struct Receipt: Equatable {
+        let expected: Expected
+        fileprivate let proof: Signed
+
+        fileprivate init(_ proof: Signed, expected: Expected, pins: Pins) throws {
+            try expected.validate(pins)
+            guard try verified(Expected.self, proof, pins: pins) == expected else { throw Failure.invalid }
+            self.expected = expected
+            self.proof = proof
+        }
+    }
+
+    /// Only accept() creates this value. A receipt reopened from storage
+    /// cannot substitute for a response on the current SSH connection.
+    struct Accepted {
+        let receipt: Receipt
+        fileprivate init(_ receipt: Receipt) { self.receipt = receipt }
+    }
+
+    /// A pre-send record is the original bare Expected. Only a verified receipt
+    /// can upgrade it. Never save the wrapper bound to a particular SSH login.
+    enum Saved {
+        case pending(Expected)
+        case confirmed(Receipt)
+
+        private struct Confirmed: Codable {
+            let expected: Expected
+            let receipt: Signed
+        }
+
+        var expected: Expected {
+            switch self {
+            case .pending(let expected): return expected
+            case .confirmed(let receipt): return receipt.expected
+            }
+        }
+
+        init(reading bytes: Data, pins: Pins) throws {
+            if let pending = try? decode(Expected.self, bytes) {
+                try pending.validate(pins)
+                self = .pending(pending)
+            } else {
+                let saved = try decode(Confirmed.self, bytes)
+                self = .confirmed(try Receipt(saved.receipt, expected: saved.expected, pins: pins))
+            }
+        }
+
+        /// A duplicate after a lost write acknowledgement needs no second update.
+        func confirming(_ result: Accepted) throws -> Data? {
+            let receipt = result.receipt
+            guard receipt.expected == expected else { throw Failure.invalid }
+            if case .confirmed(let prior) = self {
+                guard prior == receipt else { throw Failure.invalid }
+                return nil
+            }
+            let bytes = try JSONEncoder().encode(Confirmed(expected: expected, receipt: receipt.proof))
+            guard bytes.count < limit else { throw Failure.invalid }
+            return bytes
+        }
+    }
+
     private struct ResultProof: Codable {
         let domain, kind: String
         let session: [UInt8]
@@ -148,7 +210,7 @@ struct AlfredHomeExchange {
     }
 
     func intent(_ frame: Data, now: UInt64) throws -> Intent {
-        let offer = try verified(Offer.self, Self.decode(Signed.self, frame))
+        let offer = try Self.verified(Offer.self, Self.decode(Signed.self, frame), pins: pins)
         guard !recovering, offer.domain == pins.domain, offer.kind == "alfred.home.offer.v1",
               offer.roots == pins.roots, offer.check.fingerprint == pins.ssh,
               offer.check.session == session, validKey(offer.check.epoch), validKey(offer.check.nonce)
@@ -158,15 +220,15 @@ struct AlfredHomeExchange {
         return intent
     }
 
-    func accept(_ frame: Data, expected: Expected) throws {
-        try expected.validate(pins)
-        let result = try verified(ResultProof.self, Self.decode(Signed.self, frame))
+    func accept(_ frame: Data, expected: Expected) throws -> Accepted {
+        let result = try Self.verified(ResultProof.self, Self.decode(Signed.self, frame), pins: pins)
         guard result.domain == pins.domain, result.kind == "alfred.home.result.v1",
-              result.session == session, try verified(Expected.self, result.receipt) == expected
+              result.session == session
         else { throw Failure.invalid }
+        return try Accepted(Receipt(result.receipt, expected: expected, pins: pins))
     }
 
-    private func verified<T: Codable>(_ type: T.Type, _ signed: Signed) throws -> T {
+    private static func verified<T: Codable>(_ type: T.Type, _ signed: Signed, pins: Pins) throws -> T {
         let bytes = Data(signed.payload.utf8)
         guard bytes.count <= 4096, let signature = Data(base64Encoded: signed.signature),
               signature.count == 64,

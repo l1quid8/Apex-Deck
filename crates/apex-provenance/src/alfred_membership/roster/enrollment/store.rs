@@ -58,7 +58,7 @@ where
     /// The journal's rollback record is used on validation errors, so this
     /// path does not clone the full journal. A failed save poisons the store:
     /// persistence may have succeeded before the callback reported an error.
-    pub(super) fn transaction<T>(
+    pub(in crate::alfred_membership) fn transaction<T>(
         &mut self,
         edit: impl FnOnce(&mut Journal) -> Result<T, String>,
     ) -> Result<T, String> {

@@ -2,7 +2,9 @@
 //! gesture and inference are fixtures. No provider, renderer or command.
 use super::*;
 use apex_host::{
-    one_alfred::handoff::{catchup_page, exchange_page, HomeChat, MAX_CATCHUP_EXCHANGES},
+    one_alfred::handoff::{
+        catchup_page, exchange_page, HomeChat, ReplyProvider, ReplyStep, MAX_CATCHUP_EXCHANGES,
+    },
     personal::{CostSource, PersonalAssistantView},
     personal_worker::{ReasonOut, WorkerTools},
     test_support::protected_fixture_path,
@@ -25,6 +27,11 @@ enum Scenario {
     Remove,
     Reset,
     Budget,
+    WithdrawBeforeBody,
+    CancelBeforeBody,
+    WakeBeforeBody,
+    BudgetBeforeBody,
+    LocalApi,
 }
 
 async fn conversation(case: Scenario) {
@@ -66,7 +73,17 @@ async fn conversation(case: Scenario) {
     let temp =
         Temp(std::env::temp_dir().join(format!("apex-chat-{}", SecretKey::generate().public())));
     let (src, id) = temp.machine("source");
-    let (dst, target) = temp.machine("home");
+    let (dst, target) = if case == Scenario::LocalApi {
+        temp.machine_with_backend(
+            "home",
+            json!({
+                "kind":"open_ai_compatible", "base_url":"https://api.openai.com/v1",
+                "api_key_env":"OPENAI_API_KEY", "model":"text-fixture"
+            }),
+        )
+    } else {
+        temp.machine("home")
+    };
     if case == Scenario::Phone {
         // Fill the first page with old, settled chat before handoff.
         for i in 0..100 {
@@ -232,6 +249,86 @@ async fn conversation(case: Scenario) {
         folder: "/home",
         roots,
     };
+    if case == Scenario::LocalApi {
+        pc.lock()
+            .await
+            .with_replica(1, "/source", roots, service.site, |roster| {
+                let message = path.fixture_message(&src, roster.head(), "Second question")?;
+                path.queue_message(&src, roster, sign(service.signer, &message)?)
+            })
+            .unwrap();
+        send().await;
+        // Fail before the transport exists. This known-unsent question
+        // should be retrievable once the provider is available again.
+        let unavailable = owner
+            .advance(&target, &ReplyProvider::Loopback(0), || true)
+            .await;
+        assert!(matches!(unavailable,Err(reason) if reason == "Test provider unavailable"));
+        // Keep this local port reserved but not listening. No other test
+        // can acquire the port or accidentally receive the request.
+        let offline = tokio::net::TcpSocket::new_v4().unwrap();
+        offline.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+        let unavailable = ReplyProvider::Loopback(offline.local_addr().unwrap().port());
+        assert!(owner.advance(&target, &unavailable, || true).await.is_err());
+        // Expire the transport after connection, at the last policy check
+        // before release. A request for the body is not proof of dispatch.
+        let peer = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let connected = ReplyProvider::Loopback(peer.local_addr().unwrap().port());
+        let checks = std::cell::Cell::new(0);
+        let expired = owner
+            .advance(&target, &connected, || {
+                use futures::FutureExt;
+                checks.set(checks.get() + 1);
+                if checks.get() == 3 {
+                    // The claim and the header check passed. Advance the
+                    // paused clock synchronously without yielding the lock.
+                    tokio::time::pause();
+                    let before = tokio::time::Instant::now();
+                    let limit = std::time::Duration::from_secs(121);
+                    let _ = tokio::time::advance(limit).now_or_never();
+                    assert!(before.elapsed() >= limit);
+                    tokio::time::resume();
+                }
+                true
+            })
+            .await;
+        assert!(checks.get() >= 3);
+        assert!(expired.is_err());
+        let assistant = dst.personal_get(&target).unwrap();
+        let rows = assistant.extra["alfredChatV1"].as_array().unwrap();
+        assert_eq!(rows.len(), 2);
+        assert!(rows.iter().all(|row| row["reply"] == "Waiting"));
+        assert!(dst.personal_get(&target).unwrap().costs.is_empty());
+        let first = local_api_reply(&owner, &target, false).await;
+        assert!(matches!(first,ReplyStep::Published(message) if message == queued));
+        let costs = dst.personal_get(&target).unwrap().costs;
+        assert_eq!(costs.len(), 1);
+        assert_eq!(costs[0].micros, Some(43));
+        // The previous exact charge cannot waive this model's consent for
+        // unknown prices. Change that setting after the second body arrives.
+        dst.personal_configure(
+            &target,
+            serde_json::from_value(json!({
+                "budget":{"dailyLimitMicros":10000,"unknownCostOk":true}
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        assert!(matches!(
+            local_api_reply(&owner, &target, true).await,
+            ReplyStep::Unconfirmed
+        ));
+        let costs = dst.personal_get(&target).unwrap().costs;
+        assert_eq!(costs.len(), 2);
+        assert_eq!(costs[1].source, CostSource::Unknown);
+        assert!(matches!(
+            owner
+                .advance(&target, &ReplyProvider::Loopback(0), || true)
+                .await,
+            Ok(ReplyStep::Idle)
+        ));
+        return;
+    }
     let calls = Arc::new(AtomicUsize::new(0));
     let release = Arc::new(Notify::new());
     let tools = WorkerTools {
@@ -267,6 +364,79 @@ async fn conversation(case: Scenario) {
         tool: Arc::new(|_| panic!("offered a tool")),
         execute: Arc::new(|_, _| panic!("executed an operation")),
     };
+    if matches!(
+        case,
+        Scenario::WithdrawBeforeBody
+            | Scenario::CancelBeforeBody
+            | Scenario::WakeBeforeBody
+            | Scenario::BudgetBeforeBody
+    ) {
+        // A Codex CLI fixture has the same host label as the direct API.
+        // The real provider must defer it without resolving any credentials
+        // or consuming the question from the queue.
+        let refusal = owner
+            .advance(&target, &ReplyProvider::Direct, || true)
+            .await;
+        assert!(matches!(refusal,Err(ref reason) if reason.contains("direct OpenAI")));
+        let demand = Arc::new(Notify::new());
+        let provider = ReplyProvider::Fixture {
+            tools: tools.clone(),
+            before_body: Some(demand.clone()),
+        };
+        let current = std::cell::Cell::new(true);
+        let mut pending = Box::pin(owner.advance(&target, &provider, || current.get()));
+        tokio::select! {
+            biased;
+            _ = &mut pending => panic!("request did not wait for the transport"),
+            _ = tokio::task::yield_now() => {}
+        }
+        assert!(owner.answer_next(&target, &tools).await.is_err());
+        match case {
+            Scenario::WithdrawBeforeBody => {
+                let fact = src
+                    .personal_get(&id)
+                    .unwrap()
+                    .facts
+                    .last()
+                    .unwrap()
+                    .id
+                    .clone();
+                src.personal_memory_forget(&id, &fact).unwrap();
+                send().await;
+            }
+            Scenario::BudgetBeforeBody => {
+                dst.personal_configure(
+                    &target,
+                    serde_json::from_value(json!({"budget":{"dailyLimitMicros":0}})).unwrap(),
+                )
+                .unwrap();
+            }
+            Scenario::WakeBeforeBody => current.set(false),
+            _ => (),
+        }
+        if case == Scenario::CancelBeforeBody {
+            drop(pending);
+        } else {
+            demand.notify_one();
+            assert!(matches!(pending.await, Ok(ReplyStep::Unconfirmed)));
+        }
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+        assert!(dst.personal_get(&target).unwrap().costs.is_empty());
+        drop((dst, home));
+        let dst = temp.reopen("home");
+        let home = home_saved.open(&roots.home);
+        let owner = HomeChat {
+            home: &dst,
+            store: &home,
+            uid: 1,
+            folder: "/home",
+            roots,
+        };
+        assert_eq!(owner.answer_next(&target, &tools).await, Ok(false));
+        assert!(dst.personal_get(&target).unwrap().costs.is_empty());
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+        return;
+    }
     if case == Scenario::Budget {
         dst.personal_configure(
             &target,
@@ -853,4 +1023,95 @@ async fn withdrawal_and_removal_during_inference_suppress_the_reply() {
 #[tokio::test]
 async fn budget_changed_after_admission_stops_the_provider_call() {
     conversation(Scenario::Budget).await;
+}
+
+#[tokio::test]
+async fn withdrawal_budget_and_wake_while_preparing_never_release_the_prompt() {
+    for case in [
+        Scenario::WithdrawBeforeBody,
+        Scenario::BudgetBeforeBody,
+        Scenario::WakeBeforeBody,
+    ] {
+        conversation(case).await;
+    }
+}
+
+#[tokio::test]
+async fn cancelled_before_body_is_unbilled_and_not_replayed_after_restart() {
+    conversation(Scenario::CancelBeforeBody).await;
+}
+
+#[tokio::test]
+async fn setup_refusal_preserves_the_signed_question_and_price_revocation_suppresses_a_live_answer()
+{
+    conversation(Scenario::LocalApi).await;
+}
+
+async fn local_api_reply<F: FnMut(&mut Journal) -> Result<(), String>>(
+    owner: &HomeChat<'_, F>,
+    assistant: &str,
+    revoke: bool,
+) -> ReplyStep {
+    use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let provider = ReplyProvider::Loopback(listener.local_addr().unwrap().port());
+    let receive = async {
+        let (socket, _) = listener.accept().await.unwrap();
+        let mut stream = BufReader::new(socket);
+        let mut length = None;
+        loop {
+            let mut line = String::new();
+            assert!(stream.read_line(&mut line).await.unwrap() > 0);
+            if line == "\r\n" {
+                break;
+            }
+            let lower = line.to_lowercase();
+            assert!(!lower.starts_with("authorization:"));
+            if let Some(n) = lower.strip_prefix("content-length: ") {
+                length = Some(n.trim().parse::<usize>().unwrap());
+            }
+        }
+        let mut body = vec![0; length.unwrap()];
+        stream.read_exact(&mut body).await.unwrap();
+        let payload: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(payload["store"], false);
+        assert!(payload["tools"].is_null());
+        assert!(payload["input"][0]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains(MEMORY));
+        assert_eq!(
+            payload["input"][1]["content"][0]["text"],
+            if revoke { "Second question" } else { QUESTION }
+        );
+        let mut usage = json!({"input_tokens":24,"output_tokens":6});
+        if revoke {
+            owner
+                .home
+                .personal_configure(
+                    assistant,
+                    serde_json::from_value(json!({
+                        "budget":{"dailyLimitMicros":10000,"unknownCostOk":false}
+                    }))
+                    .unwrap(),
+                )
+                .unwrap();
+        } else {
+            usage["cost"] = json!(0.000043);
+        }
+        let result=json!({"status":"completed","usage":usage,
+            "output":[{"type":"message","role":"assistant","content":[{"type":"output_text","text":"One answer"}]}]
+        }).to_string();
+        let reply = format!(
+            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{result}",
+            result.len()
+        );
+        stream.get_mut().write_all(reply.as_bytes()).await.unwrap();
+    };
+    tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        let (outcome, ()) = tokio::join!(owner.advance(assistant, &provider, || true), receive);
+        outcome.unwrap()
+    })
+    .await
+    .unwrap()
 }

@@ -45,6 +45,19 @@ impl KeyStore for Keys {
     }
 }
 
+// Stateless broker calls simulate a new process on every request.
+fn dispatch(
+    journal: &mut Journal,
+    authority: &Ed25519KeyPair,
+    uid: u32,
+    peer: Peer,
+    request: &Value,
+    keys: &Keys,
+    save: impl FnOnce(&mut Journal) -> Result<(), String>,
+) -> Result<Signed, String> {
+    Desktop::default().dispatch(journal, authority, uid, peer, request, keys, save)
+}
+
 fn request() -> Value {
     json!({"op":"alfred_identity","nonce":NONCE,"dataDir":FOLDER})
 }
@@ -373,4 +386,112 @@ fn partial_restore_of_reader_progress_cannot_create_another_installation() {
     );
     assert_eq!(keys.reads.get(), 0);
     assert!(matches!(journal.change().unwrap(), Change::None));
+}
+
+#[test]
+fn app_status_preserves_the_exact_off_retry_without_opening_private_keys() {
+    let (mut journal, authority, mut keys, identity) = setup();
+    let desktop = Desktop::default();
+    let device = identity.computer([7; 32]).unwrap();
+    let roots = roster::Roots {
+        alfred: [1; 16],
+        home: [2; 32],
+        phone: [3; 32],
+        phone_endpoint: [4; 32],
+    };
+    let (attempt, _) = journal
+        .alfred_replica(1, FOLDER, roots, roster::Site::Computer(device))
+        .unwrap()
+        .begin(crate::now_ms())
+        .unwrap();
+    journal.committed();
+    let reads = keys.reads.get();
+    keys.link.clear();
+    keys.service.clear();
+    let state = json!({"op":"alfred_state","dataDir":FOLDER,"nonce":NONCE});
+    for (role, request) in [
+        (Peer::Daemon, state.clone()),
+        (
+            Peer::App,
+            json!({"op":"alfred_state","dataDir":FOLDER,"nonce":NONCE,"state":{}}),
+        ),
+        (
+            Peer::App,
+            json!({"op":"alfred_answer","dataDir":FOLDER,"nonce":NONCE,"prompt":null,"action":"later"}),
+        ),
+    ] {
+        assert!(desktop
+            .dispatch(
+                &mut journal,
+                &authority,
+                1,
+                role,
+                &request,
+                &keys,
+                |_| panic!()
+            )
+            .is_err());
+    }
+    let read = |journal: &mut Journal, uid| {
+        let response = Desktop::default()
+            .dispatch(
+                journal,
+                &authority,
+                uid,
+                Peer::App,
+                &state,
+                &keys,
+                |_| panic!(),
+            )
+            .unwrap();
+        verify(&signing_identity(&authority), &response).unwrap()
+    };
+    let pending = read(&mut journal, 1);
+    let expected_id = attempt
+        .id
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect::<String>();
+    assert_eq!(
+        pending,
+        json!({"domain":DOMAIN, "uid":1, "dataDir":FOLDER, "kind":"alfred.state.v1", "nonce":NONCE,
+        "state":{"phase":"pending","attemptId":expected_id,"prompt":null}})
+    );
+    assert_eq!(
+        read(&mut journal, 2)["state"],
+        json!({"phase":"off","attemptId":null,"prompt":null})
+    );
+    let mut bytes = Vec::new();
+    assert!(desktop
+        .dispatch(
+            &mut journal,
+            &authority,
+            1,
+            Peer::App,
+            &off(attempt.id),
+            &keys,
+            |next| {
+                bytes = serde_json::to_vec(next).unwrap();
+                Err("lost acknowledgement".into())
+            }
+        )
+        .is_err());
+    let mut journal = Journal::open(&bytes, &signing_identity(&authority)).unwrap();
+    assert_eq!(
+        read(&mut journal, 1)["state"],
+        json!({"phase":"off","attemptId":expected_id,"prompt":null})
+    );
+    desktop
+        .dispatch(
+            &mut journal,
+            &authority,
+            1,
+            Peer::App,
+            &off(attempt.id),
+            &keys,
+            |_| panic!(),
+        )
+        .unwrap();
+    assert_eq!(keys.reads.get(), reads);
+    assert!(keys.retired.get());
 }

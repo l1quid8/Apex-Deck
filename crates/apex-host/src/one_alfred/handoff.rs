@@ -26,7 +26,9 @@ mod exchange;
 mod memory;
 pub(super) use chat::status_request;
 pub(crate) use chat::{answering, new_conversation, recover as recover_chat};
-pub use chat::{catchup_page, HomeChat, MessageRef, ReplyStep, MAX_CATCHUP_EXCHANGES};
+pub use chat::{
+    catchup_page, HomeChat, MessageRef, ReplyProvider, ReplyStep, MAX_CATCHUP_EXCHANGES,
+};
 use exchange::Cursor;
 pub use exchange::{Channel, Prepared, Side};
 

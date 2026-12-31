@@ -530,7 +530,7 @@ async fn exercise_signed(case: Scenario) -> Result<(), String> {
                 Ok::<_, String>(())
             };
             tokio::select! {
-                result = async { tokio::try_join!(running.run(sessions, &tools, |e| tx.send(e).unwrap()), control) } => { result?; },
+                result = async { tokio::try_join!(running.run_fixture(sessions, &tools, |e| tx.send(e).unwrap()), control) } => { result?; },
                 result = worker.serve_connection(local) => panic!("Unexpected worker exit {result:?}"),
             }
             assert_eq!(worker.status_reads(), 0);

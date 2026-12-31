@@ -3,10 +3,7 @@
 //! policy changes or a queue wake. A wake conveys no authority or payload.
 use super::*;
 use crate::alfred_link::reads;
-use apex_host::{
-    one_alfred::handoff::{HomeChat, ReplyStep, MAX_CATCHUP_EXCHANGES},
-    personal_worker::WorkerTools,
-};
+use apex_host::one_alfred::handoff::{HomeChat, ReplyProvider, ReplyStep, MAX_CATCHUP_EXCHANGES};
 use futures::future::join_all;
 use std::sync::Arc;
 use tokio::sync::{watch, Notify};
@@ -161,8 +158,27 @@ impl<'a, F: FnMut(&mut Journal) -> Result<(), String>> Home<'a, F> {
     /// the abandoned claim, without dispatching another question.
     pub async fn run(
         &mut self,
+        sessions: watch::Receiver<Vec<Connection>>,
+        report: impl Fn(Event),
+    ) -> Result<(), String> {
+        self.run_with(sessions, ReplyProvider::Direct, report).await
+    }
+
+    #[cfg(test)]
+    pub(super) async fn run_fixture(
+        &mut self,
+        sessions: watch::Receiver<Vec<Connection>>,
+        tools: &apex_host::personal_worker::WorkerTools,
+        report: impl Fn(Event),
+    ) -> Result<(), String> {
+        self.run_with(sessions, ReplyProvider::fixture(tools), report)
+            .await
+    }
+
+    async fn run_with(
+        &mut self,
         mut sessions: watch::Receiver<Vec<Connection>>,
-        tools: &WorkerTools,
+        provider: ReplyProvider,
         report: impl Fn(Event),
     ) -> Result<(), String> {
         let owner = &self.owner;
@@ -254,9 +270,14 @@ impl<'a, F: FnMut(&mut Journal) -> Result<(), String>> Home<'a, F> {
                                     .as_ref()
                                     .is_some_and(|r| r.admit && r.current())
                             };
-                            match owner.advance(id, tools, synchronized).await {
+                            match owner.advance(id, &provider, synchronized).await {
                                 Ok(ReplyStep::Published(_)) => report(Event::Answered),
                                 Ok(ReplyStep::Unconfirmed) => report(Event::Unconfirmed),
+                                Ok(ReplyStep::ProviderFailed) => {
+                                    report(Event::Unconfirmed);
+                                    dirty.send_replace(());
+                                    break;
+                                }
                                 Ok(ReplyStep::Idle) => break,
                                 Err(_) => {
                                     report(Event::Deferred);

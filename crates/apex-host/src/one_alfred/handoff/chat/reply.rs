@@ -1,12 +1,16 @@
 //! Home-side single-use text turns. No renderer dispatch, approval parser,
 //! attachment roots, task creation, or tool execution. A lost claim is final.
 use super::*;
-use crate::personal_worker::{self, WorkerTools};
+use crate::personal_worker;
+#[cfg(any(test, feature = "test-support"))]
+use crate::personal_worker::WorkerTools;
+mod provider;
 use apex_core::{ParticipantConfig, Role, TurnRequest, ViewTurn};
 use apex_provenance::{
     alfred_membership::roster::{enrollment::Store, Roots, Site},
     Journal,
 };
+pub use provider::ReplyProvider;
 use tokio::sync::Mutex;
 
 pub struct HomeChat<'a, F> {
@@ -23,6 +27,8 @@ pub enum ReplyStep {
     Idle,
     Published(MessageRef),
     Unconfirmed,
+    /// This claim is terminal, but leave later questions for a fresh wake.
+    ProviderFailed,
 }
 
 pub(super) fn allowed<'a>(
@@ -80,6 +86,7 @@ pub(super) fn allowed<'a>(
 
 struct Claim {
     key: Key,
+    revision: u64,
     profile: ParticipantConfig,
     request: TurnRequest,
     memory: Key,
@@ -94,6 +101,7 @@ struct Pending<'a> {
     id: &'a str,
     key: Key,
     charge: Option<crate::personal::CostEntry>,
+    dispatched: bool,
     settled: bool,
 }
 
@@ -105,6 +113,18 @@ impl Drop for Pending<'_> {
         let result = self.home.change_assistant(self.id, |a| {
             // A failed final save may already have landed. Only a matching
             // claim still awaiting settlement can consume the known cost.
+            if !self.dispatched {
+                // The live owner knows no body left. A process crash instead
+                // uses ordinary recovery and conservatively records unknown cost.
+                let mut rows = load::<Entry>(a, CHAT)?;
+                if let Some(row) = rows.iter_mut().find(|row| digest(&row.note) == self.key) {
+                    if matches!(row.reply, Reply::Dispatching { .. }) {
+                        row.reply = Reply::Unknown { at: now() };
+                        store(a, CHAT, &rows)?;
+                    }
+                }
+                return Ok(());
+            }
             if let Some(charge) = self.charge.take() {
                 let mut rows = load::<Entry>(a, CHAT)?;
                 let Some(row) = rows.iter_mut().find(|row| digest(&row.note) == self.key) else {
@@ -296,6 +316,7 @@ impl<F: FnMut(&mut Journal) -> Result<(), String>> HomeChat<'_, F> {
 
     fn claim(
         &self,
+        provider: &ReplyProvider,
         id: &str,
         history: &Page,
         roster: &mut Replica<'_>,
@@ -347,6 +368,10 @@ impl<F: FnMut(&mut Journal) -> Result<(), String>> HomeChat<'_, F> {
                         continue;
                     }
                 };
+                if let Err(reason) = provider.check(a, &profile) {
+                    deferred.get_or_insert(reason);
+                    continue;
+                }
                 let (request, expires, memory) =
                     prompt(a, &note, history, &rows[..i], roster.head(), at)?;
                 roster.check_message_origin(note.scope(), note.head, true, now())?;
@@ -363,6 +388,10 @@ impl<F: FnMut(&mut Journal) -> Result<(), String>> HomeChat<'_, F> {
                 store(a, CHAT, &rows)?;
                 return Ok(Some(Claim {
                     key,
+                    revision: a
+                        .revision
+                        .checked_add(1)
+                        .ok_or("Alfred revision exhausted")?,
                     profile,
                     request,
                     memory,
@@ -380,6 +409,7 @@ impl<F: FnMut(&mut Journal) -> Result<(), String>> HomeChat<'_, F> {
         }
     }
 
+    #[cfg(any(test, feature = "test-support"))]
     pub async fn answer_next(&self, id: &str, tools: &WorkerTools) -> Result<bool, String> {
         Ok(self.answer_next_ref(id, tools).await?.is_some())
     }
@@ -398,15 +428,21 @@ impl<F: FnMut(&mut Journal) -> Result<(), String>> HomeChat<'_, F> {
 
     /// One claim at a time. Only this small lease spans the provider wait.
     /// Return the saved message reference only after publishing its answer.
+    #[cfg(any(test, feature = "test-support"))]
     pub async fn answer_next_ref(
         &self,
         id: &str,
         tools: &WorkerTools,
     ) -> Result<Option<MessageRef>, String> {
-        match self.advance(id, tools, || true).await? {
+        match self
+            .advance(id, &ReplyProvider::fixture(tools), || true)
+            .await?
+        {
             ReplyStep::Idle => Ok(None),
             ReplyStep::Published(message) => Ok(Some(message)),
-            ReplyStep::Unconfirmed => Err("Alfred reply unconfirmed. No automatic retry.".into()),
+            ReplyStep::Unconfirmed | ReplyStep::ProviderFailed => {
+                Err("Alfred reply unconfirmed. No automatic retry.".into())
+            }
         }
     }
 
@@ -416,7 +452,7 @@ impl<F: FnMut(&mut Journal) -> Result<(), String>> HomeChat<'_, F> {
     pub async fn advance(
         &self,
         id: &str,
-        tools: &WorkerTools,
+        provider: &ReplyProvider,
         synchronized: impl Fn() -> bool,
     ) -> Result<ReplyStep, String> {
         let _maintenance = self.home.maintenance.enter()?;
@@ -429,57 +465,65 @@ impl<F: FnMut(&mut Journal) -> Result<(), String>> HomeChat<'_, F> {
         // when the roster is unavailable or membership has since ended.
         self.home.change_assistant(id, super::recover)?;
         let mut journal = self.store.lock().await;
-        let Some((history, claim)) = self.access(&mut journal, |roster| {
+        let Some(claim) = self.access(&mut journal, |roster| {
             if !synchronized() {
                 return Err("Waiting for Alfred to synchronize".into());
             }
             let history = self.context(id, roster)?;
-            Ok(self
-                .claim(id, &history, roster)?
-                .map(|claim| (history, claim)))
+            self.claim(provider, id, &history, roster)
         })?
         else {
             return Ok(ReplyStep::Idle);
         };
+        drop(journal);
         let mut pending = Pending {
             home: self.home,
             id,
             key: claim.key,
             charge: None,
+            dispatched: false,
             settled: false,
         };
-        let revision = history
-            .revision
-            .checked_add(1)
-            .ok_or("Alfred revision exhausted")?;
-        let mut dispatched = false;
-        let check = |owner: &PersonalAssistant| {
-            // Transfer ownership to this one-shot check. The guard drops
-            // before inference starts, so removal and forgetting stay usable.
-            let mut journal = journal;
-            self.access(&mut journal, |roster| {
-                self.validate(owner, &claim, &history, revision, roster)
-            })?;
-            if !synchronized() {
-                return Err("Alfred synchronization changed before dispatch".into());
-            }
-            dispatched = true;
-            Ok(())
-        };
         let response = self
-            .home
-            .personal_reason_checked(
-                tools,
-                id,
-                &claim.profile,
-                claim.request.clone(),
-                vec![],
-                check,
-            )
+            .respond(provider, &claim, &mut pending, &synchronized)
             .await;
+        if let Err(provider::Failure::Unavailable(reason)) = &response {
+            // No body was released. Do not revive a cancelled question or
+            // one whose context changed during connection setup.
+            if !pending.dispatched
+                && self
+                    .admit(provider, id, &claim, &synchronized, || ())
+                    .await
+                    .is_ok()
+            {
+                self.home.change_assistant(id, |a| {
+                    let mut rows = load::<Entry>(a, CHAT)?;
+                    let row = rows
+                        .iter_mut()
+                        .find(|r| digest(&r.note) == claim.key)
+                        .ok_or("Missing Alfred reply")?;
+                    if !matches!(row.reply, Reply::Dispatching { cost: None, .. }) {
+                        return Err("Alfred reply was already settled".into());
+                    }
+                    row.reply = if row.in_context && a.revision == claim.revision && synchronized()
+                    {
+                        Reply::Waiting
+                    } else {
+                        Reply::Unknown { at: now() }
+                    };
+                    store(a, CHAT, &rows)
+                })?;
+                pending.settled = true;
+                return Err(reason.clone());
+            }
+        }
+        let failed = pending.dispatched
+            && !response
+                .as_ref()
+                .is_ok_and(|out| !out.text.trim().is_empty());
         // Wait for unrelated reads, outside the personal transaction. Keep
         // the roster locked from the last check through the durable write.
-        pending.charge = dispatched.then(|| {
+        pending.charge = pending.dispatched.then(|| {
             personal_worker::cost_entry(
                 "reply",
                 response
@@ -527,7 +571,8 @@ impl<F: FnMut(&mut Journal) -> Result<(), String>> HomeChat<'_, F> {
             let at = now();
             let valid = refreshed.as_ref().is_ok_and(|p| {
                 self.access(&mut journal, |roster| {
-                    self.validate(a, &claim, p, p.revision, roster)
+                    self.validate(a, &claim, p, p.revision, roster)?;
+                    provider.check(a, &claim.profile)
                 })
                 .is_ok()
             });
@@ -559,6 +604,8 @@ impl<F: FnMut(&mut Journal) -> Result<(), String>> HomeChat<'_, F> {
         pending.settled = true;
         Ok(if published {
             ReplyStep::Published(MessageRef(claim.key))
+        } else if failed {
+            ReplyStep::ProviderFailed
         } else {
             ReplyStep::Unconfirmed
         })
@@ -614,6 +661,7 @@ mod tests {
                 id: &id,
                 key,
                 charge: Some(cost.clone()),
+                dispatched: true,
                 settled: false,
             });
             let assistant = host.personal_get(&id).unwrap();

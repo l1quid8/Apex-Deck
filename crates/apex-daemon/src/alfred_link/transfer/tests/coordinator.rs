@@ -22,6 +22,7 @@ enum Case {
     InFlight,
     Stop,
     Abort,
+    LostResponse,
     Stale,
     Remove,
     SmallerBudget,
@@ -31,6 +32,14 @@ enum Case {
 #[tokio::test]
 async fn a_stalled_status_proof_cannot_block_initial_catchup_or_an_ordinary_reply() {
     timeout(WAIT * 10, exercise(Case::SlowStatus))
+        .await
+        .unwrap()
+        .unwrap();
+}
+
+#[tokio::test]
+async fn a_lost_provider_response_stops_the_pass_and_only_the_next_question_runs_on_reopen() {
+    timeout(WAIT * 10, exercise(Case::LostResponse))
         .await
         .unwrap()
         .unwrap();
@@ -211,7 +220,7 @@ async fn exercise(case: Case) -> Result<(), String> {
                 send(&"z".repeat(4100))?;
             }
             send(QUESTION)?;
-            if matches!(case, Case::Stop | Case::Abort) {
+            if matches!(case, Case::Stop | Case::Abort | Case::LostResponse) {
                 send("Next question")?;
             }
             if case == Case::SlowStatus {
@@ -283,6 +292,9 @@ async fn exercise(case: Case) -> Result<(), String> {
                 let release = release.clone();
                 Box::pin(async move {
                     release.notified().await;
+                    if case == Case::LostResponse {
+                        return Err("No provider response".into());
+                    }
                     Ok(ReasonOut {
                         cost_micros: Some(43),
                         ..ReasonOut::text(ANSWER)
@@ -301,7 +313,7 @@ async fn exercise(case: Case) -> Result<(), String> {
         let routed = || Event::Routing(status::Progress::Idle);
         let count = if matches!(
             case,
-            Case::SmallerBudget | Case::Stop | Case::Abort | Case::SlowStatus
+            Case::SmallerBudget | Case::Stop | Case::Abort | Case::SlowStatus | Case::LostResponse
         ) {
             2
         } else {
@@ -356,6 +368,19 @@ async fn exercise(case: Case) -> Result<(), String> {
             .is_err());
         match case {
             Case::Stale => unreachable!(),
+            Case::LostResponse => {
+                release.notify_one();
+                assert_eq!(events.recv().await.unwrap(), Event::Unconfirmed);
+                assert_eq!(
+                    events.recv().await.unwrap(),
+                    Event::Delivered {
+                        readers: 2,
+                        rows: 4
+                    }
+                );
+                drop(wake);
+                return Ok(());
+            }
             Case::Stop | Case::Abort => {
                 drop(wake);
                 return Ok::<_, String>(());
@@ -525,11 +550,11 @@ async fn exercise(case: Case) -> Result<(), String> {
     let home_loop = async {
         if case == Case::Abort {
             tokio::select! {
-                res = service.run(sessions, &tools, report) => panic!("unexpected shutdown {res:?}"),
+                res = service.run_fixture(sessions, &tools, report) => panic!("unexpected shutdown {res:?}"),
                 res = scenario => return res,
             }
         }
-        tokio::try_join!(service.run(sessions, &tools, report), scenario)?;
+        tokio::try_join!(service.run_fixture(sessions, &tools, report), scenario)?;
         Ok::<_, String>(())
     };
     tokio::select! {
@@ -564,7 +589,7 @@ async fn exercise(case: Case) -> Result<(), String> {
     let assistant = hub.personal_get(&owner)?;
     assert!(assistant.events.is_empty() && assistant.tasks.is_empty());
     assert_eq!(assistant.costs.len(), 1);
-    if matches!(case, Case::Stop | Case::Abort) {
+    if matches!(case, Case::Stop | Case::Abort | Case::LostResponse) {
         assert!(assistant.extra["alfredChatV1"][0]["reply"]
             .get("Unknown")
             .is_some());
@@ -594,7 +619,7 @@ async fn exercise(case: Case) -> Result<(), String> {
         });
         let (tx, mut rx) = mpsc::unbounded_channel();
         let (res, ()) = tokio::join!(
-            service.run(sessions, &next, |e| tx.send(e).unwrap()),
+            service.run_fixture(sessions, &next, |e| tx.send(e).unwrap()),
             async {
                 assert_eq!(rx.recv().await.unwrap(), Event::Received(0));
                 assert_eq!(

@@ -5,7 +5,7 @@ use super::{Channel, Connection, Frame, WAIT};
 use crate::devices::now_ms;
 use apex_provenance::{
     alfred_membership::{
-        installed::ComputerService,
+        installed::{ComputerService, Desktop, Presentation},
         roster::{
             enrollment::{Action, Enrollment, Installation, Prompt, Store},
             Computer, Roots, Site,
@@ -93,9 +93,34 @@ impl<'a> Native<'a> {
         G: FnMut(Prompt) -> A,
         A: Future<Output = Result<Gesture, String>>,
     {
+        if !matches!(self, Self::Phone { .. }) {
+            return Err("Computer confirmations require the installed app".into());
+        }
         self.open(connection, store, false)
             .await?
-            .check(gesture)
+            .check(None, gesture)
+            .await
+    }
+
+    /// Run inside the service owning the computer signer and authoritative
+    /// store. The app can only answer the service's current presentation.
+    /// No IPC request can create a session or supply trust or transport pins.
+    pub async fn check_desktop<F>(
+        self,
+        connection: Connection,
+        store: &'a Mutex<Store<F>>,
+        desktop: &Desktop,
+        authority: [u8; 32],
+    ) -> Result<(), String>
+    where
+        F: FnMut(&mut Journal) -> Result<(), String>,
+    {
+        if !matches!(self, Self::Computer { .. }) {
+            return Err("Expected the installed computer service".into());
+        }
+        self.open(connection, store, false)
+            .await?
+            .check(Some((desktop, authority)), |_| std::future::pending())
             .await
     }
 
@@ -155,7 +180,11 @@ impl<F: FnMut(&mut Journal) -> Result<(), String>> Session<'_, F> {
         self.local(|e, s, now| e.receive(s, frame, now)).await
     }
 
-    async fn check<G, A>(mut self, mut gesture: G) -> Result<(), String>
+    async fn check<G, A>(
+        mut self,
+        desktop: Option<(&Desktop, [u8; 32])>,
+        mut gesture: G,
+    ) -> Result<(), String>
     where
         G: FnMut(Prompt) -> A,
         A: Future<Output = Result<Gesture, String>>,
@@ -199,14 +228,24 @@ impl<F: FnMut(&mut Journal) -> Result<(), String>> Session<'_, F> {
         // Choose -> Waiting on the phone. ShowNumber -> Confirm on the
         // computer. Every transition replaces the previous native callback.
         let connection = self.channel.connection.clone();
+        let mut prepared = None;
         for _ in 0..2 {
-            let prompt = self
-                .local(|e, s, now| e.prompt(s, now))
-                .await?
-                .ok_or(UNEXPECTED)?;
+            let (prompt, mut presented) = match prepared.take() {
+                Some(next) => next,
+                None => self.local(|e, s, now| question(e, s, now, desktop)).await?,
+            };
             let next = timeout_at(deadline, async {
                 let peer = receive_during_prompt(&mut self.channel);
-                let local = gesture(prompt.clone());
+                let local = async {
+                    let displayed = prompt.clone();
+                    match &mut presented {
+                        Some((receive, _lease)) => {
+                            let action = receive.await.map_err(|_| "Alfred prompt dismissed")?;
+                            Ok(Gesture { displayed, action })
+                        }
+                        None => gesture(displayed).await,
+                    }
+                };
                 // Prefer a queued refusal when both futures are ready. Waiting
                 // and ShowNumber only allow Cancel and Later, respectively.
                 if matches!(prompt, Prompt::Waiting { .. } | Prompt::ShowNumber { .. }) {
@@ -257,10 +296,33 @@ impl<F: FnMut(&mut Journal) -> Result<(), String>> Session<'_, F> {
                     ) {
                         return Err(UNEXPECTED.into());
                     }
-                    let selection = matches!(frame, Frame::Selection(_));
-                    let reply = self.receive(frame).await?;
-                    if !selection {
+                    if !matches!(frame, Frame::Selection(_)) {
+                        let reply = self.receive(frame).await?;
                         return self.answer(reply, false).await;
+                    }
+                    // A local Later can arrive after select! while the phone
+                    // selection waits on the store. Honor it before replacing
+                    // the number with Confirm under the same journal lock.
+                    let cancelled = self
+                        .local(|e, s, now| {
+                            if let Some((receive, _)) = &mut presented {
+                                match receive.try_recv() {
+                                    Ok(Action::Later) => {
+                                        return e
+                                            .decide(s, prompt.attempt_id(), Action::Later, now)
+                                            .map(Some)
+                                    }
+                                    Err(tokio::sync::oneshot::error::TryRecvError::Empty) => (),
+                                    _ => return Err("Alfred prompt dismissed".into()),
+                                }
+                            }
+                            e.receive(s, frame, now)?;
+                            prepared = Some(question(e, s, now, desktop)?);
+                            Ok(None)
+                        })
+                        .await?;
+                    if let Some(frame) = cancelled {
+                        return self.deliver(frame, false).await;
                     }
                 }
             }
@@ -373,6 +435,24 @@ enum Answer {
     Peer(Frame),
 }
 
+type DesktopReply = (tokio::sync::oneshot::Receiver<Action>, Presentation);
+
+fn question<F: FnMut(&mut Journal) -> Result<(), String>>(
+    enrollment: &Enrollment<'_>,
+    store: &mut Store<F>,
+    now: u64,
+    desktop: Option<(&Desktop, [u8; 32])>,
+) -> Result<(Prompt, Option<DesktopReply>), String> {
+    let Some((desk, authority)) = desktop else {
+        return Ok((enrollment.prompt(store, now)?.ok_or(UNEXPECTED)?, None));
+    };
+    let (send, receive) = tokio::sync::oneshot::channel();
+    let (prompt, lease) = enrollment.present_desktop(store, desk, authority, move |action| {
+        send.send(action).map_err(|_| "Alfred prompt ended".into())
+    })?;
+    Ok((prompt, Some((receive, lease))))
+}
+
 enum Sent {
     Join,
     Departure,
@@ -398,6 +478,7 @@ async fn receive_during_prompt(channel: &mut Channel) -> Result<Frame, String> {
 
 #[cfg(test)]
 mod tests {
+    mod desktop;
     use super::super::ALPN;
     use super::*;
     use apex_provenance::{alfred_membership::roster::signing_identity, new_key};
@@ -593,7 +674,7 @@ mod tests {
             let socket = inbound.clone();
             let session = computer(desktop, inbound, &pc_store, false).await;
             session
-                .check(|displayed| {
+                .check(None, |displayed| {
                     let socket = &socket;
                     let shown = &shown;
                     let confirm = &confirm;

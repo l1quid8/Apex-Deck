@@ -32,7 +32,7 @@ final class AlfredHomeSignIn {
     }
 
     private enum Phase {
-        case greeting, offer(Exchange), asking, receipt(Exchange, Exchange.Expected), accepted, closed
+        case greeting, offer(Exchange), asking, receipt(Exchange, Exchange.Expected), accepted(Exchange.Receipt), closed
     }
 
     private let bridge: CAPBridgeProtocol
@@ -63,8 +63,9 @@ final class AlfredHomeSignIn {
     static func verify(host: String, port: Int, authentication: SSHAuthenticationMethod,
                        pins: AlfredHomeExchange.Pins, installation: AlfredHomeExchange.Installation,
                        bridge: CAPBridgeProtocol,
-                       appUnlocked: @escaping () -> Bool) async throws {
-        let saved = try AlfredEnrollmentIdentity.expectation(pins, bridge: bridge, appUnlocked: appUnlocked)
+                       appUnlocked: @escaping () -> Bool) async throws -> AlfredHomeExchange.Receipt {
+        // Even a confirmed adoption needs fresh proof of the live pairing on a new login.
+        let saved = try AlfredEnrollmentIdentity.savedHome(pins, bridge: bridge, appUnlocked: appUnlocked)?.expected
         let check = HostKeyCheck(known: pins.fingerprint)
         let client = try await SSHClient.connect(host: host, port: port, authenticationMethod: authentication,
                                                   hostKeyValidator: .custom(check), reconnect: .never,
@@ -75,6 +76,9 @@ final class AlfredHomeSignIn {
         try session.requireLive()
         try await withTaskCancellationHandler(operation: { try await session.run(installation: installation) },
                                               onCancel: { Task { @MainActor in session.close() } })
+        try Task.checkCancellation()
+        guard case .accepted(let receipt) = session.phase else { throw Failure.disconnected }
+        return receipt
     }
 
     private func requireLive() throws {
@@ -171,17 +175,17 @@ final class AlfredHomeSignIn {
             // Keep reading during the prompt so EOF or an unexpected frame
             // also invalidates a biometric check already in progress.
         case .receipt(let exchange, let expected):
-            try exchange.accept(line, expected: expected)
-            guard try AlfredEnrollmentIdentity.expectation(pins, bridge: bridge, appUnlocked: unlocked) == expected
-            else { throw Failure.invalid }
-            phase = .accepted
+            let result = try exchange.accept(line, expected: expected)
+            let receipt = try AlfredEnrollmentIdentity.confirmHome(result, pins: pins, bridge: bridge, appUnlocked: unlocked)
+            try requireLive()
+            phase = .accepted(receipt)
         default:
             throw Failure.invalid
         }
     }
 
     private func present(_ intent: Exchange.Intent, exchange: Exchange, output: TTYStdinWriter) throws {
-        guard try AlfredEnrollmentIdentity.expectation(pins, bridge: bridge, appUnlocked: unlocked) == nil,
+        guard try AlfredEnrollmentIdentity.savedHome(pins, bridge: bridge, appUnlocked: unlocked) == nil,
               let presenter = bridge.viewController, presenter.presentedViewController == nil,
               presenter.viewIfLoaded?.window?.isKeyWindow == true else { throw Failure.invalid }
         let sheet = UIAlertController(title: intent.title, message: intent.summary, preferredStyle: .alert)

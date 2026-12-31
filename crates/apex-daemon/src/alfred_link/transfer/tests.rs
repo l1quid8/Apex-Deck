@@ -43,13 +43,22 @@ impl Temp {
     }
 
     fn machine(&self, name: &str) -> (Arc<Host>, String) {
+        self.machine_with_backend(name, json!({"kind":"agent","tool":"codex"}))
+    }
+
+    fn machine_with_backend(&self, name: &str, backend: serde_json::Value) -> (Arc<Host>, String) {
         let data = self.0.join(name);
         let host = self.reopen(name);
         std::fs::write(data.join("host-id"), name).unwrap();
-        let assistant = host.personal_create(serde_json::from_value(json!({
-            "name":"Example", "folder":data.join("files"), "style":"",
-            "profile":{"id":"p","display_name":"Provider","backend":{"kind":"agent","tool":"codex"},"access":"ask"}
-        })).unwrap()).unwrap();
+        let assistant = host
+            .personal_create(
+                serde_json::from_value(json!({
+                    "name":"Example", "folder":data.join("files"), "style":"",
+                    "profile":{"id":"p","display_name":"Provider","backend":backend,"access":"ask"}
+                }))
+                .unwrap(),
+            )
+            .unwrap();
         (host, assistant.id)
     }
 }

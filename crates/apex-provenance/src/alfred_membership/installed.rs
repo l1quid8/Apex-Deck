@@ -3,7 +3,11 @@
 //! The daemon can learn the public keys, never choose them or sign with them.
 use super::*;
 use crate::{sign, Signed};
-use ring::signature::{Ed25519KeyPair, KeyPair};
+pub use ring::signature::Ed25519KeyPair;
+use ring::signature::KeyPair;
+
+mod desktop;
+pub use desktop::{Desktop, Presentation};
 use roster::{signing_identity, Computer};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -172,6 +176,20 @@ enum Operation {
         folder: String,
         nonce: String,
     },
+    #[serde(rename = "alfred_state")]
+    State {
+        #[serde(rename = "dataDir")]
+        folder: String,
+        nonce: String,
+    },
+    #[serde(rename = "alfred_answer")]
+    Answer {
+        #[serde(rename = "dataDir")]
+        folder: String,
+        nonce: String,
+        prompt: Value,
+        action: String,
+    },
     #[serde(rename = "alfred_off")]
     Off {
         #[serde(rename = "dataDir")]
@@ -321,55 +339,131 @@ impl<'a> Scope<'a> {
     }
 }
 
-/// Serialize with the ordinary service journal. The callback must durably
-/// persist the supplied journal before returning. On an ambiguous save the
-/// caller must reopen the journal before handling any further requests.
-pub fn dispatch(
-    journal: &mut Journal,
-    authority: &Ed25519KeyPair,
-    uid: u32,
-    peer: Peer,
-    request: &Value,
-    keys: &impl KeyStore,
-    save: impl FnOnce(&mut Journal) -> Result<(), String>,
-) -> Result<Signed, String> {
-    if !matches!(journal.change()?, crate::Change::None) {
-        return Err("Alfred operation requires a committed journal".into());
-    }
-    let operation: Operation =
-        serde_json::from_value(request.clone()).map_err(|_| "Invalid Alfred service operation")?;
-    let (payload, retire) = match operation {
-        Operation::Identity { folder, nonce } if peer == Peer::Daemon => {
-            challenge(&nonce)?;
-            let scope = Scope::new(uid, &folder)?;
-            let identity = scope.identity(journal, authority.public_key().as_ref(), keys)?;
-            (identity_answer(uid, &folder, &nonce, identity), false)
-        }
-        Operation::Off {
-            folder,
-            nonce,
-            attempt_id,
-        } if peer == Peer::App => {
-            challenge(&nonce)?;
-            let scope = Scope::new(uid, &folder)?;
-            scope.off(journal, attempt_id)?;
-            (
-                json!({"domain":DOMAIN,"kind":"alfred.off.v1","uid":uid,"dataDir":folder,
+pub fn handles(request: &Value) -> bool {
+    matches!(
+        request["op"].as_str(),
+        Some("alfred_identity" | "alfred_state" | "alfred_answer" | "alfred_off")
+    )
+}
+
+impl Desktop {
+    fn prepare(
+        &self,
+        journal: &mut Journal,
+        authority: &Ed25519KeyPair,
+        uid: u32,
+        peer: Peer,
+        request: &Value,
+        keys: &impl KeyStore,
+    ) -> Result<(Signed, bool), String> {
+        let operation: Operation = serde_json::from_value(request.clone())
+            .map_err(|_| "Invalid Alfred service operation")?;
+        let (payload, retire) = match operation {
+            Operation::Identity { folder, nonce } if peer == Peer::Daemon => {
+                challenge(&nonce)?;
+                let scope = Scope::new(uid, &folder)?;
+                let identity = scope.identity(journal, authority.public_key().as_ref(), keys)?;
+                (identity_answer(uid, &folder, &nonce, identity), false)
+            }
+            Operation::State { folder, nonce } if peer == Peer::App => {
+                challenge(&nonce)?;
+                let scope = Scope::new(uid, &folder)?;
+                let state = self.state(journal, signing_identity(authority), &scope)?;
+                (
+                    json!({"domain":DOMAIN,"kind":"alfred.state.v1","uid":uid,"dataDir":folder,
+                "nonce":nonce,"state":state}),
+                    false,
+                )
+            }
+            Operation::Answer {
+                folder,
+                nonce,
+                prompt,
+                action,
+            } if peer == Peer::App => {
+                challenge(&nonce)?;
+                let scope = Scope::new(uid, &folder)?;
+                self.answer(
+                    journal,
+                    signing_identity(authority),
+                    &scope,
+                    &prompt,
+                    &action,
+                )?;
+                // The driver still has to recheck the channel, exact prompt and
+                // journal under lock. This receipt only acknowledges the handoff.
+                (
+                    json!({"domain":DOMAIN,"kind":"alfred.answered.v1","uid":uid,"dataDir":folder,
+                "nonce":nonce,"prompt":prompt,"action":action}),
+                    false,
+                )
+            }
+            Operation::Off {
+                folder,
+                nonce,
+                attempt_id,
+            } if peer == Peer::App => {
+                challenge(&nonce)?;
+                let scope = Scope::new(uid, &folder)?;
+                scope.off(journal, attempt_id)?;
+                self.dismiss(signing_identity(authority), &scope, attempt_id);
+                (
+                    json!({"domain":DOMAIN,"kind":"alfred.off.v1","uid":uid,"dataDir":folder,
                 "nonce":nonce,"attemptId":attempt_id}),
-                true,
-            )
+                    true,
+                )
+            }
+            _ => return Err("Wrong installed peer for this Alfred operation".into()),
+        };
+        Ok((sign(authority, &payload)?, retire))
+    }
+
+    /// Serialize with the ordinary service journal. The callback must durably
+    /// persist the supplied journal before returning. On an ambiguous save the
+    /// caller must reopen the journal before handling any further requests.
+    #[allow(clippy::too_many_arguments)]
+    pub fn dispatch(
+        &self,
+        journal: &mut Journal,
+        authority: &Ed25519KeyPair,
+        uid: u32,
+        peer: Peer,
+        request: &Value,
+        keys: &impl KeyStore,
+        save: impl FnOnce(&mut Journal) -> Result<(), String>,
+    ) -> Result<Signed, String> {
+        if !matches!(journal.change()?, crate::Change::None) {
+            return Err("Alfred operation requires a committed journal".into());
         }
-        _ => return Err("Wrong installed peer for this Alfred operation".into()),
-    };
-    let response = sign(authority, &payload)?;
-    if !matches!(journal.change()?, crate::Change::None) {
-        save(journal)?;
-        journal.committed();
+        let (response, retire) = self.prepare(journal, authority, uid, peer, request, keys)?;
+        if !matches!(journal.change()?, crate::Change::None) {
+            save(journal)?;
+            journal.committed();
+        }
+        if retire {
+            keys.discard_link()?;
+        }
+        Ok(response)
     }
-    if retire {
-        keys.discard_link()?;
+
+    /// A service driving a direct channel uses the same serialized store
+    /// for the connection and app requests, including an offline Off.
+    pub fn request<F: FnMut(&mut Journal) -> Result<(), String>>(
+        &self,
+        store: &mut roster::enrollment::Store<F>,
+        authority: &Ed25519KeyPair,
+        uid: u32,
+        peer: Peer,
+        request: &Value,
+        keys: &impl KeyStore,
+    ) -> Result<Signed, String> {
+        let (response, retire) = store
+            .transaction(|journal| self.prepare(journal, authority, uid, peer, request, keys))?;
+        if retire {
+            keys.discard_link()?;
+        }
+        Ok(response)
     }
-    Ok(response)
 }
 
 fn verify_identity(
