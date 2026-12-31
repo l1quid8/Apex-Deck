@@ -255,11 +255,19 @@ pub(crate) struct RoomApprover<'a> {
 struct TurnApprover<'a> {
     inner: &'a dyn Approver,
     stop: &'a AtomicBool,
+    extra_stop: Option<&'a AtomicBool>,
 }
 
 impl TurnApprover<'_> {
+    fn is_stopped(&self) -> bool {
+        self.stop.load(Ordering::SeqCst)
+            || self
+                .extra_stop
+                .is_some_and(|flag| flag.load(Ordering::SeqCst))
+    }
+
     async fn active(&self) {
-        if self.stop.load(Ordering::SeqCst) {
+        if self.is_stopped() {
             futures::future::pending::<()>().await;
         }
     }
@@ -270,10 +278,10 @@ impl Approver for TurnApprover<'_> {
     fn read_only_review(&self) -> bool { self.inner.read_only_review() }
     fn stop_on_approval(&self) -> bool { self.inner.stop_on_approval() }
     fn print_scope(&self) -> Option<&crate::PrintScope> { self.inner.print_scope() }
-    fn stopped(&self) -> bool { self.stop.load(Ordering::SeqCst) || self.inner.stopped() }
+    fn stopped(&self) -> bool { self.is_stopped() || self.inner.stopped() }
 
     fn access_denied(&self, action: ProposedAction) {
-        if !self.stop.load(Ordering::SeqCst) {
+        if !self.is_stopped() {
             self.inner.access_denied(action);
         }
     }
@@ -1969,16 +1977,30 @@ impl Room {
         participant: &dyn Participant, request: TurnRequest,
         stop: Arc<AtomicBool>, progress: ProgressSink<'_>, approver: &dyn Approver,
     ) -> Result<Reply, ParticipantError> {
+        Self::interruptible_with(participant, request, stop, None, progress, approver).await
+    }
+
+    pub(crate) async fn interruptible_with(
+        participant: &dyn Participant, request: TurnRequest,
+        stop: Arc<AtomicBool>, extra_stop: Option<Arc<AtomicBool>>,
+        progress: ProgressSink<'_>, approver: &dyn Approver,
+    ) -> Result<Reply, ParticipantError> {
+        let is_stopped = || {
+            stop.load(Ordering::SeqCst)
+                || extra_stop
+                    .as_ref()
+                    .is_some_and(|flag| flag.load(Ordering::SeqCst))
+        };
         let partial = Mutex::new(String::new());
         let capture = |update: Progress<'_>| {
-            if stop.load(Ordering::SeqCst) { return; }
+            if is_stopped() { return; }
             if let Progress::Text(text) = update { partial.lock().unwrap().push_str(text); }
             progress(update);
         };
-        let guarded = TurnApprover { inner: approver, stop: &stop };
+        let guarded = TurnApprover { inner: approver, stop: &stop, extra_stop: extra_stop.as_deref() };
         let response = participant.respond_with_approvals(request, &capture, &guarded).fuse();
         let cancelled = async {
-            while !stop.load(Ordering::SeqCst) {
+            while !is_stopped() {
                 futures_timer::Delay::new(std::time::Duration::from_millis(25)).await;
             }
         }.fuse();
