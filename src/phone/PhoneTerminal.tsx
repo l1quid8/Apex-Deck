@@ -287,6 +287,7 @@ export function PhoneTerminal({ machineId, onMachineChange, hosts, cwdForMachine
   </>;
 
   return <>
+  {!hidden && notice && <button type="button" className="ph-term-notice" onClick={() => setNotice("")}>{notice} · dismiss</button>}
   <div className={view.kind === "terminal" ? "ph-term-root viewing" : "ph-term-root"} hidden={hidden} ref={termRoot}>
     {view.kind === "home" ? <>
       <p className="ph-intro"><i className={`ph-dot${machine?.online ? " on" : " off"}`} />{infos.length > 1
@@ -325,7 +326,6 @@ export function PhoneTerminal({ machineId, onMachineChange, hosts, cwdForMachine
         {terminal.state === "running" && machine?.online && <><div className="ph-term-keys">{[["Esc", "\x1b"], ["Tab", "\t"], [ctrl ? "Ctrl ✓" : "Ctrl", "ctrl"], ["←", "D"], ["↓", "B"], ["↑", "A"], ["→", "C"]].map(([label, data]) => <button key={label} type="button" className={data === "ctrl" && ctrl ? "active" : ""} onClick={() => data === "ctrl" ? setCtrl((value) => !value) : void sendText(["A", "B", "C", "D"].includes(data) ? arrowCode(data as "A" | "B" | "C" | "D", !!xterm.current?.modes.applicationCursorKeysMode) : data)}>{label}</button>)}</div><form className="ph-term-command" onSubmit={sendInput}><input value={input} onChange={(event) => setInput(event.target.value)} onBeforeInput={onBeforeInput} placeholder="Type a command…" enterKeyHint="send" autoCapitalize="off" autoCorrect="off" spellCheck={false} /><button type="submit" aria-label="Send">↵</button></form></>}
       </>}
     </>}
-    {notice && <button className="ph-term-notice" onClick={() => setNotice("")}>{notice} · dismiss</button>}
   </div>
   {sheetPortal && !hidden && sheet !== null ? createPortal(sheetContent, sheetPortal) : null}
   </>;

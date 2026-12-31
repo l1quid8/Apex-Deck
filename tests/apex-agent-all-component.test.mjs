@@ -1223,19 +1223,20 @@ test('Alfred composer mic dictates into the draft without shifting controls, com
     composer = row();
     assert.equal(find(composer, node => node.type === 'textarea').props.value, 'Check PR 121 now', 'late speech after manual edit cannot overwrite user text');
 
-    // Dictation errors render inline in .ph-dictate-error (not .apex-agent-error above the transcript) and can be dismissed.
+    // Dictation failures remain dismissible above the conversation, outside the composer.
     dictateBtn().props.onClick();
     await flush();
     rejectListen(new Error('Microphone permission is off.'));
     await flush();
     composer = row();
     assert.equal(find(lastTree, node => node.props?.className === 'apex-agent-error'), null, 'dictation errors do not inject .apex-agent-error under the Dot header');
-    const inlineError = find(composer, node => node.props?.className?.includes('ph-dictate-error'));
+    assert.equal(find(composer, node => node.props?.className?.includes('ph-dictate-error')), null);
+    const inlineError = find(lastTree, node => node.props?.className?.includes('ph-dictate-error'));
     assert.ok(inlineError);
     assert.match(textOf(inlineError), /Microphone permission is off\./);
     find(inlineError, node => node.props?.className === 'ph-dictate-error-dismiss').props.onClick();
     composer = row();
-    assert.equal(find(composer, node => node.props?.className?.includes('ph-dictate-error')), null);
+    assert.equal(find(lastTree, node => node.props?.className?.includes('ph-dictate-error')), null);
 
     // Sending while dictating sends the draft and prevents late speech from refilling the box.
     dictateBtn().props.onClick();

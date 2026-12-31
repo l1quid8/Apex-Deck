@@ -232,7 +232,6 @@ import {
 import { PhoneResets } from "./PhoneResets";
 import { AgentMenuUsage } from "./AgentMenuUsage";
 import { compactAgentSpeed, toggleAgentSpeed } from "./agentMenu";
-import { AutoResetNotices } from "../AutoResetNotices";
 import { resolveMessage, type MergedHit, type MessageTarget } from "../globalSearch";
 import { PhoneMore } from "./PhoneMore";
 import { PhoneUsage } from "./PhoneUsage";
@@ -4579,7 +4578,7 @@ export function PhoneApp() {
     }
     delivery.send(chatId, messageId).catch((error) => setNotice(words(error)));
   }
-  // Give feedback space in the active view so it never floats over messages or Send.
+  // Keep notices and Undo in the header area, above the content on every tab.
   const feedback = (
     <>
       {shareUndo && !shared && (
@@ -4640,6 +4639,7 @@ export function PhoneApp() {
             </span>
           </header>
         )}
+        {!inChat && feedback}
         {tab === "alfred" ? (
           <main className="ph-alfred" inert={covered}>
             {questionLink && !linkedWorkerHost && <div className="ph-question-route" role="status">
@@ -5263,7 +5263,6 @@ export function PhoneApp() {
             setTab("threads"); setOpenHost(host); setOpenId(room);
           }} />
         <ReviewAttentionWatch hosts={hosts.filter(host => linkOf(host.machine.id)?.status === "online")} workspaces={workspaces} onAttention={setReviewAttention} />
-        {!inChat && feedback}
         {!inChat && tab !== "review" && <nav className="ph-tabs" aria-label="Sections" inert={covered}>
           {([["alfred", "Alfred"], ["threads", "Threads"], ["more", "More"]] as const).map(([item, label]) => {
             const selected = item === "more" ? inMore : litTab === item;
@@ -5280,11 +5279,6 @@ export function PhoneApp() {
             );
           })}
         </nav>}
-        {!inChat && !notice && !projectUndo && !shareUndo && (
-          <div className="ph-auto-resets">
-            <AutoResetNotices card="ph-auto-reset" hosts={hosts.filter(host => linkOf(host.machine.id)?.status === "online").map(host => ({ id: host.machine.id, name: host.machine.name, backend: host.backend }))} />
-          </div>
-        )}
         {shared && (() => {
           // Keep Undo reachable while a different share is choosing its destination.
           const undo = shareUndo && (
@@ -5347,7 +5341,7 @@ export function PhoneApp() {
           );
         })()}
         {assistantWorkspace && assistantWorkspaceHost && (
-          <div className="apex-agent-backdrop"><ApexAgentSources
+          <div className="apex-agent-backdrop"><ApexAgentSources phone
             key={JSON.stringify([assistantWorkspace.id, workspaceHost(assistantWorkspace), assistantWorkspace.path])}
             workspace={assistantWorkspace}
             backend={assistantWorkspaceHost.backend}
@@ -6983,6 +6977,8 @@ function ThreadView(props: {
         </div>
       )}
       {props.feedback}
+      {props.imageNotice && <p role="status" className="ph-caption warn">{props.imageNotice}</p>}
+      {paused && <p className="ph-caption warn">{props.gate.reason}</p>}
       {/* Pinned for every model, folded to one line; a pin from a message jumps to it. */}
       {props.pins.length > 0 && (
         <details className="pins ph-pins" aria-label="Pinned for every model" inert={props.covered}>
@@ -7380,8 +7376,6 @@ function ThreadView(props: {
             {props.call?.(round.mic)}
             {round.send && <button type="submit" className="ph-send" aria-label={props.sending ? `Sending to ${props.machine}` : props.attaching ? "Attaching a file" : heldTarget ? `Hold for ${heldTarget} until resumed` : queueCopy?.sendLabel ?? `Send to ${props.machine}`} disabled={!props.gate.enabled || props.sending || props.attaching}><ArrowUp size={21} /></button>}
         </PhoneComposerRow>
-        {props.imageNotice && <p role="status" className="ph-caption warn">{props.imageNotice}</p>}
-        {paused && <p className="ph-caption warn">{props.gate.reason}</p>}
       </form>
       {props.runner && !props.runner.dismissed && props.runnerSheetOpen && (
         <RunnerSheet snapshot={props.runner} hostNowOffsetMs={props.runnerHostOffset} nameOf={(id) => person(id).display_name}

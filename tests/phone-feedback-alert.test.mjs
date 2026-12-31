@@ -44,7 +44,7 @@ test("feedback notice state uses a 15-30s default timeout and monotonic ids", ()
   assert.equal(expireFeedbackNotice(dismissed, afterClear.id), dismissed);
 });
 
-test("phone thread feedback alerts render below the agent picker and auto-dismiss by default", async () => {
+test("phone feedback stays near the header in threads and across tabs and auto-dismisses", async () => {
   const temp = fs.mkdtempSync(path.join(os.tmpdir(), "deck-phone-feedback-"));
   const html = `<div id="root"></div><script type="module">
     import React from 'react';
@@ -128,7 +128,8 @@ test("phone thread feedback alerts render below the agent picker and auto-dismis
         const frame = JSON.parse(line);
         const reply = (ok) => realSetTimeout(() => this.emit('message', { data: JSON.stringify({ id: frame.id, ok }) }), 0);
         switch (frame.cmd) {
-          case 'hello': reply({ protocol: 1, host_id: 'h', boot_id: 'b', last_seq: 0, resumed: false, max_frame_bytes: 8 * 1024 * 1024, capabilities: [] }); return;
+          case 'hello': reply({ protocol: 1, host_id: 'h', boot_id: 'b', last_seq: 0, resumed: false, max_frame_bytes: 8 * 1024 * 1024, capabilities: ['auto_resets_v1'] }); return;
+          case 'auto_resets_get': reply({ enabled: true, notice: true, leadSeconds: 600, results: [] }); return;
           case 'agents_list': reply([bot]); return;
           case 'session_load': reply(session); return;
           case 'library_list': case 'monitor_list': case 'agents_detect': case 'agent_models': case 'room_bot_models': case 'chat_list': case 'personal_list':
@@ -286,6 +287,20 @@ test("phone thread feedback alerts render below the agent picker and auto-dismis
           await wait('!document.querySelector(".ph-feedback")', 'manual dismiss hides feedback');
           assert.equal((await run('window.__noticeTimers.active()')).length, 0, 'manual dismiss cancels pending timer');
 
+          // Carry a live warning out of a chat. No tab should put it beside the bottom navigation.
+          await run('window.__emitRoomEvent({ type: "journal_warning", error: "Storage full" })');
+          await checkBelowCrew('Storage full');
+          await run('document.querySelector(".ph-nav-back").click()');
+          await wait('!!document.querySelector(".ph-tabs")', 'thread list');
+          for (const tab of ['Threads', 'More', 'Settings']) {
+            await run('document.querySelector("button[aria-label=' + tab + ']").click()');
+            await wait('document.querySelector(".ph-head h1, .ph-content > h2")?.textContent === "' + tab + '"', 'open ' + tab);
+            assert.ok(await run('!!document.querySelector(".ph-head + .ph-feedback")'), 'header feedback on ' + tab);
+            assert.ok(await run('document.querySelector(".ph-feedback").getBoundingClientRect().bottom <= document.querySelector(".ph-content").getBoundingClientRect().top'), 'feedback above ' + tab);
+          }
+          await run('window.__noticeTimers.fireLatest()');
+          await wait('!document.querySelector(".ph-feedback")', 'warning cleared');
+          assert.equal(await run('!!document.querySelector(".ph-auto-resets, .auto-reset-notice")'), false);
           win.destroy();
           app.exit(0);
         } catch (error) {

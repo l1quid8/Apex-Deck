@@ -137,8 +137,10 @@ export function AlfredWorkerReply({ host, target, onClose }: { onClose: Close; h
       if (current === version.current) reportError(error, "Unable to send your answer.");
     } finally { pending.current = null; setSending(false); }
   };
-  return <div className="ph-composer apex-agent-all-composer">
-    {problem && <p role="alert">{problem}</p>}
-    <WorkerReply key={prompt.key} prompt={prompt} sending={sending} answer={answer} close={onClose} />
-  </div>;
+  return <>
+    {problem && <div className="ph-question-route" role="alert">{problem}</div>}
+    <div className="ph-composer apex-agent-all-composer">
+      <WorkerReply key={prompt.key} prompt={prompt} sending={sending} answer={answer} close={onClose} />
+    </div>
+  </>;
 }
