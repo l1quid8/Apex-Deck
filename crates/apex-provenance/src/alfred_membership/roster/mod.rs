@@ -16,6 +16,7 @@ mod changes;
 pub mod enrollment;
 mod link;
 mod sync;
+pub mod work;
 pub use changes::{Applied, Commit, Join, Removal, Target, Withdrawal};
 pub use link::{Challenge, Link, PendingLink, Response};
 pub use sync::{Receipt, Renewal};

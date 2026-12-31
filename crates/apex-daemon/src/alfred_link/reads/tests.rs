@@ -8,8 +8,15 @@ use apex_provenance::{
 };
 use iroh::{endpoint::presets, Endpoint, EndpointAddr, RelayMode};
 
+mod archive;
+
 async fn endpoint() -> Endpoint {
+    endpoint_with(iroh::endpoint::QuicTransportConfig::default()).await
+}
+
+async fn endpoint_with(config: iroh::endpoint::QuicTransportConfig) -> Endpoint {
     Endpoint::builder(presets::Minimal)
+        .transport_config(config)
         .relay_mode(RelayMode::Disabled)
         .alpns(vec![ALPN.to_vec(), crate::remote::ALPN.to_vec()])
         .clear_ip_transports()
@@ -176,6 +183,7 @@ async fn local_off_blocks_the_next_item_of_each_kind_before_any_network_sync() {
     let mut gates = vec![];
     for item in [
         Item::Chat("message"),
+        Item::Memory("memory"),
         Item::LiveText("chunk"),
         Item::RequestAlert { request_id: "r1" },
     ] {

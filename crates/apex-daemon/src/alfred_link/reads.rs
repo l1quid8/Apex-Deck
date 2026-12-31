@@ -9,6 +9,9 @@ use apex_provenance::alfred_membership::roster::{
 };
 use iroh::endpoint::Connection;
 
+mod delivery;
+pub use delivery::Home;
+
 pub const ALPN: &[u8] = b"apex-deck/alfred-read/1";
 const LABEL: &[u8] = b"EXPORTER-apex-deck-alfred-read-v1";
 const MAX_PROOF_BYTES: usize = 8 * 1024;
@@ -63,6 +66,7 @@ impl Pending {
 #[derive(Clone, Copy)]
 pub enum Item<'a> {
     Chat(&'a str),
+    Memory(&'a str),
     LiveText(&'a str),
     RequestAlert { request_id: &'a str },
 }
@@ -82,16 +86,26 @@ impl Gate {
         item: Item<'a>,
         send: impl FnOnce(&Connection, Item<'a>) -> Result<(), String>,
     ) -> Result<(), String> {
-        let mut session = self.session.take().ok_or("Closed Alfred read gate")?;
         let read = match item {
             Item::Chat(_) => Read::Chat,
+            Item::Memory(_) => Read::Memory,
             Item::LiveText(_) => Read::LiveText,
             Item::RequestAlert { .. } => Read::Request,
         };
+        self.checked(roster, read, |connection| send(connection, item))
+    }
+
+    fn checked(
+        &mut self,
+        roster: &mut Replica<'_>,
+        read: Read,
+        send: impl FnOnce(&Connection) -> Result<(), String>,
+    ) -> Result<(), String> {
+        let mut session = self.session.take().ok_or("Closed Alfred read gate")?;
         // check_read revalidates the original agreement, current revision,
         // outstanding removals, local Off and the original renewal deadline.
         roster.check_read(&mut session, evidence(&self.connection)?, read, now_ms())?;
-        send(&self.connection, item)?;
+        send(&self.connection)?;
         self.session = Some(session);
         Ok(())
     }

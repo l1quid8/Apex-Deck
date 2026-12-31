@@ -109,6 +109,15 @@ impl PendingRead {
 pub struct ReadSession(Option<Guard>);
 
 impl Replica<'_> {
+    /// The only archive this replica may serve. This identifies the scope,
+    /// never authorizes reading it. Check the live session per item as well.
+    pub fn read_home(&self) -> Result<([u8; 16], [u8; 32]), String> {
+        if self.site != Site::Home {
+            return Err("Only the Alfred home serves shared history".into());
+        }
+        Ok((self.roots.alfred, self.roots.home))
+    }
+
     fn reader_key(&self, endpoint: Key) -> Result<Key, String> {
         if endpoint == self.roots.phone_endpoint {
             return Ok(self.roots.phone);

@@ -1,0 +1,166 @@
+//! A locally selected archive page on one server-initiated stream. The reader
+//! answers the length-prefixed challenge with exactly one JSON proof and FIN.
+//! Only quoted history and memory lines follow. A reset discards the page.
+use super::{Connection, Gate, Item, Pending, Read, Replica, MAX_PROOF_BYTES};
+use crate::alfred_link::WAIT;
+use apex_host::{
+    one_alfred::handoff::{page, History},
+    Host,
+};
+use apex_provenance::{
+    alfred_membership::roster::{enrollment::Store, Roots, Site},
+    Journal,
+};
+use iroh::endpoint::SendStream;
+use std::{
+    future::poll_fn,
+    pin::Pin,
+    task::{Context, Poll},
+};
+use tokio::{sync::Mutex, time::timeout};
+
+/// All four values come from the installed home, never the reader.
+pub struct Home<'a, F> {
+    pub store: &'a Mutex<Store<F>>,
+    pub uid: u32,
+    pub folder: &'a str,
+    pub roots: Roots,
+}
+
+// A plain SendStream implicitly finishes on drop, even after a partial
+// write. Cancel the stream on timeout, revocation or task cancellation.
+struct Output {
+    stream: SendStream,
+    acknowledged: bool,
+}
+
+impl Drop for Output {
+    fn drop(&mut self) {
+        if !self.acknowledged {
+            let _ = self.stream.reset(1u32.into());
+        }
+    }
+}
+
+impl<F: FnMut(&mut Journal) -> Result<(), String>> Home<'_, F> {
+    // Never wait for the journal while holding Host's privacy guard. On a
+    // concurrent edit fail closed and require a new exchange.
+    fn access<T>(
+        &self,
+        check: impl FnOnce(&mut Replica<'_>) -> Result<T, String>,
+    ) -> Result<T, String> {
+        self.store
+            .try_lock()
+            .map_err(|_| "Alfred membership is busy")?
+            .with_replica(self.uid, self.folder, self.roots, Site::Home, check)
+    }
+
+    async fn prove(&self, connection: Connection) -> Result<(Gate, Output), String> {
+        let pending = self.access(|roster| Pending::start(connection, roster))?;
+        let challenge = serde_json::to_vec(pending.challenge()).map_err(|_| "Invalid challenge")?;
+        if challenge.len() > MAX_PROOF_BYTES {
+            return Err("Oversized Alfred challenge".into());
+        }
+        let (stream, mut input) = pending
+            .connection
+            .open_bi()
+            .await
+            .map_err(|_| "Alfred read connection ended")?;
+        let mut output = Output {
+            stream,
+            acknowledged: false,
+        };
+        let mut packet = (challenge.len() as u32).to_be_bytes().to_vec();
+        packet.extend(challenge);
+        output
+            .stream
+            .write_all(&packet)
+            .await
+            .map_err(|_| "Alfred challenge failed")?;
+        let proof = input
+            .read_to_end(MAX_PROOF_BYTES)
+            .await
+            .map_err(|_| "Invalid Alfred proof stream")?;
+        let gate = self.access(|roster| pending.finish(roster, &proof))?;
+        Ok((gate, output))
+    }
+
+    /// No remote request chooses an assistant, a page range or a data class.
+    /// Success counts transport-acknowledged rows, not user interaction.
+    pub async fn deliver(
+        &self,
+        connection: Connection,
+        host: &Host,
+        id: &str,
+        from: usize,
+        size: usize,
+    ) -> Result<usize, String> {
+        let (mut gate, mut output) = timeout(WAIT, self.prove(connection))
+            .await
+            .map_err(|_| "Alfred read proof timed out")??;
+        let history = page(host, id, from, size, |alfred, home| {
+            self.access(|roster| {
+                if roster.read_home()? != (alfred, home) {
+                    return Err("Wrong Alfred history for this home".into());
+                }
+                gate.checked(roster, Read::Chat, |_| Ok(()))?;
+                gate.checked(roster, Read::Memory, |_| Ok(()))
+            })
+        })?;
+
+        for row in history.quotes.iter().chain(&history.memories) {
+            let item = match row {
+                History::Quote { text, .. } | History::SavedReply { text, .. } => Item::Chat(text),
+                History::Memory { text, .. } => Item::Memory(text),
+                _ => return Err("Unexpected Alfred history row".into()),
+            };
+            let mut frame = serde_json::to_vec(row).map_err(|_| "Invalid Alfred history")?;
+            frame.push(b'\n');
+            // One synchronous transport poll under both guards. Pending
+            // installs only a waker. Every wake and every short write must
+            // reacquire both guards before handing any further bytes to QUIC.
+            let mut write = |cx: &mut Context<'_>, bytes: &[u8]| {
+                let mut progress = Poll::Pending;
+                history.with_current(host, id, || {
+                    self.access(|roster| {
+                        gate.dispatch(roster, item, |_, _| {
+                            progress = match Pin::new(&mut output.stream).poll_write(cx, bytes) {
+                                Poll::Ready(Err(_) | Ok(0)) => {
+                                    return Err("Alfred write failed".into())
+                                }
+                                Poll::Ready(Ok(n)) => Poll::Ready(n),
+                                Poll::Pending => Poll::Pending,
+                            };
+                            Ok(())
+                        })
+                    })
+                })?;
+                progress.map(Ok::<_, String>)
+            };
+            timeout(WAIT, async {
+                let mut remaining = frame.as_slice();
+                while !remaining.is_empty() {
+                    let n = poll_fn(|cx| write(cx, remaining)).await?;
+                    remaining = &remaining[n..];
+                }
+                Ok::<_, String>(())
+            })
+            .await
+            .map_err(|_| "Alfred history write timed out")??;
+        }
+        output
+            .stream
+            .finish()
+            .map_err(|_| "Alfred history closed")?;
+        if timeout(WAIT, output.stream.stopped())
+            .await
+            .map_err(|_| "Alfred history acknowledgement timed out")?
+            .map_err(|_| "Alfred history disconnected")?
+            .is_some()
+        {
+            return Err("Alfred history stopped by reader".into());
+        }
+        output.acknowledged = true;
+        Ok(history.quotes.len() + history.memories.len())
+    }
+}

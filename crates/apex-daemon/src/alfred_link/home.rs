@@ -1,13 +1,17 @@
 //! One-time adoption of a headless home. The verified SSH channel supplies
 //! the host fingerprint and session binding. They are not Deck wire fields.
 //! Opening a shell, pairing a phone, or knowing a host name cannot call this
-//! module. The native sign-in adapter and production activation remain gated.
+//! module. Only a dedicated native SSH exec stream may carry this protocol.
+//! The production daemon has no registered SSH command or network route.
 use crate::{
     devices::{now_ms, Devices},
     files,
 };
 use apex_provenance::{alfred_membership::roster::Roots, verify, Signed, DOMAIN};
-use base64::{engine::general_purpose::STANDARD, Engine};
+use base64::{
+    engine::general_purpose::{STANDARD, STANDARD_NO_PAD},
+    Engine,
+};
 use iroh::SecretKey;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -23,16 +27,18 @@ const TTL: u64 = 10 * 60 * 1000;
 const LIMIT: usize = 16 * 1024;
 type Key = [u8; 32];
 
+pub mod ssh;
+
 /// Native-only values from a completed SSH sign-in. Never accept the observed
 /// fingerprint or channel binding from the advertised machine or a web page.
-pub struct Login {
+struct Login {
     fingerprint: Key,
     binding: Key,
     started: Instant,
 }
 
 impl Login {
-    pub fn checked(pinned: Key, authenticated: Key, binding: Key) -> Result<Self, String> {
+    fn checked(pinned: Key, authenticated: Key, binding: Key) -> Result<Self, String> {
         if pinned == [0; 32] || pinned != authenticated || binding == [0; 32] {
             return Err("The verified server sign-in does not match this machine".into());
         }
@@ -148,15 +154,23 @@ fn check(key: &Key, signed: &Signed, expected: Value) -> Result<(), String> {
 
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct Challenge {
+struct Challenge {
     body: Body,
     proof: Signed,
 }
 
 impl Challenge {
     fn decision(&self, roots: Roots) -> Value {
+        // The phone builds these words independently from the checked pins.
+        // The signature covers the exact title, summary and affirmative action.
+        let summary = format!(
+            "Make this server Alfred's home. Your shared chat and memory will be stored here.\n\nSSH key SHA256:{}\nDeck ID {}",
+            STANDARD_NO_PAD.encode(self.body.fingerprint),
+            STANDARD_NO_PAD.encode(roots.home)
+        );
         json!({"domain":DOMAIN,"kind":"alfred.home.trust.v1","action":"trust-as-home",
-            "roots":roots,"check":self.body})
+            "roots":roots,"check":self.body,"title":"Trust this machine?",
+            "summary":summary,"button":"Trust"})
     }
 
     /// Called only inside trusted phone code. This is the exact intent to
@@ -175,7 +189,7 @@ impl Challenge {
     }
 }
 
-pub struct Pending<'a> {
+struct Pending<'a> {
     login: &'a Login,
     devices: &'a Devices,
     endpoint: &'a SecretKey,
@@ -306,7 +320,7 @@ fn receipt(
 
 /// Recovery uses independently pinned roots. A local file cannot appoint a
 /// different phone. This receipt proves adoption only, never access or work.
-pub fn recover(
+fn recover(
     devices: &Devices,
     endpoint: &SecretKey,
     roots: Roots,

@@ -3,8 +3,8 @@
 //! must hold the verified membership and transport throughout each step.
 use crate::{
     authority_file::VersionedDocument,
-    personal::{now, EventSource, EventState, PersonalAssistant},
-    personal_worker::endpoint,
+    personal::{now, EventSource, EventState, PersonalAssistant, PersonalEvent},
+    personal_worker::{endpoint, reply_details::is_voice_request},
     Host,
 };
 use serde::{Deserialize, Serialize};
@@ -13,31 +13,37 @@ use std::collections::{BTreeMap, BTreeSet};
 
 const SOURCE: &str = "alfredHandoffV1";
 const IMPORTS: &str = "alfredHistoryV1";
+const INBOX: &str = "alfredInboxV1";
 const DRAIN: u64 = 120_000;
 const MAX_BYTES: usize = 8 * 1024 * 1024;
 const HISTORY: &str = "alfred-history-v1.json";
 type Key = [u8; 32];
 
-/// The persisted route is private. The native caller supplies pins and the
-/// independently verified home model. Neither comes from the snapshot.
+mod exchange;
+use exchange::Cursor;
+pub use exchange::{Channel, Side};
+
+/// Native code must establish these pins independently of any received copy.
 #[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Route {
-    alfred: [u8; 16],
-    source: Key,
-    home: Key,
-    source_id: String,
-    home_id: String,
+pub struct Route {
+    pub alfred: [u8; 16],
+    pub agreement: [u8; 16],
+    pub source: Key,
+    pub home: Key,
+    pub source_id: String,
+    pub home_id: String,
+    pub model: String,
 }
 
 pub struct Handoff {
     pins: Route,
-    model: String,
 }
 
 impl Handoff {
     pub fn new(
         alfred: [u8; 16],
+        agreement: [u8; 16],
         source: Key,
         home: Key,
         source_id: String,
@@ -45,25 +51,28 @@ impl Handoff {
         model: String,
     ) -> Result<Self, String> {
         if model.trim().is_empty()
+            || model.len() > 256
             || alfred == [0; 16]
+            || agreement == [0; 16]
             || source == home
             || source == [0; 32]
             || home == [0; 32]
             || [&source_id, &home_id]
                 .iter()
-                .any(|id| id.is_empty() || id.len() > 256)
+                .any(|id| id.trim().is_empty() || id.len() > 256)
         {
             return Err("Invalid Alfred handoff identities".into());
         }
         Ok(Self {
             pins: Route {
                 alfred,
+                agreement,
                 source,
                 home,
                 source_id,
                 home_id,
+                model,
             },
-            model,
         })
     }
 }
@@ -74,6 +83,7 @@ struct Manifest {
     route: Route,
     turn: u64,
     revision: u64,
+    through_event: u64,
     count: usize,
     allowed: Vec<String>,
     digest: Key,
@@ -82,9 +92,17 @@ struct Manifest {
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 enum State {
-    Leaving { route: Route, turn: u64, until: u64 },
+    Leaving {
+        route: Route,
+        turn: u64,
+        until: u64,
+    },
     Sealed(Manifest),
-    Joined(Manifest),
+    Joined {
+        manifest: Manifest,
+        delivered: Option<Cursor>,
+        pending: Option<Cursor>,
+    },
 }
 
 fn state(a: &PersonalAssistant) -> Result<Option<State>, String> {
@@ -121,6 +139,7 @@ pub(crate) fn client_extra(a: &PersonalAssistant) -> serde_json::Map<String, ser
     let mut extra = a.extra.clone();
     extra.remove(SOURCE);
     extra.remove(IMPORTS);
+    extra.remove(INBOX);
     extra
 }
 
@@ -170,6 +189,8 @@ fn fingerprint(manifest: &Manifest, rows: &[History]) -> Result<Key, String> {
         &manifest.route,
         manifest.turn,
         manifest.revision,
+        manifest.through_event,
+        manifest.count,
         &manifest.allowed,
         rows,
     ))
@@ -185,6 +206,43 @@ fn check_source(a: &PersonalAssistant) -> Result<(), String> {
         return Err("Archived and local-only assistants stay on this computer".into());
     }
     Ok(())
+}
+
+/// Local jobs may only use a route whose exact home receipt committed here.
+pub(crate) fn joined_route(a: &PersonalAssistant) -> Result<Route, String> {
+    check_source(a)?;
+    match state(a)? {
+        Some(State::Joined { manifest, .. })
+            if manifest.route.source_id == a.id
+                && manifest.allowed == a.privacy.allowed_endpoints =>
+        {
+            Ok(manifest.route)
+        }
+        _ => Err("Alfred has no current joined route".into()),
+    }
+}
+
+// A restart can leave an attempted event in Received. Only untouched, plain
+// chat is eligible. Calls, SMS and answers bound to a draft stay local.
+fn untouched(a: &PersonalAssistant, e: &PersonalEvent) -> bool {
+    e.state == EventState::Received
+        && e.attempts == 0
+        && !e.admin_started
+        && !e.computer_started
+        && !e.spend_approved
+        && e.saved_reply.is_none()
+        && e.error.is_none()
+        && !is_voice_request(&e.request_id)
+        && !e.request_id.starts_with("sendblue:")
+        && !e.request_id.starts_with("internal:")
+        && matches!(
+            e.source,
+            EventSource::Human {
+                view_context: None,
+                ..
+            }
+        )
+        && !crate::personal::controls::draft::bound(a, e)
 }
 
 fn capture(a: &PersonalAssistant, route: &Route, turn: u64, at: u64) -> Result<Snapshot, String> {
@@ -212,7 +270,7 @@ fn capture(a: &PersonalAssistant, route: &Route, turn: u64, at: u64) -> Result<S
         });
     }
     for e in &a.events {
-        let EventSource::Human { text, view_context } = &e.source else {
+        let EventSource::Human { text, .. } = &e.source else {
             continue;
         };
         if !matches!(
@@ -229,12 +287,7 @@ fn capture(a: &PersonalAssistant, route: &Route, turn: u64, at: u64) -> Result<S
                 at,
                 text: saved.reply.clone(),
             }
-        } else if e.admin_started
-            || e.computer_started
-            || e.state == EventState::Held
-            || view_context.is_some()
-            || e.spend_approved
-        {
+        } else if !untouched(a, e) {
             History::Interrupted { id, at }
         } else {
             History::Waiting {
@@ -249,6 +302,7 @@ fn capture(a: &PersonalAssistant, route: &Route, turn: u64, at: u64) -> Result<S
         route: route.clone(),
         turn,
         revision: a.revision,
+        through_event: a.counters.event,
         count: rows.len(),
         allowed,
         digest: [0; 32],
@@ -351,23 +405,20 @@ pub(crate) fn check_privacy(a: &PersonalAssistant) -> Result<(), String> {
     Ok(())
 }
 
-/// The home creates this value only after its index commits. The eventual
-/// transport adapter must authenticate the home and the exact final manifest.
-pub struct Done(Manifest);
-
-/// Opaque until a native transport verifies both the peer and the digest.
-/// Decoding a stored snapshot alone cannot authorize an installation.
-pub struct Transfer(Snapshot);
-
 impl Handoff {
     /// Commit the fence before taking the final snapshot. Idempotent after
     /// lost success. Normal local schedules and controls are not paused.
-    pub fn leave(&self, source: &Host) -> Result<u64, String> {
+    fn leave(&self, source: &Host) -> Result<u64, String> {
         source.change_assistant(&self.pins.source_id, |a| {
             check_source(a)?;
-            intersection(&a.privacy.allowed_endpoints, &[], &self.model)?;
+            intersection(&a.privacy.allowed_endpoints, &[], &self.pins.model)?;
             match state(a)? {
                 Some(State::Leaving { route, turn, .. }) if route == self.pins => return Ok(turn),
+                Some(State::Sealed(m) | State::Joined { manifest: m, .. })
+                    if m.route == self.pins && m.allowed == a.privacy.allowed_endpoints =>
+                {
+                    return Ok(m.turn)
+                }
                 None if imports(a)?.is_empty() => (),
                 _ => return Err("This assistant already has a home".into()),
             }
@@ -386,10 +437,10 @@ impl Handoff {
 
     /// Drain writers, then freeze the exact copy so messages received while
     /// disconnected stay in the local queue instead of changing the final hash.
-    pub fn seal(&self, source: &Host, turn: u64, call_active: bool) -> Result<Transfer, String> {
+    fn seal(&self, source: &Host, turn: u64, call_active: bool) -> Result<Snapshot, String> {
         source.change_assistant(&self.pins.source_id, |a| {
             check_source(a)?;
-            intersection(&a.privacy.allowed_endpoints, &[], &self.model)?;
+            intersection(&a.privacy.allowed_endpoints, &[], &self.pins.model)?;
             let at = now();
             let until = match state(a)? {
                 Some(State::Leaving {
@@ -403,7 +454,7 @@ impl Handoff {
                     if a.privacy.allowed_endpoints != original.manifest.allowed {
                         return Err("Alfred privacy changed after the final copy".into());
                     }
-                    return Ok(Transfer(original.clone()));
+                    return Ok(original.clone());
                 }
                 _ => return Err("Stale Alfred handoff".into()),
             };
@@ -422,12 +473,11 @@ impl Handoff {
             let copy = capture(a, &self.pins, turn, at)?;
             Archive::stage(source, &copy)?;
             save(a, State::Sealed(copy.manifest.clone()))?;
-            Ok(Transfer(copy))
+            Ok(copy)
         })
     }
 
-    pub fn install(&self, home: &Host, transfer: &Transfer) -> Result<Done, String> {
-        let copy = &transfer.0;
+    fn install(&self, home: &Host, copy: &Snapshot) -> Result<(), String> {
         let m = &copy.manifest;
         if m.route != self.pins
             || m.turn == 0
@@ -438,25 +488,14 @@ impl Handoff {
             return Err("Wrong or incomplete Alfred handoff".into());
         }
         home.change_assistant(&self.pins.home_id, |a| {
-            check_source(a)?;
-            intersection(&a.privacy.allowed_endpoints, &[], &self.model)?;
-            if quiet(a) {
-                return Err("Alfred is moving".into());
-            }
-            let mut index = imports(a)?;
-            if index.iter().any(|previous| {
-                previous.route.alfred != self.pins.alfred
-                    || previous.route.home != self.pins.home
-                    || (previous.route.source == self.pins.source && previous != m)
-            }) {
+            let mut index = self.home_index(a)?;
+            if index
+                .iter()
+                .any(|previous| previous.route.source == self.pins.source && previous != m)
+            {
                 return Err("Conflicting Alfred history".into());
             }
-            let model = endpoint(a.profile.as_ref().ok_or("Alfred needs a home model")?);
-            if !model.eq_ignore_ascii_case(&self.model) {
-                return Err("The verified home model changed".into());
-            }
-            let allowed =
-                intersection(&a.privacy.allowed_endpoints, &copy.manifest.allowed, &model)?;
+            let allowed = intersection(&a.privacy.allowed_endpoints, &m.allowed, &self.pins.model)?;
             Archive::stage(home, copy)?;
             if !index.contains(m) {
                 index.push(m.clone());
@@ -466,17 +505,26 @@ impl Handoff {
                 );
             }
             a.privacy.allowed_endpoints = allowed;
-            Ok(Done(m.clone()))
+            Ok(())
         })
     }
 
-    pub fn joined(&self, source: &Host, done: &Done) -> Result<(), String> {
-        source.change_assistant(&self.pins.source_id, |a| match state(a)? {
-            Some(State::Sealed(m) | State::Joined(m)) if m == done.0 && m.route == self.pins => {
-                save(a, State::Joined(m))
-            }
-            _ => Err("Alfred home receipt is for a different handoff".into()),
-        })
+    fn home_index(&self, a: &PersonalAssistant) -> Result<Vec<Manifest>, String> {
+        check_source(a)?;
+        intersection(&a.privacy.allowed_endpoints, &[], &self.pins.model)?;
+        let model = endpoint(a.profile.as_ref().ok_or("Alfred needs a home model")?);
+        if quiet(a) || !model.eq_ignore_ascii_case(&self.pins.model) {
+            return Err("The verified Alfred home changed".into());
+        }
+        let index = imports(a)?;
+        if index.iter().any(|m| {
+            m.route.alfred != self.pins.alfred
+                || m.route.home != self.pins.home
+                || m.route.home_id != a.id
+        }) {
+            return Err("Conflicting Alfred history".into());
+        }
+        Ok(index)
     }
 }
 
@@ -500,6 +548,41 @@ fn intersection(first: &[String], second: &[String], model: &str) -> Result<Vec<
 pub struct Page {
     pub quotes: Vec<History>,
     pub memories: Vec<History>,
+    revision: u64,
+    id: String,
+    folder: std::path::PathBuf,
+}
+
+impl Page {
+    /// Recheck before each non-blocking write. The caller also checks the
+    /// current reader and connection, and must not re-enter the Host in send.
+    pub fn with_current<T>(
+        &self,
+        home: &Host,
+        id: &str,
+        send: impl FnOnce() -> Result<T, String>,
+    ) -> Result<T, String> {
+        let _guard = crate::personal::authority_guard(home.store().folder());
+        let doc = home.store().personal()?.ok_or("Missing Alfred")?;
+        let a = doc
+            .assistants
+            .iter()
+            .find(|a| a.id == id)
+            .ok_or("Missing Alfred")?;
+        check_source(a)?;
+        check_privacy(a)?;
+        if self.folder != home.store().folder()
+            || self.id != id
+            || a.revision != self.revision
+            || quiet(a)
+            || self.memories.iter().any(
+                |r| matches!(r, History::Memory { expires: Some(limit), .. } if now() >= *limit),
+            )
+        {
+            return Err("Stale Alfred history page".into());
+        }
+        send()
+    }
 }
 
 pub fn page(
@@ -507,7 +590,7 @@ pub fn page(
     id: &str,
     from: usize,
     size: usize,
-    authorize: impl FnOnce() -> Result<(), String>,
+    authorize: impl FnOnce([u8; 16], Key) -> Result<(), String>,
 ) -> Result<Page, String> {
     if !(1..=100).contains(&size) {
         return Err("Invalid history page size".into());
@@ -520,6 +603,7 @@ pub fn page(
         .find(|a| a.id == id)
         .ok_or("Missing Alfred")?;
     check_source(a)?;
+    check_privacy(a)?;
     if quiet(a) {
         return Err("Alfred is moving".into());
     }
@@ -528,11 +612,14 @@ pub fn page(
     let at = now();
     let mut quotes = Vec::new();
     let mut memories = BTreeMap::new();
-    for m in imports(a)? {
-        if m.route.home_id != id {
+    let index = imports(a)?;
+    let scope = &index.first().ok_or("Missing Alfred history")?.route;
+    let waiting = exchange::quotes(a, &index)?;
+    for m in &index {
+        if m.route.home_id != id || m.route.alfred != scope.alfred || m.route.home != scope.home {
             return Err("Mismatched history index".into());
         }
-        let copy = archive.load(&m)?;
+        let copy = archive.load(m)?;
         intersection(&a.privacy.allowed_endpoints, &copy.manifest.allowed, &model)?;
         for row in &copy.rows {
             match row {
@@ -555,6 +642,11 @@ pub fn page(
             }
         }
     }
+    for row in &waiting {
+        if let History::Quote { id, at, .. } = row {
+            quotes.push((*at, id, row));
+        }
+    }
     quotes.sort_by_key(|(at, id, _)| (*at, *id));
     let mut memories = memories.into_values().collect::<Vec<_>>();
     memories.sort_by_key(|(at, id, _)| (std::cmp::Reverse(*at), *id));
@@ -570,8 +662,14 @@ pub fn page(
         .take(size)
         .map(|(_, _, row)| row.clone())
         .collect();
-    authorize()?;
-    Ok(Page { quotes, memories })
+    authorize(scope.alfred, scope.home)?;
+    Ok(Page {
+        quotes,
+        memories,
+        id: id.into(),
+        revision: a.revision,
+        folder: home.store().folder().to_owned(),
+    })
 }
 
 #[cfg(test)]

@@ -1,12 +1,14 @@
-//! Staged One Alfred routing and target receipts. No worker or command entry
-//! point. The native caller owns the trusted machine inventory, policy lock,
-//! clock and durable storage. Never deserialize those inputs from a proposal.
+//! Staged One Alfred routing and target receipts. Only the native status
+//! adapter can dispatch a read. There is no command or network entry point.
+use apex_provenance::alfred_membership::roster::work::Scope;
 use apex_provenance::{verify, Signed, DOMAIN};
 use ring::rand::{SecureRandom, SystemRandom};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
+
+mod status;
 
 type Id = [u8; 16];
 type Key = [u8; 32];
@@ -40,6 +42,7 @@ pub(super) enum Platform {
 
 /// Only current members are candidates. An index hit is a routing hint and
 /// conveys no permission to use the named resource.
+#[derive(Clone)]
 pub(super) struct Machine {
     pub id: Key,
     pub awake: bool,
@@ -108,17 +111,6 @@ pub(super) fn route(machines: &[Machine], home: Key, needs: &Needs, asked: u64, 
     }
 }
 
-/// A new agreement gets its own store. The home cannot reset this store by
-/// restoring its own queue or resending an earlier proposal.
-#[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub(super) struct Scope {
-    pub alfred: Id,
-    pub home: Key,
-    pub machine: Key,
-    pub agreement: Id,
-}
-
 #[derive(Clone, Copy, Serialize)]
 pub(super) struct Job {
     id: Id,
@@ -126,7 +118,7 @@ pub(super) struct Job {
     pub asked: u64,
     /// Fingerprint of the exact action including all parameters.
     pub operation: Key,
-    /// Locally verified single-use authorization for this step.
+    /// Single-use ID. It never substitutes for the target's own authorization.
     pub authorization: Id,
 }
 
@@ -190,7 +182,7 @@ pub(super) enum Phase {
     Finished(Outcome),
 }
 
-#[derive(Clone, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Row {
     ticket: Ticket,
@@ -214,20 +206,21 @@ impl Row {
     }
 }
 
-#[derive(Clone, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Book {
     version: u8,
     scope: Scope,
+    #[serde(default)]
+    boot: Id,
     off: bool,
     rows: Vec<Row>,
 }
 
 /// One serialized owner per target. A failed save may already have reached
 /// disk, so it permanently disables this instance, including result delivery.
-pub(super) struct Target<F> {
+struct Target<F> {
     book: Book,
-    boot: Id,
     save: F,
     uncertain: bool,
 }
@@ -243,6 +236,7 @@ impl<F: FnMut(&[u8]) -> Result<(), String>> Target<F> {
             None => Book {
                 version: 1,
                 scope,
+                boot: [0; 16],
                 off: false,
                 rows: vec![],
             },
@@ -272,9 +266,9 @@ impl<F: FnMut(&[u8]) -> Result<(), String>> Target<F> {
             };
             changed = true;
         }
+        book.boot = random_id()?;
         let mut target = Self {
             book,
-            boot: random_id()?,
             save,
             uncertain: false,
         };
@@ -361,7 +355,9 @@ impl<F: FnMut(&[u8]) -> Result<(), String>> Target<F> {
         if self.book.rows[self.index(ticket)?].phase != Phase::Held {
             return Err("Alfred job is not held".into());
         }
-        Ok(json!({"domain":DOMAIN,"kind":"alfred.still-wanted.v1","boot":self.boot,"job":ticket}))
+        Ok(
+            json!({"domain":DOMAIN,"kind":"alfred.still-wanted.v1","boot":self.book.boot,"job":ticket}),
+        )
     }
 
     pub fn resume(&mut self, ticket: Ticket, proof: &Signed) -> Result<(), String> {

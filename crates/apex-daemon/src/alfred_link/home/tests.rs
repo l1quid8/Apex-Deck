@@ -10,7 +10,7 @@ fn trust(path: &Path, epoch: &str) {
     files::write_private(&path.join(trust_host::FILE), &record.to_string()).unwrap();
 }
 
-fn server() -> (Folder, Devices, SecretKey) {
+pub(super) fn server() -> (Folder, Devices, SecretKey) {
     let folder = folder();
     trust(&folder.0, "first");
     let devices = Devices::open(&folder.0);
@@ -18,7 +18,7 @@ fn server() -> (Folder, Devices, SecretKey) {
     (folder, devices, SecretKey::generate())
 }
 
-fn roots(endpoint: &SecretKey, phone: Key) -> Roots {
+pub(super) fn roots(endpoint: &SecretKey, phone: Key) -> Roots {
     Roots {
         alfred: [1; 16],
         home: *endpoint.public().as_bytes(),

@@ -16,10 +16,13 @@ private enum Failure: String {
 }
 
 /// Checks the server's key against the one saved for it. Runs before sign-in.
-private final class HostKeyCheck: NIOSSHClientServerAuthenticationDelegate, @unchecked Sendable {
+final class HostKeyCheck: NIOSSHClientServerAuthenticationDelegate, @unchecked Sendable {
     let known: String?
-    private(set) var seen = ""
-    private(set) var changed = false
+    private let lock = NSLock()
+    private var observed = ""
+    private var mismatch = false
+    var seen: String { lock.withLock { observed } }
+    var changed: Bool { lock.withLock { mismatch } }
 
     init(known: String?) { self.known = known }
 
@@ -29,9 +32,13 @@ private final class HostKeyCheck: NIOSSHClientServerAuthenticationDelegate, @unc
             validationCompletePromise.fail(SshError(.key, "The server's key couldn't be read."))
             return
         }
-        seen = "SHA256:" + Data(SHA256.hash(data: blob)).base64EncodedString().trimmingCharacters(in: CharacterSet(charactersIn: "="))
-        if let known = known, known != seen {
-            changed = true
+        let fingerprint = "SHA256:" + Data(SHA256.hash(data: blob)).base64EncodedString().trimmingCharacters(in: CharacterSet(charactersIn: "="))
+        let rejected = lock.withLock {
+            observed = fingerprint
+            if let known, known != fingerprint { mismatch = true }
+            return mismatch
+        }
+        if rejected {
             validationCompletePromise.fail(SshError(.key, "The server's key changed."))
         } else {
             validationCompletePromise.succeed(())

@@ -986,6 +986,14 @@ impl Store {
         Ok(room)
     }
 
+    /// Test observers that need the completed save, including its manifest,
+    /// must not sample the room during file replacement or rollback.
+    #[cfg(test)]
+    pub(crate) fn after_room_write(&self, id: &str) -> Result<Option<SavedRoom>, String> {
+        let _guard = self.writes.lock().unwrap();
+        self.room_held(id)
+    }
+
     /// `room` while the caller holds the write lock: no save is in progress,
     /// so a missing manifest entry is final.
     fn room_held(&self, id: &str) -> Result<Option<SavedRoom>, String> {

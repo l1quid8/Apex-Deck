@@ -5,8 +5,8 @@ import Security
 import UIKit
 import WebKit
 
-/// Dormant native enrollment storage. The app must supply its live AppLock check.
-/// No Capacitor method, transport key, or signing operation is exposed here.
+/// Native enrollment storage. The app supplies its live AppLock check.
+/// No Capacitor method, transport key or general signer is exposed here.
 @MainActor
 enum AlfredEnrollmentIdentity {
     private enum Failure: Error { case unavailable, invalidIdentity }
@@ -38,6 +38,10 @@ enum AlfredEnrollmentIdentity {
     }
 
     static func publicKey(for bridge: CAPBridgeProtocol, appUnlocked: () -> Bool) throws -> Data {
+        try load(for: bridge, appUnlocked: appUnlocked).publicKey.rawRepresentation
+    }
+
+    private static func load(for bridge: CAPBridgeProtocol, appUnlocked: () -> Bool) throws -> Curve25519.Signing.PrivateKey {
         let service = try requireAccess(bridge, appUnlocked)
         let pin = try Data(contentsOf: pinLocation())
         guard pin.count == 32 else { throw Failure.invalidIdentity }
@@ -49,11 +53,49 @@ enum AlfredEnrollmentIdentity {
               var seed = value as? Data else { throw Failure.unavailable }
         value = nil
         defer { seed.resetBytes(in: 0..<seed.count) }
-        guard seed.count == 32,
-              try Curve25519.Signing.PrivateKey(rawRepresentation: seed).publicKey.rawRepresentation == pin
-        else { throw Failure.invalidIdentity }
+        guard seed.count == 32 else { throw Failure.invalidIdentity }
+        let key = try Curve25519.Signing.PrivateKey(rawRepresentation: seed)
+        guard key.publicKey.rawRepresentation == pin else { throw Failure.invalidIdentity }
         _ = try requireAccess(bridge, appUnlocked)
-        return pin
+        return key
+    }
+
+    /// One device-only expectation per phone identity. Never overwrite an
+    /// uncertain decision on a retry, even if the SSH connection was lost.
+    static func expectation(_ pins: AlfredHomeExchange.Pins, bridge: CAPBridgeProtocol,
+                            appUnlocked: () -> Bool) throws -> AlfredHomeExchange.Expected? {
+        let service = try requireAccess(bridge, appUnlocked)
+        let domain = service.hasPrefix("dev.apexdeck.phone.nightly.") ?
+            "apex-provenance-nightly-v1" : "apex-provenance-v1"
+        let key = try publicKey(for: bridge, appUnlocked: appUnlocked)
+        guard pins.domain == domain, key == Data(pins.roots.phone) else { throw Failure.invalidIdentity }
+        var item = query(service + ".home", key)
+        item[kSecReturnData as String] = true
+        item[kSecMatchLimit as String] = kSecMatchLimitOne
+        var result: CFTypeRef?
+        let status = SecItemCopyMatching(item as CFDictionary, &result)
+        if status == errSecItemNotFound { return nil }
+        guard status == errSecSuccess, let bytes = result as? Data,
+              bytes.count < AlfredHomeExchange.limit else { throw Failure.unavailable }
+        let expected = try JSONDecoder().decode(AlfredHomeExchange.Expected.self, from: bytes)
+        try expected.validate(pins)
+        return expected
+    }
+
+    static func approveHome(_ approval: AlfredHomeSignIn.Approval, bridge: CAPBridgeProtocol,
+                            appUnlocked: () -> Bool) throws -> (AlfredHomeExchange.Signed, AlfredHomeExchange.Expected) {
+        let key = try load(for: bridge, appUnlocked: appUnlocked)
+        let intent = try approval.consume()
+        guard key.publicKey.rawRepresentation == Data(intent.roots.phone) else { throw Failure.invalidIdentity }
+        let (bytes, expected) = try intent.decision()
+        let proof = try key.signature(for: bytes)
+        let service = try requireAccess(bridge, appUnlocked)
+        var item = query(service + ".home", key.publicKey.rawRepresentation)
+        item[kSecValueData as String] = try JSONEncoder().encode(expected)
+        guard SecItemAdd(item as CFDictionary, nil) == errSecSuccess else { throw Failure.unavailable }
+        _ = try requireAccess(bridge, appUnlocked)
+        return (.init(payload: String(decoding: bytes, as: UTF8.self),
+                      signature: proof.base64EncodedString()), expected)
     }
 
     private static func query(_ service: String, _ pin: Data) -> [String: Any] {

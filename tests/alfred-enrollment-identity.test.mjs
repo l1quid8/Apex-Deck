@@ -8,17 +8,31 @@ const ios = "iphone/ApexRemote/Sources/ApexRemote";
 const android = "android/app/src/main/java/dev/apexdeck/phone";
 const read = path => readFileSync(path, "utf8");
 const swift = read(`${ios}/AlfredEnrollmentIdentity.swift`);
+const session = read(`${ios}/AlfredHomeSignIn.swift`);
+const exchange = read(`${ios}/AlfredHomeExchange.swift`);
 const java = read(`${android}/AlfredEnrollmentIdentity.java`);
 
-test("enrollment has no caller, bridge, general signer or endpoint key", () => {
+test("only private native home verification may use the enrollment key", () => {
   for (const dir of [ios, "iphone/App/App", android]) {
     for (const file of readdirSync(dir).filter(f => /\.(java|swift)$/.test(f))) {
-      if (!file.startsWith("AlfredEnrollmentIdentity.")) {
-        assert.doesNotMatch(read(`${dir}/${file}`), /\bAlfredEnrollmentIdentity\b/, file);
+      if (!file.startsWith("AlfredEnrollmentIdentity.") && !(dir === ios && file === "AlfredHomeSignIn.swift")) {
+        assert.doesNotMatch(read(`${dir}/${file}`), /\b(?:AlfredEnrollmentIdentity|AlfredHomeSignIn)\b/, file);
       }
     }
   }
-  assert.doesNotMatch(swift + java, /@PluginMethod|@JavascriptInterface|CAPPluginMethod|@objc|\b(?:sign|signature)\(|remote\.identity|endpoint-key|\bIdentityKey\b/);
+  assert.doesNotMatch(swift + java + session + exchange, /@PluginMethod|@JavascriptInterface|CAPPluginMethod|@objc|remote\.identity|endpoint-key|\bIdentityKey\b/);
+  assert.doesNotMatch(java + session + exchange, /\b(?:sign|signature)\(/);
+  assert.equal(swift.match(/\b(?:sign|signature)\(/g)?.length, 1);
+  assert.match(swift, /approveHome\(_ approval: AlfredHomeSignIn\.Approval[\s\S]+approval\.consume\(\)[\s\S]+intent\.decision\(\)[\s\S]+key\.signature\(for: bytes\)[\s\S]+SecItemAdd/);
+});
+
+test("iPhone server authorization belongs to a fresh private SSH stream and a native press", () => {
+  assert.match(session, /HostKeyCheck\(known: pins\.fingerprint\)[\s\S]+hostKeyValidator: \.custom\(check\), reconnect: \.never/);
+  assert.doesNotMatch(session, /CAPPluginCall|connections\.|SavedSignIn|call\.get/);
+  assert.match(session, /withExec\("apex-daemon alfred-home-ssh-v1"\)/);
+  assert.match(session, /trust\.isEnabled = false[\s\S]+present\(sheet[\s\S]+trust\.isEnabled = true/);
+  assert.match(session, /evaluatePolicy\(\.deviceOwnerAuthenticationWithBiometrics[\s\S]+\.approveHome\([\s\S]+requireLive\(\)[\s\S]+output\.write/);
+  assert.match(session, /try exchange\.accept\(line, expected: expected\)[\s\S]+\.expectation\([\s\S]+== expected/);
 });
 
 test("iPhone requires the installed, active, unlocked app and a matching device-only identity", () => {
@@ -27,7 +41,7 @@ test("iPhone requires the installed, active, unlocked app and a matching device-
   assert.match(swift, /\.foregroundActive[\s\S]+isProtectedDataAvailable, appUnlocked\(\)/);
   assert.match(swift, /kSecAttrAccessibleWhenUnlockedThisDeviceOnly/);
   assert.match(swift, /isExcludedFromBackup = true[\s\S]+\.withoutOverwriting[\s\S]+SecItemAdd/);
-  const load = swift.slice(swift.indexOf("static func publicKey"), swift.indexOf("private static func query"));
+  const load = swift.slice(swift.indexOf("static func publicKey"), swift.indexOf("static func expectation"));
   assert.match(load, /requireAccess\([\s\S]+SecItemCopyMatching[\s\S]+publicKey\.rawRepresentation == pin[\s\S]+requireAccess\(/);
   assert.doesNotMatch(load, /\bcreate\(|SecItemAdd|SecItemUpdate|SecItemDelete/);
 });
