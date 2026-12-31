@@ -85,7 +85,13 @@ function sideOf(col: number): Side {
 /** How much of row `row` (0 is the top) is below `level`. */
 export function rowFill(level: number, row: number): number {
   const fromBottom = GRID - 1 - row;
-  return clamp(level * GRID - fromBottom);
+  // 1 - 0.7 leaves 3.0000000000000004 rows. Even that tiny remainder
+  // would light another row at the minimum partial brightness.
+  const fill = level * GRID - fromBottom;
+  const tolerance = GRID * Number.EPSILON;
+  if (fill <= tolerance) return 0;
+  if (fill >= 1 - tolerance) return 1;
+  return fill;
 }
 
 /** The cells of `cells` drawn as a battery at `levels`. */

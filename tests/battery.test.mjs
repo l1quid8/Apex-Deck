@@ -22,6 +22,26 @@ test('each side drains from the top, one row per tenth', () => {
   assert.ok(Math.abs(partial - 0.5) < 1e-9, `${partial}`);
 });
 
+test('exact tenths of reported usage never light an extra partial row', () => {
+  for (let used = 0; used <= 100; used += 10) {
+    const levels = {
+      context: contextLevel({ used, window: 100 }),
+      plan: planLevel([win('primary', used)], 0),
+    };
+    const lit = batteryCells(solid, levels);
+    const unlit = batteryCells(empty, levels);
+    for (let row = 0; row < 10; row++) {
+      const charged = row >= used / 10;
+      for (const col of [0, 4, 9]) {
+        const label = `${used}% used, row ${row}, column ${col}`;
+        assert.equal(at(lit, row, col).fill, charged ? 1 : 0, label);
+        assert.equal(at(lit, row, col).alpha, charged ? 1 : GHOST, label);
+        assert.equal(at(unlit, row, col).alpha, charged ? TINT : BLANK, label);
+      }
+    }
+  }
+});
+
 test('the left four columns show context, the right four the plan, and the middle two the lower of the two', () => {
   const cells = batteryCells(solid, { context: 0.2, plan: 0.8 });
   for (let row = 0; row < 10; row++) {
