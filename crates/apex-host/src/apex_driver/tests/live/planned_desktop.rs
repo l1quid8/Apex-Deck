@@ -352,8 +352,9 @@ async fn document_handoff_also_applies_to_the_finder_shortcut() {
         m.tells = true;
         m.stuck_on = Some("report new.txt");
         m.documents = 2;
-    }, None, |n, _| match n {
-        0 => vec![Verb::Wait { predicate: apex_core::computer_live::WaitPredicate::WindowChanged, target: None, seconds: 1 },
+    }, None, |_, request| match request.planned.as_deref() {
+        // The exact-command path can ask first. Only the desktop planner runs a queue.
+        Some([]) => vec![Verb::Wait { predicate: apex_core::computer_live::WaitPredicate::WindowChanged, target: None, seconds: 1 },
             Verb::PressKey { keys: "cmd+down".into() }, press(3)],
         _ => vec![done()],
     }).await;
@@ -363,7 +364,7 @@ async fn document_handoff_also_applies_to_the_finder_shortcut() {
     assert_eq!(r.count("driver/resolve_app"), 1);
     let mac = mac.lock().unwrap();
     assert!(mac.clicked.is_empty());
-    assert_eq!(mac.keys.len(), 1);
+    assert_eq!(mac.keys, [("cmd+down".into(), String::new())]);
     assert_eq!(mac.bound, DOCUMENT);
 }
 
