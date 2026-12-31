@@ -4,7 +4,7 @@ import type { AssistantAvatarAsset, AssistantRef } from "./assistantIdentity";
 import { avatarOwnerKey, type AvatarDraftOwner, type AssistantAvatarApi } from "./assistantAvatar";
 
 import { batteryCells, refillDelay, REFILL_STAGGER_MS, shellState, type Levels } from "./battery";
-import { identiconCells, scrambleFrames } from "./identicon";
+import { GRID, identiconCells, scrambleFrames } from "./identicon";
 
 /** Counters that go up when a side should refill, bottom row first. */
 export interface Refills {
@@ -12,68 +12,89 @@ export interface Refills {
   plan: number;
 }
 
-/** The last row starts four steps in, then takes as long as one cell. */
-const REFILL_MS = 4 * REFILL_STAGGER_MS + 420;
+/** Delay between diagonals of the working shimmer. */
+const SHIMMER_STEP_MS = 36;
 
-/** A participant's avatar: a 5×5 pattern drawn from its saved seed, in its
+/** The top row starts last, then takes as long as one cell. */
+const REFILL_MS = (GRID - 1) * REFILL_STAGGER_MS + 420;
+
+/** A participant's avatar: a 10×10 pattern drawn from its saved seed, in its
  *  colour. The lit squares shimmer while it is working. Given `levels`, it
  *  is also a battery: context left on the left half, plan left on the right
  *  (see battery.ts). */
 export function Avatar({ seed, color, size = "md", working = false, levels, refills, scramble, image, assistant, avatarApi, draftImage }: { seed: string; color: string; size?: "sm" | "md" | "lg"; working?: boolean; levels?: Levels; refills?: Refills; scramble?: number; image?: AssistantAvatarAsset; assistant?: AssistantRef; avatarApi?: AssistantAvatarApi; draftImage?: {owner:AvatarDraftOwner;generationId:string} }) {
-  const cells = useMemo(() => identiconCells(seed), [seed]);
-  const refilling = useRefill(refills);
-  const frame = useScramble(scramble);
   const [failedImage, setFailedImage] = useState<string>();
   const imageUrl = useAvatarImage(assistant, image, avatarApi, draftImage);
-  if (imageUrl && failedImage !== imageUrl) return <span className={`identicon identicon-${size}${working ? " working" : ""}`} style={{ "--who": color, display:"inline-block", overflow:"hidden" } as CSSProperties} aria-hidden="true"><img src={imageUrl} style={{width:"100%",height:"100%",objectFit:"cover"}} onError={()=>setFailedImage(imageUrl)} /></span>;
-  if (!levels) {
+  const photo = imageUrl !== failedImage ? imageUrl : undefined;
+  const frame = useScramble(scramble);
+  const contextRefill = useRefill(refills?.context);
+  const planRefill = useRefill(refills?.plan);
+  // A shared cell restarts when either side begins, never when a timer ends.
+  const bothRefill = (contextRefill || planRefill) && `${refills?.context}-${refills?.plan}`;
+  const context = levels?.context;
+  const plan = levels?.plan;
+
+  // The chat clock ticks even for finished replies. Keep the whole rendered
+  // grid stable between changes, including when the caller rebuilds levels.
+  return useMemo(() => {
+    const base = `identicon identicon-${size}${working ? " working" : ""}`;
+    const style = { "--who": color } as CSSProperties;
+    if (photo) {
+      return (
+        <span className={base} style={{ ...style, display: "inline-block", overflow: "hidden" }} aria-hidden="true">
+          <img src={photo} alt="" style={{ width: "100%", height: "100%", objectFit: "cover" }} onError={() => setFailedImage(photo)} />
+        </span>
+      );
+    }
+
+    const cells = identiconCells(seed);
+    if (context === undefined || plan === undefined) {
+      return (
+        <span className={base} style={style} aria-hidden="true">
+          {cells.map((cell, i) => {
+            const lit = frame ? frame[i] : cell.on;
+            return <i key={i} className={lit ? "on" : undefined} style={lit && working ? { animationDelay: `${cell.wave * SHIMMER_STEP_MS}ms` } : undefined} />;
+          })}
+        </span>
+      );
+    }
+
+    const battery = batteryCells(cells, { context, plan });
+    const shell = shellState({ context, plan });
+    const playing = { context: contextRefill, plan: planRefill, both: bothRefill };
     return (
-      <span className={`identicon identicon-${size}${working ? " working" : ""}`} style={{ "--who": color } as CSSProperties} aria-hidden="true">
-        {cells.map((cell, i) => {
-          const isLit = frame ? frame[i] : cell.on;
-          return (
-            <i key={i} className={isLit ? "on" : undefined} style={isLit && working ? { animationDelay: `${cell.wave * 80}ms` } : undefined} />
-          );
+      <span className={`${base} battery${shell === "ok" ? "" : ` ${shell}`}`} style={style} aria-hidden="true">
+        {battery.map((cell, i) => {
+          const refill = cell.on && playing[cell.side];
+          const pixel: Record<string, string> = { "--a": `${Math.round(cell.alpha * 100)}%` };
+          if (refill) pixel.animationDelay = `${refillDelay(Math.floor(i / GRID))}ms`;
+          else if (cell.on && working) pixel.animationDelay = `${cell.wave * SHIMMER_STEP_MS}ms`;
+          return <i key={refill ? `r${i}-${refill}` : i} className={refill ? "on refill" : cell.on ? "on" : undefined} style={pixel as CSSProperties} />;
         })}
+        {shell === "critical" && <b className="identicon-low">low</b>}
       </span>
     );
-  }
-  const battery = batteryCells(cells, levels);
-  const shell = shellState(levels);
-  return (
-    <span className={`identicon battery identicon-${size}${working ? " working" : ""}${shell === "ok" ? "" : ` ${shell}`}`} style={{ "--who": color } as CSSProperties} aria-hidden="true">
-      {battery.map((cell, i) => {
-        const refill = cell.on && refilling.some((side) => side === cell.side || cell.side === "both");
-        const style: Record<string, string> = { "--a": `${Math.round(cell.alpha * 100)}%` };
-        if (refill) style.animationDelay = `${refillDelay(Math.floor(i / 5))}ms`;
-        else if (cell.on && working) style.animationDelay = `${cell.wave * 80}ms`;
-        const classes = [cell.on ? "on" : "", refill ? "refill" : ""].filter(Boolean).join(" ");
-        // A new key restarts the refill each time it plays.
-        return <i key={refill ? `r${i}-${refills?.context}-${refills?.plan}` : i} className={classes || undefined} style={style as CSSProperties} />;
-      })}
-      {/* The word, so critical never relies on the outline alone. */}
-      {shell === "critical" && <b className="identicon-low">low</b>}
-    </span>
-  );
+  }, [seed, color, size, working, photo, frame, context, plan, contextRefill, planRefill, bothRefill]);
 }
 
-/** The sides refilling right now. A side refills when its counter goes up,
- *  never when the avatar first appears. */
-function useRefill(refills: Refills | undefined): ("context" | "plan")[] {
-  const seen = useRef(refills);
-  const timers = useRef<ReturnType<typeof setTimeout>[]>([]);
-  const [sides, setSides] = useState<("context" | "plan")[]>([]);
+/** Restart only the side whose counter advanced. Cancel its old timeout so
+ *  a second refill still gets all ten rows. Mounting never plays a refill. */
+function useRefill(counter: number | undefined): number | undefined {
+  const seen = useRef(counter);
+  const [playing, setPlaying] = useState<number>();
   useEffect(() => {
     const before = seen.current;
-    seen.current = refills;
-    if (!refills || !before) return;
-    const started = (["context", "plan"] as const).filter((side) => refills[side] > before[side]);
-    if (started.length === 0) return;
-    setSides((now) => [...new Set([...now, ...started])]);
-    timers.current.push(setTimeout(() => setSides((now) => now.filter((side) => !started.includes(side))), REFILL_MS));
-  }, [refills?.context, refills?.plan]);
-  useEffect(() => () => timers.current.forEach(clearTimeout), []);
-  return sides;
+    seen.current = counter;
+    if (before === undefined) return;
+    if (counter === undefined || counter <= before || window.matchMedia?.("(prefers-reduced-motion: reduce)").matches) {
+      setPlaying(undefined);
+      return;
+    }
+    setPlaying(counter);
+    const timer = setTimeout(() => setPlaying(undefined), REFILL_MS);
+    return () => clearTimeout(timer);
+  }, [counter]);
+  return playing;
 }
 
 /** While a scramble plays, the frame to draw in place of the avatar's own face; null otherwise.

@@ -1,10 +1,10 @@
 // The identicon battery: an agent's avatar doubles as a gauge. The pattern
-// is mirrored, so each half carries the whole identity. The left two
-// columns show how much context window is left, the right two how much of
-// the provider plan is left, and the middle column the lower of the two.
+// is mirrored, so each half carries the whole identity. The left four
+// columns show how much context window is left, the right four how much of
+// the provider plan is left, and the middle two the lower of the two.
 // Each side drains from the top.
 
-import type { IdenticonCell } from "./identicon";
+import { GRID, type IdenticonCell } from "./identicon.ts";
 import type { PlanWindow, TokenTotals } from "./types";
 
 /** At or under this much left, a side reads low: the shell gets a hairline outline. */
@@ -20,7 +20,7 @@ export const BLANK = 0.04;
 /** A partly filled lit cell is drawn between these. */
 const PARTIAL_MIN = 0.3;
 /** Delay between rows when a side refills, bottom row first. */
-export const REFILL_STAGGER_MS = 140;
+export const REFILL_STAGGER_MS = 62;
 
 export type Side = "context" | "plan" | "both";
 
@@ -77,15 +77,15 @@ export function planLevel(windows: PlanWindow[] | undefined, nowSeconds: number)
 }
 
 function sideOf(col: number): Side {
-  if (col < 2) return "context";
-  if (col > 2) return "plan";
+  if (col < GRID / 2 - 1) return "context";
+  if (col > GRID / 2) return "plan";
   return "both";
 }
 
 /** How much of row `row` (0 is the top) is below `level`. */
 export function rowFill(level: number, row: number): number {
-  const fromBottom = 4 - row;
-  return clamp(level * 5 - fromBottom);
+  const fromBottom = GRID - 1 - row;
+  return clamp(level * GRID - fromBottom);
 }
 
 /** The cells of `cells` drawn as a battery at `levels`. */
@@ -94,8 +94,8 @@ export function batteryCells(cells: IdenticonCell[], levels: Levels): BatteryCel
   const plan = levels.plan ?? 1;
   const middle = Math.min(context, plan);
   return cells.map((cell, i) => {
-    const row = Math.floor(i / 5);
-    const side = sideOf(i % 5);
+    const row = Math.floor(i / GRID);
+    const side = sideOf(i % GRID);
     const level = side === "context" ? context : side === "plan" ? plan : middle;
     const fill = rowFill(level, row);
     let alpha: number;
@@ -117,7 +117,7 @@ export function shellState(levels: Levels): "ok" | "low" | "critical" {
 
 /** A row's place in a refill, bottom row first. */
 export function refillDelay(row: number): number {
-  return (4 - row) * REFILL_STAGGER_MS;
+  return (GRID - 1 - row) * REFILL_STAGGER_MS;
 }
 
 /** A token count short enough for a card: 950, 1.8k, 23k, 1.2M. */

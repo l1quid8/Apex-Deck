@@ -16,7 +16,7 @@ const icon = '<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke
 const button = (cls, label, extra = "") => `<button type="button" class="msg-action ${cls}" title="${label}" aria-label="${label}"${extra}>${icon}</button>`;
 const chevron = (expanded) => `<button type="button" class="msg-action action-disclosure" aria-label="${expanded ? "Hide" : "Show"} message actions" aria-expanded="${expanded}">${icon}</button>`;
 const time = (text) => `<time class="message-time" datetime="2026-10-14T05:33:00.000Z">${text}</time>`;
-const identicon = (state = "") => `<span class="identicon battery identicon-md ${state}" aria-hidden="true" style="--who: #2dd4bf;">${"<i></i>".repeat(25)}</span>`;
+const identicon = (state = "") => `<span class="identicon battery identicon-md ${state}" aria-hidden="true" style="--who: #2dd4bf;">${"<i></i>".repeat(100)}</span>`;
 const botRow = (when, expanded) => `<div class="bot-row message-row" data-case="bot ${expanded ? "open" : "closed"} ${when}">${identicon()}
   <div class="bubble bot completed" style="--agent-color: #2dd4bf;"><span class="speaker">Muck</span>Done.</div>
   <span class="message-actions collapsed-actions">

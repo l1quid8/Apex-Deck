@@ -96,7 +96,7 @@ test("agent and model names sit side by side with a dot separator", () => {
 });
 
 // The avatar beside a reply's name is a <span class="identicon"> too, the first child of .ph-by. A rule
-// for `.ph-by > span` reaches it and beats `.identicon { display: grid }`, so its 25 squares collapse
+// for `.ph-by > span` reaches it and beats `.identicon { display: grid }`, so its squares collapse
 // to nothing and the avatar draws as an empty box (build 80). Name and model have their own class.
 test("nothing styles every span in a reply heading, so the avatar keeps its squares", () => {
   for (const sheet of [css, themes]) assert.doesNotMatch(sheet, /\.ph-by\s*>?\s*span\b/);

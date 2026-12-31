@@ -1,6 +1,6 @@
 .al-photo-top{display:flex;flex-direction:column;align-items:center;gap:12px}
 .al-photo-preview{display:block;width:96px;height:96px}
-.al-photo-preview>.identicon{overflow:hidden;width:96px;height:96px;box-sizing:border-box;border-radius:20px;--cell:14px;--gap:3px}
+.al-photo-preview>.identicon{overflow:hidden;width:96px;height:96px;box-sizing:border-box;border-radius:20px;--cell:6px;--gap:2px}
 .al-photo-result>img{width:96px;height:96px;border-radius:20px;object-fit:cover}
 fieldset.al-photo-color{margin:0;border-width:1px 0 0;min-width:0}
 .al-photo-color .hex-picker-row{gap:8px}

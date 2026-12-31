@@ -1,5 +1,5 @@
 import { agentLabel } from "./copyNames.ts";
-import { identiconCells, legacyAppearance } from "./identicon.ts";
+import { GRID, identiconCells, legacyAppearance } from "./identicon.ts";
 import { parseBlocks, parseInline, type Inline } from "./markdownText.ts";
 import type { AnswerEntry } from "./interactiveAnswers/contract.ts";
 import { cardFallbackSummary, cardMarkdown, withCardSummaries } from "./interactiveAnswers/share.ts";
@@ -121,14 +121,14 @@ function stamp(at: number | undefined, exported: Date): string {
   return `<time datetime="${esc(when.toISOString())}">${esc(shown)}</time>`;
 }
 
-/** The bot's 5×5 avatar as inline SVG, so the offline window can draw it. */
+/** The bot's 10×10 avatar as inline SVG, so the offline window can draw it. */
 function avatarSvg(id: string, participants: ParticipantConfig[]): string {
   const look = participants.find((p) => p.id === id)?.appearance ?? legacyAppearance(id);
   const color = /^#[0-9a-f]{3,8}$/i.test(look.color) ? look.color : "#91a0af";
   const cells = identiconCells(look.seed).map((cell, i) => {
-    const x = 7 + (i % 5) * 6;
-    const y = 7 + Math.floor(i / 5) * 6;
-    return `<rect x="${x}" y="${y}" width="5" height="5" rx="1" fill="${color}"${cell.on ? "" : ' fill-opacity="0.09"'}/>`;
+    const x = 7 + (i % GRID) * 3;
+    const y = 7 + Math.floor(i / GRID) * 3;
+    return `<rect x="${x}" y="${y}" width="2" height="2" fill="${color}"${cell.on ? "" : ' fill-opacity="0.09"'}/>`;
   }).join("");
   return `<svg class="avatar" viewBox="0 0 43 43" width="32" height="32" aria-hidden="true"><rect x="0.5" y="0.5" width="42" height="42" rx="10" fill="#0e141b" stroke="${color}" stroke-opacity="0.32"/>${cells}</svg>`;
 }

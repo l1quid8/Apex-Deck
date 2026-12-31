@@ -7,48 +7,47 @@ import {
 } from '../src/battery.ts';
 
 /** A pattern with every cell lit, so each cell shows its fill. */
-const solid = Array.from({ length: 25 }, (_, i) => ({ on: true, wave: Math.floor(i / 5) + (i % 5) }));
+const solid = Array.from({ length: 100 }, (_, i) => ({ on: true, wave: Math.floor(i / 10) + (i % 10) }));
 const empty = solid.map((c) => ({ ...c, on: false }));
-const at = (cells, row, col) => cells[row * 5 + col];
+const at = (cells, row, col) => cells[row * 10 + col];
 const win = (name, used, minutes = null, resets = null) => ({ name, used_percent: used, window_minutes: minutes, resets_at: resets });
 
-test('each side drains from the top, one row per fifth', () => {
-  // fill = clamp(level × 5 − rowsFromBottom, 0, 1); row 4 is the bottom.
-  assert.deepEqual([0, 1, 2, 3, 4].map((row) => rowFill(1, row)), [1, 1, 1, 1, 1]);
-  assert.deepEqual([0, 1, 2, 3, 4].map((row) => rowFill(0.6, row)), [0, 0, 1, 1, 1]);
-  assert.deepEqual([0, 1, 2, 3, 4].map((row) => rowFill(0, row)), [0, 0, 0, 0, 0]);
-  const partial = rowFill(0.5, 2);
+test('each side drains from the top, one row per tenth', () => {
+  // fill = clamp(level × 10 − rowsFromBottom, 0, 1); row 9 is the bottom.
+  const rows = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9];
+  assert.deepEqual(rows.map((row) => rowFill(1, row)), rows.map(() => 1));
+  assert.deepEqual(rows.map((row) => rowFill(0.5, row)), [0, 0, 0, 0, 0, 1, 1, 1, 1, 1]);
+  assert.deepEqual(rows.map((row) => rowFill(0, row)), rows.map(() => 0));
+  const partial = rowFill(0.55, 4);
   assert.ok(Math.abs(partial - 0.5) < 1e-9, `${partial}`);
 });
 
-test('the left two columns show context, the right two the plan, and the middle the lower of the two', () => {
+test('the left four columns show context, the right four the plan, and the middle two the lower of the two', () => {
   const cells = batteryCells(solid, { context: 0.2, plan: 0.8 });
-  for (let row = 0; row < 5; row++) {
-    assert.equal(at(cells, row, 0).fill, rowFill(0.2, row));
-    assert.equal(at(cells, row, 1).fill, rowFill(0.2, row));
-    assert.equal(at(cells, row, 3).fill, rowFill(0.8, row));
-    assert.equal(at(cells, row, 4).fill, rowFill(0.8, row));
-    assert.equal(at(cells, row, 2).fill, rowFill(0.2, row), 'middle follows the lower side');
+  for (let row = 0; row < 10; row++) {
+    for (let col = 0; col < 10; col++) {
+      assert.equal(at(cells, row, col).fill, rowFill(col < 6 ? 0.2 : 0.8, row), `row ${row} col ${col}: the middle follows the lower side`);
+    }
   }
   const flipped = batteryCells(solid, { context: 0.9, plan: 0.4 });
-  assert.equal(at(flipped, 2, 2).fill, rowFill(0.4, 2));
-  assert.deepEqual([0, 1, 2, 3, 4].map((c) => at(cells, 0, c).side), ['context', 'context', 'both', 'plan', 'plan']);
+  for (const col of [4, 5]) assert.equal(at(flipped, 5, col).fill, rowFill(0.4, 5));
+  assert.deepEqual([0, 1, 2, 3, 4, 5, 6, 7, 8, 9].map((c) => at(cells, 0, c).side), [...Array(4).fill('context'), 'both', 'both', ...Array(4).fill('plan')]);
 });
 
 test('lit cells are full, partly filled, or a faint ghost; unlit cells are tinted only below the level', () => {
-  const cells = batteryCells(solid, { context: 0.5, plan: 1 });
-  assert.equal(at(cells, 4, 0).alpha, 1, 'full row');
-  const partly = at(cells, 2, 0).alpha;
+  const cells = batteryCells(solid, { context: 0.55, plan: 1 });
+  assert.equal(at(cells, 9, 0).alpha, 1, 'full row');
+  const partly = at(cells, 4, 0).alpha;
   assert.ok(partly > 0.3 && partly < 1, `half row draws between 30% and 100%: ${partly}`);
   assert.equal(at(cells, 0, 0).alpha, GHOST, 'drained lit cell stays a ghost');
-  const unlit = batteryCells(empty, { context: 0.5, plan: 1 });
-  assert.equal(at(unlit, 4, 0).alpha, TINT);
+  const unlit = batteryCells(empty, { context: 0.55, plan: 1 });
+  assert.equal(at(unlit, 9, 0).alpha, TINT);
   assert.equal(at(unlit, 0, 0).alpha, BLANK);
   assert.ok(BLANK < TINT && TINT < GHOST);
 });
 
 test('partial fills scale from 30% to 100%', () => {
-  const nearlyEmpty = batteryCells(solid, { context: 0.802, plan: 1 });
+  const nearlyEmpty = batteryCells(solid, { context: 0.902, plan: 1 });
   const top = at(nearlyEmpty, 0, 0);
   assert.ok(top.fill > 0 && top.fill < 0.05);
   assert.ok(Math.abs(top.alpha - (0.3 + 0.7 * top.fill)) < 1e-9);
@@ -61,7 +60,7 @@ test('unknown sides draw full and show no warning', () => {
   // Only the known side drains; the middle takes the lower of a known and a full side.
   const half = batteryCells(solid, { context: null, plan: 0.2 });
   assert.equal(at(half, 0, 0).fill, 1);
-  assert.equal(at(half, 0, 2).fill, 0);
+  assert.equal(at(half, 0, 4).fill, 0);
   assert.equal(contextLevel(undefined), null);
   assert.equal(contextLevel({ used: 10, window: 0 }), null);
   assert.equal(planLevel(undefined, 0), null);
@@ -73,7 +72,7 @@ test('a low side keeps the agent colour: at or under 20% the shell reads low, at
   assert.ok(isCritical(0.08) && !isCritical(0.09) && !isCritical(null));
   const low = batteryCells(solid, { context: 0.18, plan: 0.9 });
   assert.ok(low.every((cell) => !('red' in cell)), 'no cell is drawn in another colour');
-  assert.ok(at(low, 4, 0).alpha > 0.9, 'charge on the low side draws at near full strength');
+  assert.ok(at(low, 9, 0).alpha > 0.9, 'charge on the low side draws at near full strength');
   assert.equal(shellState({ context: 0.18, plan: 0.9 }), 'low');
   assert.equal(shellState({ context: 0.9, plan: 0.05 }), 'critical');
   assert.equal(shellState({ context: 0.5, plan: 0.5 }), 'ok');
@@ -121,8 +120,8 @@ test('a window that starts over is a reset, a busier one is not', () => {
   assert.ok(!hasReset(undefined, [win('five_hour', 2, 300, 19_000)]));
 });
 
-test('refills run bottom row first, 140ms apart', () => {
-  assert.deepEqual([4, 3, 2, 1, 0].map(refillDelay), [0, 140, 280, 420, 560]);
+test('refills run bottom row first, 62ms apart', () => {
+  assert.deepEqual([9, 8, 7, 1, 0].map(refillDelay), [0, 62, 124, 496, 558]);
 });
 
 test('battery styles never borrow the danger colour or pulse', () => {
