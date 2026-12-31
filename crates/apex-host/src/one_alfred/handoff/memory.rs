@@ -110,7 +110,41 @@ impl Reconcile {
         a: &PersonalAssistant,
         m: &Manifest,
     ) -> Result<Self, String> {
-        Archive::open(source)?.staged(m)?.visit_memories(a, now())
+        let mut check = Archive::open(source)?.staged(m)?.visit_memories(a, now())?;
+        if let Some(State::Joined {
+            manifest,
+            withdrawn,
+            ..
+        }) = state(a)?
+        {
+            if manifest != *m {
+                return Err("Changed Alfred history".into());
+            }
+            check.withdrawn.extend(withdrawn);
+        }
+        Ok(check)
+    }
+
+    // Compare with the last signed acknowledgement. The acknowledgement
+    // suppresses duplicate checks only, never a new withdrawal.
+    pub(super) fn pending(
+        source: &Host,
+        a: &PersonalAssistant,
+        m: &Manifest,
+        acknowledged: &BTreeSet<u32>,
+    ) -> Result<(bool, Option<u64>), String> {
+        let mut copy = Archive::open(source)?.staged(m)?;
+        let current = copy.visit_memories(a, now())?;
+        let deadline = copy
+            .rows
+            .iter()
+            .enumerate()
+            .filter_map(|(i, row)| match row {
+                History::Memory { expires, .. } if !acknowledged.contains(&(i as u32)) => *expires,
+                _ => None,
+            })
+            .min();
+        Ok((!current.withdrawn.is_subset(acknowledged), deadline))
     }
 
     /// Returns true for a committed copy. For an absent copy, a signed
@@ -156,7 +190,9 @@ impl Reconcile {
             let mut saved = withdrawals(a)?;
             if let Some(previous) = saved.iter_mut().find(|w| w.seal == self.seal) {
                 previous.withdrawn.extend(&self.withdrawn);
-            } else if saved.len() < 256 {
+            } else if entry.is_some() || saved.len() < 256 {
+                // Reserve one withdrawal per committed manifest, independent
+                // of the limit on seals retired before their first delivery.
                 saved.push(self.clone());
             } else {
                 return Err("Alfred withdrawal ledger is full".into());

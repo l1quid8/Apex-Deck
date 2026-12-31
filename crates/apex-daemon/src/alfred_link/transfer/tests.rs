@@ -1,4 +1,5 @@
 use super::*;
+use crate::alfred_link::reads;
 use apex_host::{
     one_alfred::handoff::{page, History},
     test_support::isolated_host_assuming_verified_ui,
@@ -16,7 +17,7 @@ use iroh::{
     Endpoint, EndpointAddr, RelayMode,
 };
 use serde_json::json;
-use std::{path::PathBuf, sync::Arc};
+use std::{cell::RefCell, path::PathBuf, sync::Arc};
 
 const WINDOW: u32 = 256;
 const MEMORY: &str = "The sample is green.";
@@ -31,21 +32,46 @@ impl Drop for Temp {
 }
 
 impl Temp {
-    fn machine(&self, name: &str) -> (Arc<Host>, String) {
-        let data = self.0.join(name);
-        let host = isolated_host_assuming_verified_ui(
+    fn reopen(&self, name: &str) -> Arc<Host> {
+        isolated_host_assuming_verified_ui(
             HostPaths {
-                data: data.clone(),
+                data: self.0.join(name),
                 downloads: None,
             },
             tokio::runtime::Handle::current(),
-        );
+        )
+    }
+
+    fn machine(&self, name: &str) -> (Arc<Host>, String) {
+        let data = self.0.join(name);
+        let host = self.reopen(name);
         std::fs::write(data.join("host-id"), name).unwrap();
         let assistant = host.personal_create(serde_json::from_value(json!({
             "name":"Example", "folder":data.join("files"), "style":"",
             "profile":{"id":"p","display_name":"Provider","backend":{"kind":"agent","tool":"codex"},"access":"ask"}
         })).unwrap()).unwrap();
         (host, assistant.id)
+    }
+}
+
+struct Saved(RefCell<Vec<u8>>);
+
+impl Saved {
+    fn new(journal: Journal) -> Self {
+        Self(RefCell::new(serde_json::to_vec(&journal).unwrap()))
+    }
+    fn open(
+        &self,
+        owner: &Key,
+    ) -> Mutex<Store<impl FnMut(&mut Journal) -> Result<(), String> + '_>> {
+        let journal = Journal::open(&self.0.borrow(), owner).unwrap();
+        Mutex::new(
+            Store::new(journal, |j| {
+                self.0.replace(serde_json::to_vec(j).unwrap());
+                Ok(())
+            })
+            .unwrap(),
+        )
     }
 }
 
@@ -57,7 +83,11 @@ async fn endpoint() -> Endpoint {
                 .build(),
         )
         .relay_mode(RelayMode::Disabled)
-        .alpns(vec![ALPN.to_vec(), crate::remote::ALPN.to_vec()])
+        .alpns(vec![
+            ALPN.to_vec(),
+            reads::ALPN.to_vec(),
+            crate::remote::ALPN.to_vec(),
+        ])
         .clear_ip_transports()
         .bind_addr("127.0.0.1:0")
         .unwrap()
@@ -135,6 +165,7 @@ fn joined(service: Installation<'_>, phone: Installation<'_>) -> ([u8; 16], Jour
 enum Case {
     Copy,
     LostReceipt,
+    Restart,
     Forget,
     Off,
     Trailing,
@@ -178,8 +209,10 @@ async fn exercise(case: Case) {
             ..service
         },
     );
-    let pc = Mutex::new(Store::new(pc, |_| Ok(())).unwrap());
-    let home = Mutex::new(Store::new(home, |_| Ok(())).unwrap());
+    let pc_saved = Saved::new(pc);
+    let home_saved = Saved::new(home);
+    let pc = pc_saved.open(&device.service);
+    let home = home_saved.open(&roots.home);
     let temp = Temp(
         std::env::temp_dir().join(format!("apex-transfer-{}", SecretKey::generate().public())),
     );
@@ -299,7 +332,7 @@ async fn exercise(case: Case) {
             if matches!(case, Case::Forget) {
                 // The first copy never committed. Retire its seal first,
                 // then publish a replacement without the forgotten words.
-                let (sent, received) = tokio::join!(send(Request::Reconcile), receive());
+                let (sent, received) = tokio::join!(send(NEXT), receive());
                 sent.unwrap();
                 received.unwrap();
                 assert!(phase("Leaving"));
@@ -310,7 +343,7 @@ async fn exercise(case: Case) {
                 assert!(archive().unwrap().memories.is_empty());
             }
         }
-        Case::LostReceipt | Case::Trailing | Case::Reset => {
+        Case::LostReceipt | Case::Restart | Case::Trailing | Case::Reset => {
             // Send a valid packet but withhold the receipt from the source,
             // or add a second object after the signed packet before FIN.
             let manual = async {
@@ -335,7 +368,7 @@ async fn exercise(case: Case) {
             };
             let (receipt, received) = tokio::join!(manual, receive());
             assert!(phase("Sealed"));
-            if !matches!(case, Case::LostReceipt) {
+            if !matches!(case, Case::LostReceipt | Case::Restart) {
                 let error = received.unwrap_err();
                 assert!(
                     error.contains("Malformed") || error.contains("Incomplete"),
@@ -348,6 +381,94 @@ async fn exercise(case: Case) {
             received.unwrap();
             let receipt = receipt.unwrap();
             assert_eq!(archive().unwrap().memories.len(), 1);
+            if matches!(case, Case::Restart) {
+                // Neither side keeps the old Host, journal handle, nor
+                // connection. Only the home got the first commit.
+                out.close(0u32.into(), b"restart");
+                drop((src, dst, pc, home));
+                let src = temp.reopen("source");
+                let dst = temp.reopen("home");
+                let pc = pc_saved.open(&device.service);
+                let home = home_saved.open(&roots.home);
+                let sender = Transfer {
+                    store: &pc,
+                    host: &src,
+                    path: &path,
+                };
+                let receiver = Transfer {
+                    store: &home,
+                    host: &dst,
+                    path: &path,
+                };
+                let hub = reads::Home {
+                    store: &home,
+                    uid: 1,
+                    folder: "/home",
+                    roots,
+                };
+                for before in [true, false] {
+                    let request = if before {
+                        Request::Reconcile
+                    } else {
+                        let fact = src
+                            .personal_get(&id)
+                            .unwrap()
+                            .facts
+                            .last()
+                            .unwrap()
+                            .id
+                            .clone();
+                        src.personal_memory_forget(&id, &fact).unwrap();
+                        NEXT
+                    };
+                    let (out, incoming) = dial(&client, &server, ALPN).await;
+                    let (sent, received) = tokio::join!(
+                        sender.send(out.clone(), service, key, request),
+                        receiver.receive(incoming.clone(), 1, "/home", roots, server.secret_key())
+                    );
+                    sent.unwrap();
+                    received.unwrap();
+                    assert!(
+                        src.personal_get(&id).unwrap().extra["alfredHandoffV1"]["Joined"]
+                            .is_object()
+                    );
+                    let reader = reads::Reader {
+                        store: &pc,
+                        local: service,
+                    };
+                    let (out, incoming) = dial(&client, &server, reads::ALPN).await;
+                    let (sent, read) = tokio::join!(
+                        hub.deliver(incoming.clone(), &dst, &target, 0, 10),
+                        reader.receive(out.clone(), |rows| {
+                            assert!(matches!(rows.first(), Some(History::Quote { text, .. }) if text.contains("Example")));
+                            if before {
+                                assert!(matches!(rows.last(), Some(History::Memory { text, .. }) if text == MEMORY));
+                            }
+                            Ok(())
+                        })
+                    );
+                    let expected = if before { 2 } else { 1 };
+                    assert_eq!(sent.unwrap(), expected);
+                    assert_eq!(read.unwrap(), expected);
+                }
+                assert!(dst.personal_get(&target).unwrap().events.is_empty());
+                pc.try_lock().unwrap().off(1, "/source").unwrap();
+                drop(pc);
+                let pc = pc_saved.open(&device.service);
+                let reader = reads::Reader {
+                    store: &pc,
+                    local: service,
+                };
+                let (out, incoming) = dial(&client, &server, reads::ALPN).await;
+                let (sent, read) = tokio::join!(
+                    hub.deliver(incoming.clone(), &dst, &target, 0, 10),
+                    reader.receive(out.clone(), |_| panic!(
+                        "Off released history after restart"
+                    ))
+                );
+                assert!(sent.is_err() && read.is_err());
+                return;
+            }
             // Same peers, same QUIC connection, same sealed copy, new stream.
             let replay = async {
                 let (mut wire, _) = remote.challenge(incoming.clone()).await.unwrap();
@@ -379,6 +500,11 @@ async fn exercise(case: Case) {
             assert!(dst.personal_get(&target).unwrap().events.is_empty());
         }
     }
+}
+
+#[tokio::test]
+async fn lost_receipt_reopen_both_hosts_read_withdraw_and_reopen_offline_off() {
+    timeout(WAIT, exercise(Case::Restart)).await.unwrap();
 }
 
 #[tokio::test]

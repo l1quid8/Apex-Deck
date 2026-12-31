@@ -1152,6 +1152,7 @@ impl PersonalAssistant {
         let mut referenced: std::collections::BTreeSet<_> = self.tasks.iter().map(|task|task.from_event.clone()).collect();
         referenced.extend(self.responsibilities.iter().filter(|r| r.live()).map(|r| r.source_event_id.clone()));
         if let Some(draft) = &self.responsibility_draft { referenced.insert(draft.source_event_id.clone()); }
+        referenced.extend(crate::one_alfred::handoff::pending_event(self));
         // The task ledger can still contain an unreleased gate after source
         // publication. Keep its source/control proof until explicit purge.
         referenced.extend(self.events.iter().filter(|event|event.saved_reply.as_ref().is_some_and(|saved|!saved.delegations.is_empty())).map(|event|event.id.clone()));

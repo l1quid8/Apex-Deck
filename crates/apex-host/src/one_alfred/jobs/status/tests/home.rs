@@ -318,6 +318,84 @@ async fn stale_and_ambiguous_routes_never_start_and_expiry_is_durable() -> Resul
 }
 
 #[tokio::test]
+async fn expiry_after_send_or_accept_still_requires_a_fresh_request() -> Result<(), String> {
+    trial("home-sent-expiry", |host, id, session, keys, _, _| {
+        let queue = Home::open(keys.hub, session.home, keys.home, true)?;
+        let mut worker = Worker::open(host, id, keys.service, session, true, NOW)?;
+        let offer = worker.offer(session, THREAD, NOW)?;
+        for n in 1..=2 {
+            let ticket = queue
+                .enqueue(
+                    session.home,
+                    [n; 16],
+                    std::slice::from_ref(&offer),
+                    THREAD,
+                    NOW - DAY + 1,
+                    NOW,
+                )?
+                .unwrap();
+            if n == 1 {
+                host.change_assistant(id, |a| {
+                    a.modes.read = ActionMode::Ask;
+                    Ok(())
+                })?;
+                assert!(queue.advance(ticket, &mut worker, session, NOW).is_err());
+                host.change_assistant(id, |a| {
+                    a.modes.read = ActionMode::Auto;
+                    Ok(())
+                })?;
+            } else {
+                assert_eq!(queue.advance(ticket, &mut worker, session, NOW)?, None);
+            }
+            assert_eq!(queue.advance(ticket, &mut worker, session, NOW + 1)?, None);
+            let fresh = Home::open(keys.hub, session.home, keys.home, false)?;
+            assert_eq!(
+                fresh
+                    .advance(ticket, &mut worker, session, NOW)
+                    .unwrap_err(),
+                "Ask again before starting this Alfred job"
+            );
+            assert!(worker
+                .target
+                .book
+                .rows
+                .iter()
+                .all(|r| r.used.is_none() && r.acknowledged));
+        }
+        Ok(())
+    })
+}
+
+#[tokio::test]
+async fn a_visible_result_needs_a_successful_save_before_acknowledgement() -> Result<(), String> {
+    trial("home-result-sync", |host, id, session, keys, _, _| {
+        let queue = Home::open(keys.hub, session.home, keys.home, true)?;
+        let mut worker = Worker::open(host, id, keys.service, session, true, NOW)?;
+        let offer = worker.offer(session, THREAD, NOW)?;
+        let ticket = queue
+            .enqueue(session.home, [1; 16], &[offer], THREAD, NOW, NOW)?
+            .unwrap();
+        queue.advance(ticket, &mut worker, session, NOW)?;
+        queue.fail_after_publish.set(true);
+        assert!(queue.advance(ticket, &mut worker, session, NOW).is_err());
+        let file = keys.hub.store().root().join(QUEUE);
+        let data: Value = serde_json::from_slice(&authority_file::read(&file).unwrap()).unwrap();
+        assert!(data["entries"][0]["state"]["Finished"].is_object());
+        let reopened = Home::open(keys.hub, session.home, keys.home, false)?;
+        reopened.fail_after_publish.set(true);
+        assert!(reopened.advance(ticket, &mut worker, session, NOW).is_err());
+        assert!(!worker.target.book.rows[0].acknowledged);
+        reopened.fail_after_publish.set(false);
+        assert_eq!(
+            reopened.advance(ticket, &mut worker, session, NOW)?,
+            Some(Outcome::Done("idle".into()))
+        );
+        assert!(worker.target.book.rows[0].acknowledged);
+        Ok(())
+    })
+}
+
+#[tokio::test]
 async fn only_a_clean_off_ledger_can_rotate_and_retired_agreements_stay_retired(
 ) -> Result<(), String> {
     trial("job-rotation", |host, id, session, keys, _, _| {

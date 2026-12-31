@@ -57,6 +57,8 @@ pub(super) struct Home<'a> {
     host: &'a Host,
     owner: (Id, Key),
     signer: &'a Ed25519KeyPair,
+    #[cfg(test)]
+    pub(super) fail_after_publish: std::cell::Cell<bool>,
 }
 
 impl<'a> Home<'a> {
@@ -74,6 +76,8 @@ impl<'a> Home<'a> {
             host,
             owner,
             signer,
+            #[cfg(test)]
+            fail_after_publish: Default::default(),
         };
         let _guard = authority_guard(host.store().folder());
         queue.load(first)?;
@@ -129,7 +133,12 @@ impl<'a> Home<'a> {
             return Err("Alfred home queue exceeds capacity".into());
         }
         authority_file::write(&self.host.store().root().join(QUEUE), &next)
-            .map_err(|e| e.to_string())
+            .map_err(|e| e.to_string())?;
+        #[cfg(test)]
+        if self.fail_after_publish.get() {
+            return Err("Simulated failure syncing the queue directory".into());
+        }
+        Ok(())
     }
 
     // A backup may predate the first send even after the worker finished.
@@ -148,8 +157,7 @@ impl<'a> Home<'a> {
         for e in &mut ledger.entries {
             if now.saturating_sub(e.status.job.asked) >= DAY {
                 e.state = match e.state {
-                    State::Queued => State::Expiring,
-                    State::Sent | State::Accepted => State::Stopping,
+                    State::Queued | State::Sent | State::Accepted => State::Expiring,
                     _ => continue,
                 };
                 changed = true;
@@ -260,6 +268,19 @@ impl<'a> Home<'a> {
         let i = ledger.index(ticket)?;
         if session.current(now)? != ticket.scope {
             return Err("Changed Alfred work link".into());
+        }
+        // An earlier rename may be readable even though syncing its directory
+        // failed. Confirm the send intent or result is durable before handing
+        // a request or a signed receipt to the worker.
+        if matches!(
+            ledger.entries[i].state,
+            State::Sent
+                | State::Finished {
+                    acknowledged: false,
+                    ..
+                }
+        ) {
+            self.save(&ledger)?;
         }
         let e = &mut ledger.entries[i];
         match &mut e.state {

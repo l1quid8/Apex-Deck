@@ -105,6 +105,8 @@ enum State {
         manifest: Manifest,
         delivered: Option<Cursor>,
         pending: Option<Cursor>,
+        #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+        withdrawn: BTreeSet<u32>,
     },
 }
 
@@ -128,6 +130,18 @@ fn save(a: &mut PersonalAssistant, phase: State) -> Result<(), String> {
 /// Unknown or malformed state must also suppress local reasoning on restart.
 pub(crate) fn quiet(a: &PersonalAssistant) -> bool {
     a.extra.contains_key(SOURCE)
+}
+
+/// Event retention already preserves the corresponding stop proof for
+/// referenced events. Release this pin only once the home has answered.
+pub(crate) fn pending_event(a: &PersonalAssistant) -> Option<String> {
+    match state(a).ok()?? {
+        State::Joined {
+            pending: Some(cursor),
+            ..
+        } => Some(format!("pe-{}", cursor.event)),
+        _ => None,
+    }
 }
 
 pub(crate) fn may_finish(a: &PersonalAssistant) -> bool {
@@ -379,6 +393,13 @@ impl Archive {
                 Err("Conflicting staged history".into())
             };
         }
+        // A source only stages in Leaving. A home has already rejected
+        // a conflicting committed manifest. Any prior copy for this exact
+        // route is therefore retired or left by an interrupted save. Replace
+        // it in the same atomic write so a retry needs no extra capacity.
+        archive
+            .copies
+            .retain(|s| s.manifest.route != copy.manifest.route);
         archive.copies.push(copy.clone());
         archive.persist(host)
     }

@@ -79,7 +79,7 @@ impl<'a> Channel<'a> {
 #[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Cursor {
-    event: u64,
+    pub(super) event: u64,
     digest: Key,
 }
 
@@ -379,6 +379,39 @@ impl Handoff {
         self.leave(source)
     }
 
+    /// One authenticated stream performs exactly one action. Withdraw stale
+    /// facts even if the person has since disabled sharing. Neither a failed
+    /// check nor a retired seal falls through to sending content.
+    pub fn prepare_next(
+        &self,
+        source: &Host,
+        call_active: bool,
+        channel: &mut Channel<'_>,
+        sign: impl FnOnce(&Value) -> Result<Signed, String>,
+    ) -> Result<Option<Prepared>, String> {
+        channel.authorize(Side::Source, &self.pins)?;
+        let urgent = source.change_assistant(&self.pins.source_id, |a| {
+            let (m, acknowledged) = match state(a)? {
+                Some(State::Sealed(m)) => (m, BTreeSet::new()),
+                Some(State::Joined {
+                    manifest,
+                    withdrawn,
+                    ..
+                }) => (manifest, withdrawn),
+                _ => return Ok(false),
+            };
+            if m.route != self.pins {
+                return Err("Changed Alfred handoff".into());
+            }
+            Ok(Reconcile::pending(source, a, &m, &acknowledged)?.0)
+        })?;
+        if urgent {
+            return self.prepare_reconcile(source, channel, sign).map(Some);
+        }
+        let turn = self.begin(source, channel)?;
+        self.prepare(source, turn, call_active, channel, sign)
+    }
+
     /// Send the immutable final copy, then one outstanding chat line at a
     /// time. Reconnect with a fresh Channel and sign the same content again.
     pub fn prepare(
@@ -409,11 +442,20 @@ impl Handoff {
         // delivery winning that race must prevent releasing stale bytes.
         source.change_assistant(&self.pins.source_id, |a| {
             check_source(a)?;
-            let m = match state(a)? {
-                Some(State::Sealed(m)) if cursor.is_none() => m,
+            let (m, deadline) = match state(a)? {
+                Some(State::Sealed(m)) if cursor.is_none() => (m, None),
                 Some(State::Joined {
-                    manifest, pending, ..
-                }) if cursor.is_some() && pending == cursor => manifest,
+                    manifest,
+                    pending,
+                    withdrawn,
+                    ..
+                }) if cursor.is_some() && pending == cursor => {
+                    let (urgent, deadline) = Reconcile::pending(source, a, &manifest, &withdrawn)?;
+                    if urgent {
+                        return Err("Withdraw changed Alfred memories before sending chat".into());
+                    }
+                    (manifest, deadline)
+                }
                 _ => return Err("Stale Alfred transfer".into()),
             };
             if m.digest != seal || m.route != self.pins || m.allowed != a.privacy.allowed_endpoints
@@ -434,7 +476,7 @@ impl Handoff {
                     })
                     .min()
             } else {
-                None
+                deadline
             };
             Ok(Some(Prepared {
                 bytes: frame,
@@ -528,25 +570,33 @@ impl Handoff {
     ) -> Result<(), String> {
         channel.authorize(Side::Source, &self.pins)?;
         source.change_assistant(&self.pins.source_id, |a| {
-            check_source(a)?;
-            let (manifest, delivered, pending, sealed) = match state(a)? {
-                Some(State::Sealed(m)) => (m, None, None, true),
+            let (manifest, delivered, pending, mut withdrawn, sealed) = match state(a)? {
+                Some(State::Sealed(m)) => (m, None, None, BTreeSet::new(), true),
                 Some(State::Joined {
                     manifest,
                     delivered,
                     pending,
-                }) => (manifest, delivered, pending, false),
+                    withdrawn,
+                }) => (manifest, delivered, pending, withdrawn, false),
                 _ => return Err("Alfred is not sealed".into()),
             };
-            if manifest.route != self.pins || a.privacy.allowed_endpoints != manifest.allowed {
+            if manifest.route != self.pins {
                 return Err("Changed Alfred handoff".into());
             }
             let binding = channel.binding;
             let matches = |cursor| proof == self.document(COMMIT, binding, manifest.digest, cursor);
             let recovered = proof.get("withdrawn").is_some();
+            let restricted =
+                check_source(a).is_err() || a.privacy.allowed_endpoints != manifest.allowed;
+            if restricted && !recovered {
+                return Err("Changed Alfred handoff".into());
+            }
             if sealed || recovered {
                 let check = Reconcile::current(source, a, &manifest)?;
                 if recovered {
+                    if restricted && check.withdrawn.is_empty() {
+                        return Err("Changed Alfred handoff".into());
+                    }
                     if sealed
                         && !check.withdrawn.is_empty()
                         && proof == self.check_document(RETIRED, channel.binding, &check)
@@ -554,6 +604,9 @@ impl Handoff {
                         // Home has durably barred this exact old seal. Permit
                         // a fresh snapshot, never restart local reasoning.
                         channel.authorize(Side::Source, &self.pins)?;
+                        if restricted {
+                            return Ok(());
+                        }
                         return save(
                             a,
                             State::Leaving {
@@ -566,6 +619,12 @@ impl Handoff {
                     if proof != self.check_document(COMMIT, channel.binding, &check) {
                         return Err("Stale Alfred recovery receipt".into());
                     }
+                    // Finish a removal without granting a restricted source
+                    // a joined route. Preserve any outstanding chat cursor.
+                    if restricted && sealed {
+                        return channel.authorize(Side::Source, &self.pins);
+                    }
+                    withdrawn = check.withdrawn;
                 } else if !check.withdrawn.is_empty() {
                     return Err("Reconcile Alfred memory before joining".into());
                 }
@@ -578,6 +637,7 @@ impl Handoff {
                         manifest,
                         delivered,
                         pending,
+                        withdrawn,
                     },
                 );
             }
@@ -590,6 +650,7 @@ impl Handoff {
                     manifest,
                     delivered: pending,
                     pending: None,
+                    withdrawn,
                 },
             )
         })
@@ -602,6 +663,7 @@ impl Handoff {
                 manifest,
                 delivered,
                 pending,
+                withdrawn,
             }) = state(a)?
             else {
                 return Err("Missing Alfred handoff receipt".into());
@@ -658,6 +720,7 @@ impl Handoff {
                         manifest,
                         delivered,
                         pending: Some(cursor),
+                        withdrawn,
                     },
                 )?;
                 return Ok(Some(line));

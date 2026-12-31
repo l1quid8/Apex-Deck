@@ -594,6 +594,22 @@ async fn lost_commit_recovers_without_resending_or_republishing_a_forgotten_fact
             "uncommitted copy acknowledged"
         ))
         .is_err());
+    // Never-installed seals can exhaust their own retirement budget.
+    // An installed copy must still be able to forget every one of its facts.
+    home.change_assistant(&h, |a| {
+        let prior = (0..=u8::MAX)
+            .map(|n| memory::Reconcile {
+                seal: [n; 32],
+                withdrawn: BTreeSet::from([0]),
+            })
+            .collect::<Vec<_>>();
+        a.extra.insert(
+            memory::WITHDRAWALS.into(),
+            serde_json::to_value(prior).unwrap(),
+        );
+        Ok(())
+    })
+    .unwrap();
     let lost = path
         .receive(&home, &frame, &mut channel, |doc| sign(&home_key, doc))
         .unwrap();
@@ -650,6 +666,85 @@ async fn lost_commit_recovers_without_resending_or_republishing_a_forgotten_fact
 }
 
 #[tokio::test]
+async fn next_withdraws_before_chat_then_recovers_the_pending_cursor_once() {
+    let (source, sdir, s) = delivery_machine("auto-withdraw");
+    let (home, hdir, h) = delivery_machine("auto-recover");
+    let service = new_key().unwrap();
+    let key = new_key().unwrap();
+    let mut path = route(&s, &h, 2);
+    path.pins.source = signing_identity(&service);
+    path.pins.home = signing_identity(&key);
+    let mut c = Channel::fixture([8; 32], |_, _, _| Ok(()));
+    let from_source = |doc: &_| sign(&service, doc);
+    let from_home = |doc: &_| sign(&key, doc);
+    for word in ["old fact", "other fact"] {
+        source.personal_memory_add(&s, word).unwrap();
+    }
+    let facts = source.personal_get(&s).unwrap().facts;
+    let send = |source: &Host, c: &mut Channel<'_>| {
+        let next = path
+            .prepare_next(source, false, c, from_source)
+            .unwrap()
+            .unwrap();
+        let bytes = next
+            .with_current(source, c, |bytes| Ok(bytes.to_vec()))
+            .unwrap();
+        let ack = path.receive(&home, &bytes, c, from_home).unwrap();
+        (next, bytes, ack)
+    };
+    let (initial, _, ack) = send(&source, &mut c);
+    initial.confirm(&path, &source, &ack, &mut c).unwrap();
+    source
+        .personal_send(&s, "waiting", "queued question")
+        .unwrap();
+    // Forget while signing the queued line. Its pending cursor must survive.
+    assert!(path
+        .prepare_next(&source, false, &mut c, |doc| {
+            source.personal_memory_forget(&s, &facts[0].id)?;
+            from_source(doc)
+        })
+        .is_err());
+    for lost in [true, false] {
+        let (withdrawal, bytes, ack) = send(&source, &mut c);
+        let raw = std::str::from_utf8(&bytes).unwrap();
+        for text in ["old fact", "other fact", "queued question"] {
+            assert!(!raw.contains(text));
+        }
+        if !lost {
+            withdrawal.confirm(&path, &source, &ack, &mut c).unwrap();
+        }
+    }
+    drop(source);
+    let source = reopen(&sdir);
+    let mut c = Channel::fixture([9; 32], |_, _, _| Ok(()));
+    let (line, bytes, ack) = send(&source, &mut c);
+    assert!(std::str::from_utf8(&bytes)
+        .unwrap()
+        .contains("queued question"));
+    line.confirm(&path, &source, &ack, &mut c).unwrap();
+    source.personal_memory_forget(&s, &facts[1].id).unwrap();
+    let (last, _, ack) = send(&source, &mut c);
+    last.confirm(&path, &source, &ack, &mut c).unwrap();
+    assert!(path
+        .prepare_next(&source, false, &mut c, |_| panic!("repeated transfer"))
+        .unwrap()
+        .is_none());
+    let visible = page(&home, &h, 0, 10, |_, _| Ok(())).unwrap();
+    assert!(visible.memories.is_empty());
+    assert_eq!(
+        visible
+            .quotes
+            .iter()
+            .filter(|row| matches!(row, History::Quote{text,..} if text == "queued question"))
+            .count(),
+        1
+    );
+    drop((source, home));
+    std::fs::remove_dir_all(sdir).unwrap();
+    std::fs::remove_dir_all(hdir).unwrap();
+}
+
+#[tokio::test]
 async fn source_rechecks_the_expiry_boundary_on_the_immutable_copy() {
     let (source, dir, id) = delivery_machine("reconcile-expiry");
     let mut a = source.personal_get(&id).unwrap();
@@ -662,6 +757,45 @@ async fn source_rechecks_the_expiry_boundary_on_the_immutable_copy() {
     stored.require_current(&a, 41).unwrap();
     assert!(stored.require_current(&a, 42).is_err());
     assert!(stored.require_current(&a, 0).is_err());
+    drop(source);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[tokio::test]
+async fn replacement_after_an_interrupted_save_fits_the_same_archive_after_restart() {
+    let (source, dir, id) = delivery_machine("full-replacement");
+    let path = route(&id, "home", 2);
+    let turn = path.leave(&source).unwrap();
+    // Simulate an interrupted save. A full-size staged copy is on disk
+    // but the durable source state is still Leaving.
+    let mut a = source.personal_get(&id).unwrap();
+    for at in 0..256 {
+        a.post("assistant", "chat", "x".repeat(16 * 1024), None, None, at);
+    }
+    let old = capture(&a, &path.pins, turn, now()).unwrap();
+    Archive::stage(&source, &old).unwrap();
+    let other = capture(
+        &source.personal_get(&id).unwrap(),
+        &route(&id, "other", 8).pins,
+        turn,
+        now(),
+    )
+    .unwrap();
+    Archive::stage(&source, &other).unwrap();
+    drop(source);
+    let source = reopen(&dir);
+    source
+        .change_assistant(&id, |assistant| {
+            assistant.messages = a.messages;
+            Ok(())
+        })
+        .unwrap();
+    let replacement = path.seal(&source, turn, false).unwrap();
+    let archive = Archive::open(&source).unwrap();
+    assert_ne!(old.manifest.digest, replacement.manifest.digest);
+    assert!(archive.load(&old.manifest).is_err());
+    archive.load(&other.manifest).unwrap();
+    archive.load(&replacement.manifest).unwrap();
     drop(source);
     std::fs::remove_dir_all(dir).unwrap();
 }
@@ -727,6 +861,7 @@ async fn withdrawal_before_first_commit_blocks_late_delivery_and_allows_a_fresh_
         .unwrap();
     let receipt = path.receive(&home, &bytes, &mut c, from_home).unwrap();
     path.confirm(&source, &receipt, &mut c).unwrap();
+    assert_eq!(Archive::open(&source).unwrap().copies.len(), 1);
     assert!(
         matches!(page(&home,&h,0,10,|_,_|Ok(())).unwrap().memories.as_slice(),
         [History::Memory{text,..}] if text=="corrected")
@@ -754,8 +889,16 @@ async fn withdrawal_before_first_commit_blocks_late_delivery_and_allows_a_fresh_
         })
         .unwrap();
     source.personal_memory_forget(&s, &id).unwrap();
-    let probe = path.reconcile(&source, &mut c, from_source).unwrap();
-    path.receive(&home, &probe, &mut c, from_home).unwrap();
+    let probe = path
+        .prepare_reconcile(&source, &mut c, from_source)
+        .unwrap();
+    let bytes = probe
+        .with_current(&source, &mut c, |bytes| Ok(bytes.to_vec()))
+        .unwrap();
+    let ack = path.receive(&home, &bytes, &mut c, from_home).unwrap();
+    probe.confirm(&path, &source, &ack, &mut c).unwrap();
+    assert!(joined_route(&source.personal_get(&s).unwrap()).is_err());
+    assert!(path.begin(&source, &mut c).is_err());
     drop(home);
     let home = reopen(&hdir);
     assert!(page(&home, &h, 0, 10, |_, _| Ok(()))
@@ -819,6 +962,26 @@ async fn a_stop_during_signing_or_a_blocked_write_preserves_the_next_message() {
             assert!(ready
                 .with_current::<()>(&source, &mut c, |_| panic!("stopped frame released"))
                 .is_err());
+        }
+        if step == 1 {
+            // The source may be offline through the entire retention window.
+            source
+                .change_assistant(&s, |a| {
+                    for _ in 0..crate::personal::MAX_SETTLED_EVENTS {
+                        a.counters.event += 1;
+                        let mut settled = a.events.last().unwrap().clone();
+                        settled.id = format!("pe-{}", a.counters.event);
+                        settled.request_id = format!("settled-{}", a.counters.event);
+                        settled.source = EventSource::Pause { paused: false };
+                        settled.state = EventState::Done;
+                        a.events.push(settled);
+                    }
+                    Ok(())
+                })
+                .unwrap();
+            source
+                .personal_pause(&s, "prune-during-stop", false)
+                .unwrap();
         }
         let skip = path
             .prepare(&source, turn, false, &mut c, from_source)

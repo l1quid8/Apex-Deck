@@ -169,12 +169,10 @@ impl<F: FnMut(&mut Journal) -> Result<(), String>> Transfer<'_, F> {
         let prepared = local.linked(&mut wire, &link, |_, channel| {
             let certify = |doc: &_| sign(service.signer, doc);
             match request {
-                Request::Next { call_active } => {
-                    let turn = self.path.begin(self.host, channel)?;
-                    self.path
-                        .prepare(self.host, turn, call_active, channel, certify)?
-                        .ok_or_else(|| "No pending Alfred transfer".into())
-                }
+                Request::Next { call_active } => self
+                    .path
+                    .prepare_next(self.host, call_active, channel, certify)?
+                    .ok_or_else(|| "No pending Alfred transfer".into()),
                 Request::Reconcile => self.path.prepare_reconcile(self.host, channel, certify),
             }
         })?;
