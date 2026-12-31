@@ -124,6 +124,29 @@ fn only_a_plain_catch_up_skips_the_model() {
 }
 
 #[test]
+fn everyday_ways_to_ask_for_the_brief_all_work() {
+    for text in [
+        "Status update", "Status update?", "status report please", "Give me a status update", "Can you give me a quick status update?",
+        "What's running?", "What’s running right now?", "whats running", "Hey Ada, what is running?", "What are you running?",
+        "Show my briefing", "Show me my briefing", "Could you show me the brief?", "Ada, my briefing please", "Briefing", "Daily brief",
+        "Morning briefing", "Read me my briefing", "Can I get an update?", "Update me", "Let’s see the briefing", "Good morning Ada, brief me",
+    ] {
+        assert!(brief::asks_to_catch_up(text, "Ada"), "{text}");
+    }
+}
+
+#[test]
+fn naming_something_or_asking_for_a_change_is_not_the_brief() {
+    for text in [
+        "Status update on the release", "What's running on port 3000?", "Update", "Please update", "Can you update the app?", "Update me when it ships",
+        "Show my threads", "Show me", "Turn off my briefing", "Stop my daily brief", "Move my briefing to 9", "Status", "Send a status update",
+        "Ask Bo for a status update", "Write a briefing", "Show my briefing and archive the old threads", "What's running? Stop it", "“Status update”",
+    ] {
+        assert!(!brief::asks_to_catch_up(text, "Ada"), "{text}");
+    }
+}
+
+#[test]
 fn building_the_home_changes_nothing() {
     let a = holding("open", "x");
     let board = [approval("one", NOW, true)];

@@ -4,7 +4,7 @@ use super::{short, Card, Home, NeedKind, DAY_MS};
 use crate::alfred::board::Need;
 use crate::alfred::interruptions::next_local;
 use crate::alfred::policy::Attention;
-use crate::personal::{now, EventSource, EventState, OutsideSource, PersonalAssistant, PersonalEvent};
+use crate::personal::{controls::has_work, now, EventSource, EventState, OutsideSource, PersonalAssistant, PersonalEvent};
 use crate::personal_worker::{notify, reply_details::is_voice_request};
 
 const MAX_CHARS: usize = 600;
@@ -82,12 +82,14 @@ pub(super) fn words(home: &Home, name: &str, spoken: bool) -> (String, bool) {
 pub(super) fn asks_to_catch_up(text: &str, name: &str) -> bool {
     const ASKS: &[&str] = &[
         "catch me up", "catch up", "what did i miss", "what have i missed", "what's new", "whats new", "what is new",
-        "status update", "show my briefing", "show me my briefing", "give me my briefing",
-        "brief me", "give me a brief", "give me the brief", "give me my brief", "what needs me", "what needs my attention",
+        "brief me", "brief", "briefing", "what needs me", "what needs my attention",
         "does anything need me", "anything need me", "is there anything that needs me",
+        "status update", "status report", "an update", "quick update", "update me",
+        "what's running", "whats running", "what is running", "what are you running",
     ];
-    const BEFORE: &[&str] = &["please", "pls", "hey", "hi", "hello", "ok", "okay", "so", "alright", "good morning", "morning", "can you", "could you", "would you", "will you"];
-    const AFTER: &[&str] = &["please", "pls", "thanks", "thank you", "today", "now", "right now", "this morning", "on everything"];
+    const BEFORE: &[&str] = &["please", "pls", "hey", "hi", "hello", "ok", "okay", "so", "alright", "good morning", "morning", "can you", "could you", "would you", "will you",
+        "show me", "show", "give me", "read me", "can i get", "can i see", "let's see", "my", "the", "a", "quick", "daily", "today's"];
+    const AFTER: &[&str] = &["please", "pls", "thanks", "thank you", "today", "right now", "now", "this morning", "on everything"];
     if text.chars().count() > 100 || text.contains(['"', '“', '`', '>']) {
         return false;
     }
@@ -159,7 +161,7 @@ pub(super) fn tick(
         home.activity.as_ref().is_none_or(|a| a.needs_you == 0)
             && home.needs.iter().all(|need| matches!(need.need, NeedKind::Alfred { .. }))
     } else {
-        home.activity.is_none() && home.jobs.is_empty() && home.needs.is_empty() && home.finished.is_empty() && home.running.is_empty()
+        home.is_empty()
     };
     if nothing {
         if !quiet { assistant.extra.insert(QUIET_DAY.into(), today.into()); }
@@ -186,7 +188,28 @@ pub(super) fn tick(
     Some(next)
 }
 
+/// The brief asked for as a checked chat turn, read before the record is locked.
+pub(crate) struct Asked {
+    pub empty: bool,
+    text: String,
+    outside: bool,
+}
+
+impl Asked {
+    pub fn post(self, assistant: &mut PersonalAssistant, event_id: &str, at: u64) {
+        post(assistant, self.text, self.outside, Some(event_id.to_owned()), at);
+    }
+}
+
 impl crate::Host {
+    /// None when the board can't be read.
+    pub(crate) fn asked_brief(&self, assistant_id: &str) -> Option<Asked> {
+        let assistant = self.personal_get(assistant_id).ok()?;
+        let home = self.current_home(&assistant, now()).ok()?;
+        let (text, outside) = words(&home, &assistant.name, false);
+        Some(Asked { empty: home.is_empty(), text, outside })
+    }
+
     pub(super) fn catch_up(&self, assistant: &PersonalAssistant, event: &PersonalEvent, text: &str) -> Result<bool, String> {
         if event.saved_reply.is_some()
             || !matches!(&event.source, EventSource::Human { text: source, .. } if source == text)
@@ -201,6 +224,10 @@ impl crate::Host {
         }
         // A board that can't be read leaves the question to the model.
         let Ok(home) = self.current_home(assistant, now()) else { return Ok(false) };
+        // An empty brief says nothing is running, which his own work would make untrue.
+        if home.is_empty() && has_work(assistant) {
+            return Ok(false);
+        }
         let spoken = is_voice_request(&event.request_id);
         self.change_assistant(&assistant.id, |assistant| {
             if !assistant.events.iter().any(|e| e.id == event.id && e.state == EventState::Processing) {

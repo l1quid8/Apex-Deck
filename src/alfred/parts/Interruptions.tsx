@@ -37,6 +37,6 @@ export default function Interruptions() {
       <Note>Times are in {zoneName(record.timezone)}.</Note>
       <Button onClick={() => save({ settings: { timezone: here, utcOffsetMinutes: -new Date().getTimezoneOffset() } }, `Times are in ${zoneName(here)}`)}>Use this device's time zone</Button>
     </div>}
-    {modern && <Note>You can always say “Catch me up” in the chat.</Note>}
+    {modern && <Note>You can always say “Catch me up”, “Status update” or “What’s running?” in the chat.</Note>}
   </>;
 }

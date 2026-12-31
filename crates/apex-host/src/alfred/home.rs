@@ -12,6 +12,7 @@ use super::{board::{Need, ThreadState, ThreadStatus}, policy::{self, Ask}};
 use crate::personal::{now, permissions, DecisionKind, DecisionStatus, EventState, PersonalAssistant, TaskStatus, ToolClass};
 use serde::{Deserialize, Serialize};
 pub use activity::Activity;
+pub(crate) use brief::Asked;
 
 const DAY_MS: u64 = 86_400_000;
 const MAX_WORK: usize = 50;
@@ -116,6 +117,13 @@ impl Job {
         });
         Some(Self { listed_in_needs, id: t.id.clone(), workspace: t.owner.workspace_id.clone(), thread: t.execution_thread_id.clone(),
             title: short(&t.brief, 120), status: status.into(), needs_you, at: t.updated_at_ms })
+    }
+}
+
+impl Home {
+    /// Nothing for a brief to report.
+    fn is_empty(&self) -> bool {
+        self.activity.is_none() && self.jobs.is_empty() && self.needs.is_empty() && self.finished.is_empty() && self.running.is_empty()
     }
 }
 

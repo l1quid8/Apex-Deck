@@ -5,6 +5,7 @@ use crate::{personal_worker::apply_control, Host};
 mod chat_reply;
 pub use chat_reply::{ChatDecision, ChatPrompt, ChatReplyTarget, CheckedChatReply};
 pub(super) use chat_reply::chat_actions;
+pub(crate) use chat_reply::has_work;
 pub(crate) use chat_reply::{competing_non_handoff, unbound_clarification, worker_reply};
 pub(crate) use chat_reply::draft::{self, checked_draft_confirmation};
 
@@ -55,6 +56,28 @@ pub(crate) fn record_chat_turn(
 ) -> String {
     a.pending_handoffs.retain(|draft| draft.missing != crate::personal_handoff::HandoffSlot::Confirm);
     record_exchange(a, request, marker, text, reply, at)
+}
+
+/// The brief as a checked turn. `reply` follows it, so it stays the latest message
+/// and "stop" still means the work it names.
+pub(crate) fn record_brief_turn(
+    a: &mut PersonalAssistant,
+    request: &str,
+    marker: String,
+    text: &str,
+    brief: crate::alfred::home::Asked,
+    reply: Option<String>,
+    at: u64,
+) -> String {
+    a.pending_handoffs.retain(|draft| draft.missing != crate::personal_handoff::HandoffSlot::Confirm);
+    let id = record_chat_receipt(a, request, marker, at);
+    a.post("human", "chat", text.trim().to_owned(), None, Some(id.clone()), at);
+    brief.post(a, &id, at);
+    if let Some(reply) = reply {
+        a.post("assistant", "chat", reply, None, Some(id.clone()), at);
+    }
+    a.prune_events();
+    id
 }
 
 fn record_exchange(a: &mut PersonalAssistant, request: &str, marker: String, text: &str, reply: String, at: u64) -> String {
