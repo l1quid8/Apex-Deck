@@ -12,8 +12,17 @@ use std::{
 const LABEL: &[u8] = b"EXPORTER-apex-deck-alfred-transfer-v1";
 const CLOSED: &str = "Alfred transfer stream closed";
 
+// The caller chooses the protocol before reading any peer input.
+#[derive(Clone, Copy)]
+pub(super) enum Mode {
+    Transfer,
+    #[cfg(any(test, feature = "test-support"))]
+    Status,
+}
+
 pub(super) struct Wire {
     connection: Connection,
+    label: &'static [u8],
     pub input: RecvStream,
     pub output: SendStream,
     pub complete: bool,
@@ -30,8 +39,13 @@ impl Drop for Wire {
 }
 
 impl Wire {
-    pub async fn open(connection: Connection, home: bool) -> Result<Self, String> {
-        if connection.alpn() != ALPN || connection.close_reason().is_some() {
+    pub async fn open(connection: Connection, home: bool, mode: Mode) -> Result<Self, String> {
+        let (alpn, label): (&[u8], &'static [u8]) = match mode {
+            Mode::Transfer => (ALPN, LABEL),
+            #[cfg(any(test, feature = "test-support"))]
+            Mode::Status => (status::ALPN, b"EXPORTER-apex-deck-alfred-status-v1"),
+        };
+        if connection.alpn() != alpn || connection.close_reason().is_some() {
             return Err("Expected a live Alfred transfer connection".into());
         }
         let (output, input) = if home {
@@ -42,6 +56,7 @@ impl Wire {
         .map_err(|_| CLOSED)?;
         Ok(Self {
             connection,
+            label,
             input,
             output,
             complete: false,
@@ -56,7 +71,7 @@ impl Wire {
         let context = u64::from(self.output.id()).to_be_bytes();
         let mut binding = [0; 32];
         self.connection
-            .export_keying_material(&mut binding, LABEL, &context)
+            .export_keying_material(&mut binding, self.label, &context)
             .map_err(|_| "Could not bind the Alfred transfer")?;
         Ok((*self.connection.remote_id().as_bytes(), binding))
     }

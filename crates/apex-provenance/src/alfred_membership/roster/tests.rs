@@ -658,3 +658,52 @@ fn delayed_renewal_uses_its_own_deadline_and_the_last_observed_expiry_time() {
         );
     }
 }
+
+#[test]
+fn signed_messages_follow_an_unbroken_agreement_across_unrelated_changes_only() {
+    let (mut phone, mut home, mut mac, mut pc) = setup();
+    let before = phone.open().head();
+    mac.enroll(&mut phone);
+    let issued = mac.open().head();
+    let service = mac.device().service;
+    pc.catch_up(&mut phone);
+    pc.enroll(&mut phone);
+    renew(&mut phone, &mut home, &mut [&mut mac, &mut pc]);
+    let original = home.open().work_routes(NOW).unwrap().1[&service];
+    let check = |node: &mut Node, at_home, head| {
+        node.open()
+            .check_message_origin(original, head, at_home, NOW)
+    };
+    check(&mut home, true, issued).unwrap();
+    check(&mut mac, false, issued).unwrap();
+    assert!(check(&mut phone, false, issued).is_err());
+    assert!(check(&mut pc, false, issued).is_err());
+    assert!(check(&mut mac, true, issued).is_err());
+    assert!(check(&mut home, true, before).is_err());
+    assert!(check(
+        &mut home,
+        true,
+        Head {
+            digest: [0; 32],
+            ..issued
+        }
+    )
+    .is_err());
+
+    let notice = mac.remove(Target::Computer(original.agreement)).unwrap();
+    home.open().observe(notice.clone()).unwrap();
+    assert!(check(&mut home, true, issued).is_err());
+    phone.leave(notice);
+    mac.catch_up(&mut phone);
+    mac.rotate_link();
+    mac.enroll(&mut phone);
+    renew(&mut phone, &mut home, &mut [&mut mac, &mut pc]);
+    home.restart();
+    assert!(check(&mut home, true, issued).is_err());
+    assert!(check(&mut mac, false, issued).is_err());
+    let fresh = home.open().work_routes(NOW).unwrap().1[&service];
+    let latest = home.open().head();
+    home.open()
+        .check_message_origin(fresh, latest, true, NOW)
+        .unwrap();
+}

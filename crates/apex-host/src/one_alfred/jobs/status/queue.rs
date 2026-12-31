@@ -5,7 +5,7 @@ use super::*;
 use crate::personal::authority_guard;
 
 pub(super) const QUEUE: &str = "alfred-home-jobs-v1.json";
-const MAX_THREAD: usize = 1024;
+pub(super) const MAX_THREAD: usize = 1024;
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -13,6 +13,9 @@ enum State {
     Queued,
     Sent,
     Accepted,
+    Resuming {
+        boot: Id,
+    },
     // Earlier queues could record these decisions without a target report.
     #[serde(alias = "Cancelled")]
     Stopping,
@@ -53,29 +56,46 @@ impl Ledger {
     }
 }
 
-pub(super) struct Home<'a> {
+type Signer<'a> = Box<dyn Fn(&Value) -> Result<Signed, String> + Send + Sync + 'a>;
+
+pub struct Home<'a> {
     host: &'a Host,
-    owner: (Id, Key),
-    signer: &'a Ed25519KeyPair,
+    pub(super) owner: (Id, Key),
+    signer: Signer<'a>,
     #[cfg(test)]
     pub(super) fail_after_publish: std::cell::Cell<bool>,
 }
 
 impl<'a> Home<'a> {
+    #[cfg(test)]
     pub(super) fn open(
         host: &'a Host,
         home: &Replica<'_>,
         signer: &'a Ed25519KeyPair,
         first: bool,
     ) -> Result<Self, String> {
+        Self::open_signed(host, home, signing_identity(signer), first, move |doc| {
+            sign(signer, doc)
+        })
+    }
+
+    /// Use the installed home identity only for the two closed confirmations.
+    /// No packet from a computer can supply a document to sign.
+    pub fn open_signed(
+        host: &'a Host,
+        home: &Replica<'_>,
+        identity: Key,
+        first: bool,
+        sign: impl Fn(&Value) -> Result<Signed, String> + Send + Sync + 'a,
+    ) -> Result<Self, String> {
         let owner = home.read_home()?;
-        if signing_identity(signer) != owner.1 {
+        if identity != owner.1 {
             return Err("Wrong Alfred queue signer".into());
         }
         let queue = Self {
             host,
             owner,
-            signer,
+            signer: Box::new(sign),
             #[cfg(test)]
             fail_after_publish: Default::default(),
         };
@@ -157,7 +177,9 @@ impl<'a> Home<'a> {
         for e in &mut ledger.entries {
             if now.saturating_sub(e.status.job.asked) >= DAY {
                 e.state = match e.state {
-                    State::Queued | State::Sent | State::Accepted => State::Expiring,
+                    State::Queued | State::Sent | State::Accepted | State::Resuming { .. } => {
+                        State::Expiring
+                    }
                     _ => continue,
                 };
                 changed = true;
@@ -169,7 +191,7 @@ impl<'a> Home<'a> {
         Ok((ledger, members))
     }
 
-    pub(super) fn enqueue(
+    pub fn enqueue(
         &self,
         home: &mut Replica<'_>,
         request: Id,
@@ -213,7 +235,7 @@ impl<'a> Home<'a> {
 
     /// Recover in insertion order. Inventory changes, including a rejoin
     /// under the same service key, can never redirect a saved ticket.
-    pub(super) fn pending(&self, home: &mut Replica<'_>, now: u64) -> Result<Vec<Ticket>, String> {
+    pub fn pending(&self, home: &mut Replica<'_>, now: u64) -> Result<Vec<Ticket>, String> {
         let _guard = authority_guard(self.host.store().folder());
         let (ledger, members) = self.refresh(home, now)?;
         Ok(ledger
@@ -234,14 +256,41 @@ impl<'a> Home<'a> {
             .collect())
     }
 
+    /// A final save can become visible before the caller hears back. Keep
+    /// those tickets discoverable after restart, separately from the work
+    /// queue. Retrieving an outcome still requires a live exchange.
+    pub fn completed(&self, home: &mut Replica<'_>, now: u64) -> Result<Vec<(Id, Ticket)>, String> {
+        let _guard = authority_guard(self.host.store().folder());
+        let (ledger, members) = self.refresh(home, now)?;
+        Ok(ledger
+            .entries
+            .iter()
+            .filter_map(|e| {
+                let scope = e.ticket.scope;
+                (members.get(&scope.machine) == Some(&scope)
+                    && matches!(
+                        e.state,
+                        State::Finished {
+                            acknowledged: true,
+                            ..
+                        }
+                    ))
+                .then_some((e.request, e.ticket))
+            })
+            .collect())
+    }
+
     /// A stop can be recorded offline. Even a queued copy needs the target's
     /// signed answer before the home can say whether the job stopped.
-    pub(super) fn cancel(&self, ticket: Ticket) -> Result<(), String> {
+    pub fn cancel(&self, ticket: Ticket) -> Result<(), String> {
         let _guard = authority_guard(self.host.store().folder());
         let mut ledger = self.load(false)?;
         let i = ledger.index(ticket)?;
         let e = &mut ledger.entries[i];
-        if matches!(e.state, State::Queued | State::Sent | State::Accepted) {
+        if matches!(
+            e.state,
+            State::Queued | State::Sent | State::Accepted | State::Resuming { .. }
+        ) {
             e.state = State::Stopping;
         }
         // Preserve an existing expiry or signed outcome. Retry the sync even
@@ -249,8 +298,159 @@ impl<'a> Home<'a> {
         self.save(&ledger)
     }
 
-    /// Hold the home lock through the in-process handoff so cancellation
-    /// cannot race a stale send. The target owns a different folder and lock.
+    fn certify(&self, value: Value) -> Result<Signed, String> {
+        let proof = (self.signer)(&value)?;
+        if verify(&self.owner.1, &proof)? != value {
+            return Err("Wrong Alfred home confirmation".into());
+        }
+        Ok(proof)
+    }
+
+    /// Publish the intent before any bytes are offered to a transport. Even
+    /// if a previous rename is visible, its directory sync may have failed.
+    pub(super) fn prepare(
+        &self,
+        home: &mut Replica<'_>,
+        scope: Scope,
+        ticket: Ticket,
+        now: u64,
+    ) -> Result<(Status, Action), String> {
+        let _guard = authority_guard(self.host.store().folder());
+        let (mut ledger, _) = self.refresh(home, now)?;
+        let i = ledger.index(ticket)?;
+        if scope != ticket.scope {
+            return Err("Changed Alfred work link".into());
+        }
+        if matches!(ledger.entries[i].state, State::Queued) {
+            ledger.entries[i].state = State::Sent;
+        }
+        self.save(&ledger)?;
+        let e = ledger.entries.swap_remove(i);
+        let action = match e.state {
+            State::Sent => Action::Accept,
+            State::Accepted => Action::Dispatch,
+            State::Stopping | State::Expiring => Action::Stop,
+            State::Resuming { boot } => {
+                Action::Resume(boot, self.certify(sync_document(ticket, boot))?)
+            }
+            State::Finished { report, .. } => {
+                Action::Ack(self.certify(receipt_document(ticket, &report.result))?)
+            }
+            State::Queued => return Err("Unpublished Alfred intent".into()),
+        };
+        Ok((e.status, action))
+    }
+
+    /// A poll can block between any two bytes, or before FIN. Check the
+    /// durable decision again under the same lock used for cancellation.
+    pub(super) fn with_current<T>(
+        &self,
+        home: &mut Replica<'_>,
+        status: &Status,
+        action: &Action,
+        check: impl FnOnce(&mut Replica<'_>) -> Result<u64, String>,
+        send: impl FnOnce() -> Result<T, String>,
+    ) -> Result<T, String> {
+        let _guard = authority_guard(self.host.store().folder());
+        let mut ledger = self.load(false)?;
+        let i = ledger.index(status.job.ticket()?)?;
+        if !ledger.entries[i].matches(status, action)? || home.read_home()? != self.owner {
+            return Err("Changed Alfred job before dispatch".into());
+        }
+        // Ownership locks and checking the entire ledger can take time.
+        // Sample membership and the job clock after all blocking work.
+        let at = check(home)?;
+        if matches!(
+            action,
+            Action::Accept | Action::Resume(..) | Action::Dispatch
+        ) && !at
+            .checked_sub(status.job.asked)
+            .is_some_and(|age| age < DAY)
+        {
+            if at >= status.job.asked {
+                ledger.entries[i].state = State::Expiring;
+                self.save(&ledger)?;
+            }
+            return Err("Expired or future Alfred job".into());
+        }
+        send()
+    }
+
+    /// Re-open after the asynchronous exchange. A delayed acceptance or
+    /// restart challenge cannot undo a newer cancellation or expiry. A
+    /// signed terminal result still describes what actually happened.
+    pub(super) fn apply(
+        &self,
+        home: &mut Replica<'_>,
+        status: &Status,
+        action: &Action,
+        reply: Reply,
+        now: u64,
+    ) -> Result<Option<Outcome>, String> {
+        let _guard = authority_guard(self.host.store().folder());
+        let (mut ledger, _) = self.refresh(home, now)?;
+        let ticket = status.job.ticket()?;
+        let i = ledger.index(ticket)?;
+        let e = &mut ledger.entries[i];
+        if e.status.thread != status.thread {
+            return Err("Changed Alfred status target".into());
+        }
+        let current = e.matches(status, action)?;
+        match reply {
+            Reply::Pending(Some(report)) if !matches!(action, Action::Ack(_)) => {
+                report.verify(ticket)?;
+                if let State::Finished { report: saved, .. } = &e.state {
+                    if saved.result != report.result {
+                        return Err("Conflicting Alfred status results".into());
+                    }
+                } else {
+                    e.state = State::Finished {
+                        report,
+                        acknowledged: false,
+                        expired: matches!(e.state, State::Expiring),
+                    };
+                }
+            }
+            _ if !current => return Ok(None),
+            Reply::Saved if matches!(action, Action::Ack(_)) => {
+                let State::Finished {
+                    report,
+                    acknowledged,
+                    expired,
+                } = &mut e.state
+                else {
+                    return Err("Expected a saved Alfred report".into());
+                };
+                let result = report.result.clone();
+                let ask_again = *expired && result == Outcome::Stopped;
+                *acknowledged = true;
+                self.save(&ledger)?;
+                if ask_again {
+                    return Err("Ask again before starting this Alfred job".into());
+                }
+                return Ok(Some(result));
+            }
+            Reply::Saved if matches!(action, Action::Accept | Action::Resume(..)) => {
+                e.state = State::Accepted;
+            }
+            Reply::Held(boot)
+                if matches!(
+                    action,
+                    Action::Accept | Action::Dispatch | Action::Resume(..)
+                ) =>
+            {
+                e.state = State::Resuming { boot };
+            }
+            Reply::Pending(None) => return Ok(None),
+            _ => return Err("Unexpected Alfred status response".into()),
+        }
+        self.save(&ledger)?;
+        Ok(None)
+    }
+
+    // Original two-replica harness, exercising the same transitions as the
+    // transport. A held job needs a second, fresh, signed round trip.
+    #[cfg(test)]
     pub(super) fn advance(
         &self,
         ticket: Ticket,
@@ -267,84 +467,36 @@ impl<'a> Home<'a> {
         if folder(self.host)? == folder(worker.host)? {
             return Err("Expected separate Alfred job endpoints".into());
         }
-        let _guard = authority_guard(self.host.store().folder());
-        let (mut ledger, _) = self.refresh(session.home, now)?;
-        let i = ledger.index(ticket)?;
-        if session.current(now)? != ticket.scope {
-            return Err("Changed Alfred work link".into());
+        for _ in 0..2 {
+            let scope = session.current(now)?;
+            let (status, action) = self.prepare(session.home, scope, ticket, now)?;
+            self.with_current(session.home, &status, &action, |_| Ok(now), || Ok(()))?;
+            let reply = worker.execute(session, &status, &action, now)?;
+            let held = matches!(reply, Reply::Held(_));
+            let result = self.apply(session.home, &status, &action, reply, now)?;
+            if !held {
+                return Ok(result);
+            }
         }
-        // An earlier rename may be readable even though syncing its directory
-        // failed. Confirm the send intent or result is durable before handing
-        // a request or a signed receipt to the worker.
-        if matches!(
-            ledger.entries[i].state,
-            State::Sent
-                | State::Finished {
-                    acknowledged: false,
-                    ..
-                }
-        ) {
-            self.save(&ledger)?;
-        }
-        let e = &mut ledger.entries[i];
-        match &mut e.state {
-            State::Finished {
-                report,
-                acknowledged,
-                expired,
-            } => {
-                let result = report.result.clone();
-                let ask_again = *expired && result == Outcome::Stopped;
-                if !*acknowledged {
-                    let proof = sign(self.signer, &receipt_document(ticket, &result))?;
-                    worker.status(session, &e.status, Step::Acknowledge(&proof), now)?;
-                    *acknowledged = true;
-                    self.save(&ledger)?;
-                }
-                if ask_again {
-                    return Err("Ask again before starting this Alfred job".into());
-                }
-                return Ok(Some(result));
-            }
-            State::Queued => {
-                e.state = State::Sent;
-                self.save(&ledger)?;
-            }
-            _ => {}
-        }
-
-        let e = &mut ledger.entries[i];
-        let reply = if matches!(e.state, State::Stopping | State::Expiring) {
-            worker.status(session, &e.status, Step::Stop, now)?
-        } else {
-            match worker.status(session, &e.status, Step::Accept, now)? {
-                Reply::Held(boot) => {
-                    // Construct the only document we may sign locally. Never
-                    // forward arbitrary bytes from a computer to the home key.
-                    let proof = sign(self.signer, &sync_document(ticket, boot))?;
-                    worker.status(session, &e.status, Step::Resume(&proof), now)?
-                }
-                Reply::Saved if matches!(e.state, State::Accepted) => {
-                    worker.status(session, &e.status, Step::Dispatch, now)?;
-                    worker.status(session, &e.status, Step::Poll, now)?
-                }
-                reply => reply,
-            }
-        };
-        e.state = match reply {
-            Reply::Saved => State::Accepted,
-            Reply::Pending(Some(report)) => {
-                report.verify(ticket)?;
-                State::Finished {
-                    report,
-                    acknowledged: false,
-                    expired: matches!(e.state, State::Expiring),
-                }
-            }
-            Reply::Pending(None) => return Ok(None),
-            Reply::Held(_) => return Err("Unexpected Alfred job hold".into()),
-        };
-        self.save(&ledger)?;
         Ok(None)
+    }
+}
+
+impl Entry {
+    fn matches(&self, status: &Status, action: &Action) -> Result<bool, String> {
+        if self.status.thread != status.thread || self.ticket != status.job.ticket()? {
+            return Ok(false);
+        }
+        Ok(match (&self.state, action) {
+            (State::Sent, Action::Accept)
+            | (State::Accepted, Action::Dispatch)
+            | (State::Stopping | State::Expiring, Action::Stop) => true,
+            (State::Resuming { boot }, Action::Resume(id, _)) => boot == id,
+            (State::Finished { report, .. }, Action::Ack(proof)) => {
+                verify(&self.ticket.scope.home, proof)?
+                    == receipt_document(self.ticket, &report.result)
+            }
+            _ => false,
+        })
     }
 }

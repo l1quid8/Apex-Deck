@@ -242,8 +242,8 @@ async fn actual_thread_status_rechecks_policy_replays_results_and_retires_on_off
         reboot.status(session, &last, Step::Dispatch, NOW)?;
         session.computer.off()?;
         assert!(reboot.status(session, &last, Step::Poll, NOW).is_err());
-        Worker::retire(host, session.computer)?;
-        Worker::retire(host, session.computer)?;
+        Worker::retire(host, session.computer, false)?;
+        Worker::retire(host, session.computer, false)?;
         assert!(Worker::open(host, id, keys.service, session, false, NOW).is_err());
         let bytes = authority_file::read(&host.store().root().join(RECEIPTS)).unwrap();
         let saved: Book = serde_json::from_slice(&bytes).unwrap();
@@ -285,7 +285,7 @@ async fn durable_stop_fresh_resume_interrupted_dispatch_and_pending_removal() ->
                 .status(session, &req, Step::Resume(&proof), NOW)
                 .is_err());
             // Simulate process loss after the durable attempt and before the effect.
-            reboot.locked(session, THREAD, NOW, |target, local| {
+            reboot.locked(session, THREAD, NOW, |target, local, _| {
                 target.start(&req.job, local, NOW)
             })?;
             let mut next = Worker::open(host, id, keys.service, session, false, NOW)?;

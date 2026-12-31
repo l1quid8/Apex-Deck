@@ -614,7 +614,7 @@ pub(crate) fn spend_hold(assistant: &PersonalAssistant, profile: &ParticipantCon
     })
 }
 
-fn cost_entry(purpose: &str, out: &ReasonOut, bytes_out: usize, endpoint: String, at: u64) -> CostEntry {
+pub(crate) fn cost_entry(purpose: &str, out: &ReasonOut, bytes_out: usize, endpoint: String, at: u64) -> CostEntry {
     CostEntry {
         at, purpose: purpose.into(), kind: "text".into(),
         source: if out.cost_micros.is_some() { CostSource::Reported } else { CostSource::Unknown },
@@ -623,7 +623,7 @@ fn cost_entry(purpose: &str, out: &ReasonOut, bytes_out: usize, endpoint: String
     }
 }
 
-fn read_only_request(system: String) -> TurnRequest {
+pub(crate) fn read_only_request(system: String) -> TurnRequest {
     TurnRequest { computer: None, system, turns: vec![], unseen: vec![], plan: false, access: Some(apex_core::Access::Read), effort_override: None, cwd: None, ..Default::default() }
 }
 
@@ -792,6 +792,9 @@ impl Host {
     /// Put interrupted work back where the worker can see it, after
     /// stopping any command the old service left running.
     pub(crate) fn personal_recover(&self) -> Result<(), String> {
+        // The shared worker can already be waiting on a provider when the
+        // ordinary worker starts. Only the lease holder may retire its claim.
+        let shared_lease = self.shared_reply.try_lock().ok();
         self.change_personal(|assistants| {
             for assistant in assistants {
                 let mut changed = false;
@@ -808,6 +811,10 @@ impl Host {
                     changed = true;
                 }
                 changed |= sandbox_mail::recover(assistant, now());
+                if shared_lease.is_some() && crate::one_alfred::handoff::answering(assistant) {
+                    crate::one_alfred::handoff::recover_chat(assistant)?;
+                    changed = true;
+                }
                 if assistant.recover() | changed { assistant.revision += 1; }
             }
             Ok(())
@@ -880,7 +887,8 @@ impl Host {
                     if adopted || self.sync_alfred_projects(assistant) == Ok(true) { assistant.revision += 1; }
                 }
                 let mut events = Vec::new();
-                let quiet = crate::one_alfred::handoff::quiet(assistant);
+                let shared_reply = crate::one_alfred::handoff::answering(assistant);
+                let quiet = crate::one_alfred::handoff::quiet(assistant) || shared_reply;
                 let mut order=assistant.events.iter().enumerate()
                     .filter(|(_,e)|e.state==EventState::Received && !(quiet && matches!(e.source,EventSource::Human {..}|EventSource::Internal {..})))
                     .map(|(i,_)|i).collect::<Vec<_>>();
@@ -918,6 +926,7 @@ impl Host {
                 }
                 // Paused: messages and controls above still go through, but no task starts.
                 for task in assistant.tasks.iter().filter(|t| t.status == TaskStatus::Queued && !assistant.paused && !people_only) {
+                    if limited && shared_reply && task.kind == TaskKind::Helper { continue; }
                     if out.len() >= max || heavy >= room { break; }
                     let mut keys = vec![format!("task:{id}:{}", task.id)];
                     // Unknown tools count as unsafe to repeat; the gateway then refuses them.
@@ -2414,6 +2423,10 @@ impl Host {
     async fn personal_run_stoppable(self: &Arc<Self>, tools: &WorkerTools, assistant_id: &str, task_id: &str, local: &str, stop: &tokio::sync::Notify) -> Result<(), String> {
         let claimed = self.change_assistant(assistant_id, |assistant| {
             let at = now();
+            if assistant.budget.daily_limit_micros.is_some() && crate::one_alfred::handoff::answering(assistant)
+                && assistant.tasks.iter().any(|t| t.id == task_id && t.kind == TaskKind::Helper) {
+                return Ok(None);
+            }
             if assistant.tasks.iter().any(|task| task.id == task_id && task.kind == TaskKind::Helper && task.status == TaskStatus::Queued)
                 && assistant.budget.daily_limit_micros.is_some_and(|limit| self.effective_personal_spent_today(assistant, at) >= limit) {
                 block_standing_task(assistant, task_id, "Today's daily limit is spent or reserved by work in progress. Change it in Settings, Advanced to run this helper.", at);

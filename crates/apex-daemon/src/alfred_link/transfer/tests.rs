@@ -85,6 +85,7 @@ async fn endpoint() -> Endpoint {
         .relay_mode(RelayMode::Disabled)
         .alpns(vec![
             ALPN.to_vec(),
+            status::ALPN.to_vec(),
             reads::ALPN.to_vec(),
             crate::remote::ALPN.to_vec(),
         ])
@@ -108,7 +109,10 @@ async fn dial(source: &Endpoint, home: &Endpoint, alpn: &[u8]) -> (Connection, C
     (out.unwrap(), incoming.unwrap())
 }
 
-fn joined(service: Installation<'_>, phone: Installation<'_>) -> ([u8; 16], Journal, Journal) {
+fn joined(
+    service: Installation<'_>,
+    phone: Installation<'_>,
+) -> ([u8; 16], Journal, Journal, Journal) {
     let (mut computer, mut mobile, mut server) = (Journal::new(), Journal::new(), Journal::new());
     let Site::Computer(device) = service.site else {
         panic!()
@@ -156,10 +160,12 @@ fn joined(service: Installation<'_>, phone: Installation<'_>) -> ([u8; 16], Jour
         ],
     };
     pc.renew(renewal.clone(), now).unwrap();
+    main.renew(renewal.clone(), now).unwrap();
     home.renew(renewal, now).unwrap();
     computer.committed();
+    mobile.committed();
     server.committed();
-    (attempt.id, computer, server)
+    (attempt.id, computer, server, mobile)
 }
 
 enum Case {
@@ -200,7 +206,7 @@ async fn exercise(case: Case) {
         signer: &link,
         ..service
     };
-    let (agreement, pc, home) = joined(
+    let (agreement, pc, home, _) = joined(
         service,
         Installation {
             site: Site::Phone,
@@ -282,7 +288,9 @@ async fn exercise(case: Case) {
         Case::Refuse => {
             let (wrong, _) = dial(&client, &server, crate::remote::ALPN).await;
             assert!(sender.send(wrong, service, key, NEXT).await.is_err());
-            let mut bad = Wire::open(incoming.clone(), true).await.unwrap();
+            let mut bad = Wire::open(incoming.clone(), true, Mode::Transfer)
+                .await
+                .unwrap();
             bad.output
                 .write_all(&(MAX_PROOF as u32 + 1).to_be_bytes())
                 .await
@@ -525,3 +533,6 @@ async fn loopback_local_off_or_forgotten_memory_resets_a_blocked_copy() {
 async fn loopback_wrong_protocol_oversized_proof_and_missing_link_key_cannot_pause_chat() {
     timeout(WAIT, exercise(Case::Refuse)).await.unwrap();
 }
+
+mod chat;
+mod routing;

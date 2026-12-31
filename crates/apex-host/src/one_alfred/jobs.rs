@@ -1,5 +1,5 @@
 //! Staged One Alfred routing, home queue and target receipts. Only the native status
-//! adapter can dispatch a read. There is no command or network entry point.
+//! adapter can dispatch a read. No production listener.
 use apex_provenance::alfred_membership::roster::work::Scope;
 use apex_provenance::{verify, Signed, DOMAIN};
 use ring::rand::{SecureRandom, SystemRandom};
@@ -8,7 +8,7 @@ use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 
-mod status;
+pub(super) mod status;
 
 type Id = [u8; 16];
 type Key = [u8; 32];
@@ -33,7 +33,7 @@ pub(super) enum Resource {
     File(Id),
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub(super) enum Platform {
     Mac,
     Windows,
@@ -160,14 +160,14 @@ pub(super) trait LocalPolicy {
 
 #[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub(super) struct Ticket {
+pub struct Ticket {
     scope: Scope,
     id: Id,
     content: Key,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub(super) enum Outcome {
+pub enum Outcome {
     Done(String),
     Failed(String),
     Stopped,
@@ -227,6 +227,8 @@ struct Target<F> {
     book: Book,
     save: F,
     uncertain: bool,
+    #[cfg(any(test, feature = "test-support"))]
+    status_reads: usize,
 }
 
 impl<F: FnMut(&[u8]) -> Result<(), String>> Target<F> {
@@ -298,6 +300,8 @@ impl<F: FnMut(&[u8]) -> Result<(), String>> Target<F> {
             book,
             save,
             uncertain: false,
+            #[cfg(any(test, feature = "test-support"))]
+            status_reads: 0,
         };
         if changed {
             target.persist()?;

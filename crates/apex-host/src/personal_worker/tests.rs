@@ -6974,6 +6974,105 @@ async fn a_settings_card_sets_aside_the_job_that_was_waiting_for_start() {
 }
 
 #[tokio::test]
+async fn limited_helper_waits_for_shared_reply_in_scheduler_and_at_dispatch() {
+    use crate::assistant_delegation::personal_cost_inflight;
+    let f = Fixture::new();
+    let tools = Fake::new(true).tools();
+    f.host.change_assistant(&f.id, |a| {
+        a.budget.daily_limit_micros = Some(50_000);
+        a.tasks.push(serde_json::from_value(serde_json::json!({
+            "id":"t-1","goal":"Helper: look","completionCriteria":[],"targetHost":"vps-test","fromEvent":"pe-1","assignment":"look",
+            "maxAttempts":2,"createdAt":0,"updatedAt":0,"class":"read","kind":"helper","runsDone":0,"receipts":[],"status":"queued"
+        })).unwrap());
+        Ok(())
+    }).unwrap();
+    let claim = || f.host.personal_claim(&tools, &HashSet::new(), 4, 4).unwrap();
+    assert_eq!(claim().len(), 1);
+    f.host.change_assistant(&f.id, |a| {
+        // A shared reply starts after the scheduler selects a helper. Only
+        // the claim marker is used here. No message is sent or answered.
+        a.extra.insert("alfredChatV1".into(), serde_json::json!([{
+            "sender":vec![2;32], "note":{"payload":"unused","signature":"unused"},
+            "in_context":true,"reply":"Started"
+        }]));
+        assert!(personal_cost_inflight(a, &[]));
+        Ok(())
+    }).unwrap();
+    assert!(claim().is_empty());
+    f.host.personal_run(&tools, &f.id, "t-1").await.unwrap();
+    assert_eq!(f.task().status, TaskStatus::Queued);
+    f.host.personal_recover().unwrap();
+    assert_eq!(claim().len(), 1);
+    let mut a = f.get();
+    assert!(!personal_cost_inflight(&a, &[]));
+    a.tasks[0].status = TaskStatus::Running;
+    assert!(personal_cost_inflight(&a, &[]));
+}
+
+#[tokio::test]
+async fn shared_reply_recovery_respects_the_lease_then_settles_without_membership() {
+    use crate::one_alfred::handoff::{answering, HomeChat};
+    use apex_provenance::{
+        alfred_membership::roster::{enrollment::Store, Roots},
+        Journal,
+    };
+
+    let f = Fixture::new();
+    let fake = Fake::new(true);
+    let tools = fake.tools();
+    f.host.personal_send(&f.id, "local-1", "Local question").unwrap();
+    let lease = f.host.shared_reply.try_lock().unwrap();
+    f.host.change_assistant(&f.id, |a| {
+        a.budget.daily_limit_micros = Some(50_000);
+        a.budget.unknown_cost_ok = false;
+        let host = endpoint(a.profile.as_ref().unwrap());
+        let previous = ReasonOut { cost_micros: Some(43), ..Default::default() };
+        a.add_cost(cost_entry("reply", &previous, 10, host.clone(), now()));
+        a.extra.insert("alfredChatV1".into(), serde_json::json!([{
+            "sender":vec![2;32], "note":{"payload":"unused","signature":"unused"},
+            "in_context":true, "reply":{"Dispatching":{"endpoint":host,"bytes":123}}
+        }]));
+        Ok(())
+    }).unwrap();
+    let held = |a: &PersonalAssistant| {
+        spend_hold(a, a.profile.as_ref().unwrap(), &a.events[0], a.spent_today(now())).is_some()
+    };
+    let claim = || f.host.personal_claim(&tools, &HashSet::new(), 1, 1).unwrap();
+    // Starting the ordinary worker cannot take a claim away from a live call.
+    f.host.personal_recover().unwrap();
+    let active = f.get();
+    assert!(answering(&active));
+    assert_eq!(active.costs.len(), 1);
+    assert!(!held(&active));
+    assert!(claim().is_empty());
+    drop(lease);
+
+    // An interrupted call still needs local settlement after renewal lapses.
+    let store = tokio::sync::Mutex::new(Store::new(Journal::new(), |_: &mut Journal| Ok(())).unwrap());
+    let owner = HomeChat {
+        home: &f.host,
+        store: &store,
+        uid: 1,
+        folder: "/home",
+        roots: Roots { alfred: [1; 16], home: [2; 32], phone: [3; 32], phone_endpoint: [4; 32] },
+    };
+    assert_eq!(owner.answer_next(&f.id, &tools).await, Err("Expired Alfred home membership".into()));
+    let recovered = f.get();
+    assert!(!answering(&recovered));
+    assert!(recovered.extra["alfredChatV1"][0]["reply"]["Unknown"]["at"].is_u64());
+    assert_eq!(recovered.costs.len(), 2);
+    let cost = &recovered.costs[1];
+    assert_eq!(cost.source, CostSource::Unknown);
+    assert_eq!(cost.micros, None);
+    assert_eq!(cost.bytes_out, 123);
+    assert!(held(&recovered));
+    f.host.personal_recover().unwrap();
+    assert_eq!(f.get().costs, recovered.costs);
+    assert_eq!(claim().len(), 1);
+    assert_eq!(fake.reason_calls.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
 async fn helpers_take_turns_only_within_a_daily_limit() {
     for limited in [false, true] {
         let f = Fixture::new();

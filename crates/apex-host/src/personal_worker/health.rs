@@ -177,6 +177,18 @@ impl Host {
         request: TurnRequest,
         roots: Vec<PathBuf>,
     ) -> Result<ReasonOut, String> {
+        self.personal_reason_checked(tools, assistant_id, profile, request, roots, |_| Ok(())).await
+    }
+
+    pub(crate) async fn personal_reason_checked(
+        &self,
+        tools: &WorkerTools,
+        assistant_id: &str,
+        profile: &ParticipantConfig,
+        request: TurnRequest,
+        roots: Vec<PathBuf>,
+        check: impl FnOnce(&PersonalAssistant) -> Result<(), String>,
+    ) -> Result<ReasonOut, String> {
         // This also fences admin follow-ups, briefs and status reports which
         // may have been prepared before the handoff was saved.
         {
@@ -192,6 +204,7 @@ impl Host {
                     return Err(why);
                 }
             }
+            check(owner)?;
         }
         let started = Instant::now();
         let result = (tools.reason)(profile.clone(), request, roots).await;

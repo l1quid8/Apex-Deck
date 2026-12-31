@@ -173,3 +173,38 @@ pub fn seed_search_store(host: &Arc<Host>, threads: usize, bytes_each: usize) ->
     }
     written
 }
+
+/// A saved, idle project thread on a disposable Host for the native routing trial.
+pub fn seed_alfred_status_thread(host: &Host, assistant: &str, thread: &str) -> Result<(), String> {
+    use crate::personal_workspace::{AssistantProjectBinding, ProjectRef, ProjectTools};
+    if !isolated(host.data_dir()) {
+        return Err("Expected an isolated status fixture".into());
+    }
+    let cwd = host
+        .personal_get(assistant)?
+        .allowed_folders
+        .first()
+        .cloned()
+        .ok_or("Missing fixture folder")?;
+    host.store()
+        .save_session(&serde_json::json!({"workspaces":[{"id":"w", "path":cwd}]}))?;
+    host.store().save_room(
+        thread,
+        &crate::storage::SavedRoom {
+            cwd: Some(cwd.clone()),
+            mounts: vec![],
+            snapshot: apex_core::Room::new(vec![], Default::default()).snapshot(),
+        },
+    )?;
+    host.change_assistant(assistant, |a| {
+        a.projects.push(AssistantProjectBinding {
+            project: ProjectRef {
+                host_id: a.host_id.clone(),
+                workspace_id: "w".into(),
+                cwd,
+            },
+            tools: ProjectTools::Full,
+        });
+        Ok(())
+    })
+}

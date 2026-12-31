@@ -21,8 +21,11 @@ pub const MAX_PACKET: usize = MAX_BYTES + MAX_PROOF;
 const HISTORY: &str = "alfred-history-v1.json";
 type Key = [u8; 32];
 
+mod chat;
 mod exchange;
 mod memory;
+pub(crate) use chat::{answering, new_conversation, recover as recover_chat};
+pub use chat::{HomeChat, MessageRef};
 use exchange::Cursor;
 pub use exchange::{Channel, Prepared, Side};
 
@@ -163,6 +166,8 @@ pub(crate) fn client_extra(a: &PersonalAssistant) -> serde_json::Map<String, ser
     extra.remove(SOURCE);
     extra.remove(IMPORTS);
     extra.remove(INBOX);
+    extra.remove(chat::OUTBOX);
+    extra.remove(chat::CHAT);
     extra.remove(memory::WITHDRAWALS);
     extra
 }
@@ -660,6 +665,28 @@ pub fn page(
     if !(1..=100).contains(&size) {
         return Err("Invalid history page size".into());
     }
+    read_page(home, id, from, size, None, authorize)
+}
+
+/// Select the exact committed question and answer, even when they span
+/// history pages. Both remain inert quotes. No memory accompanies them.
+pub fn exchange_page(
+    home: &Host,
+    id: &str,
+    message: MessageRef,
+    authorize: impl FnOnce([u8; 16], Key) -> Result<(), String>,
+) -> Result<Page, String> {
+    read_page(home, id, 0, 2, Some(message), authorize)
+}
+
+fn read_page(
+    home: &Host,
+    id: &str,
+    from: usize,
+    size: usize,
+    exact: Option<MessageRef>,
+    authorize: impl FnOnce([u8; 16], Key) -> Result<(), String>,
+) -> Result<Page, String> {
     let _guard = crate::personal::authority_guard(home.store().folder());
     let doc = home.store().personal()?.ok_or("Missing Alfred")?;
     let a = doc
@@ -680,13 +707,21 @@ pub fn page(
     let index = imports(a)?;
     let withdrawals = memory::withdrawals(a)?;
     let scope = &index.first().ok_or("Missing Alfred history")?.route;
-    let waiting = exchange::quotes(a, &index)?;
+    let mut waiting = chat::quotes(a, &index, exact)?;
+    if exact.is_none() {
+        waiting.extend(exchange::quotes(a, &index)?);
+    }
     for m in &index {
         if m.route.home_id != id || m.route.alfred != scope.alfred || m.route.home != scope.home {
             return Err("Mismatched history index".into());
         }
         let copy = archive.load(m)?;
         intersection(&a.privacy.allowed_endpoints, &copy.manifest.allowed, &model)?;
+        // A targeted read still verifies every committed archive and its
+        // restrictions, but never selects its quotes or facts for delivery.
+        if exact.is_some() {
+            continue;
+        }
         let withdrawn = withdrawals.iter().find(|w| w.seal == m.digest);
         for (position, row) in copy.rows.iter().enumerate() {
             match row {

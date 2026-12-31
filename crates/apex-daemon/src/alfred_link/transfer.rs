@@ -17,8 +17,10 @@ use base64::{engine::general_purpose::STANDARD, Engine};
 use iroh::{endpoint::Connection, SecretKey};
 use tokio::{sync::Mutex, time::timeout};
 
+#[cfg(any(test, feature = "test-support"))]
+pub mod status;
 mod wire;
-use wire::{frame, write, Wire};
+use wire::{frame, write, Mode, Wire};
 
 pub const ALPN: &[u8] = b"apex-deck/alfred-transfer/1";
 const READY: &[u8; 1] = b"1";
@@ -68,7 +70,15 @@ impl<F: FnMut(&mut Journal) -> Result<(), String>> Local<'_, F> {
     }
 
     async fn challenge(&self, connection: Connection) -> Result<(Wire, Link), String> {
-        let mut wire = Wire::open(connection, true).await?;
+        self.challenge_for(connection, Mode::Transfer).await
+    }
+
+    async fn challenge_for(
+        &self,
+        connection: Connection,
+        mode: Mode,
+    ) -> Result<(Wire, Link), String> {
+        let mut wire = Wire::open(connection, true, mode).await?;
         let (peer, binding) = wire.evidence()?;
         let (pending, head) =
             self.access(|roster| Ok((roster.start_link(peer, binding, now_ms())?, roster.head())))?;
@@ -102,6 +112,17 @@ impl<F: FnMut(&mut Journal) -> Result<(), String>> Local<'_, F> {
         service: Installation<'_>,
         key: Installation<'_>,
     ) -> Result<(Wire, Link), String> {
+        self.answer_for(connection, service, key, Mode::Transfer)
+            .await
+    }
+
+    async fn answer_for(
+        &self,
+        connection: Connection,
+        service: Installation<'_>,
+        key: Installation<'_>,
+        mode: Mode,
+    ) -> Result<(Wire, Link), String> {
         if !matches!(service.site, Site::Computer(_))
             || connection.remote_id().as_bytes() != &service.roots.home
             || key.uid != service.uid
@@ -114,7 +135,7 @@ impl<F: FnMut(&mut Journal) -> Result<(), String>> Local<'_, F> {
         {
             return Err("Expected one Alfred installation and its pinned home".into());
         }
-        let mut wire = Wire::open(connection, false).await?;
+        let mut wire = Wire::open(connection, false, mode).await?;
         let challenge = wire.proof().await?;
         let (answer, link) = self.access(|roster| {
             let (peer, binding) = wire.evidence()?;

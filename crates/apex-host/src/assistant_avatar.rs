@@ -678,6 +678,9 @@ impl Host {
                     }
                     let spent = self.effective_personal_spent_today(a, crate::personal::now());
                     if let Some(limit) = a.budget.daily_limit_micros {
+                        if crate::one_alfred::handoff::answering(a) {
+                            return Err("Wait for Alfred's shared reply to settle before making a picture.".into());
+                        }
                         match job.cost.as_ref().and_then(|c| c.micros) {
                             Some(c) if spent.saturating_add(c) <= limit => {}
                             None if spent < limit && a.budget.unknown_cost_ok => {}
@@ -1308,6 +1311,16 @@ mod tests {
         let mut next = job;
         next.generation_id = "over-budget".into();
         assert!(host.avatar_reserve(next.clone(), &profile).unwrap_err().contains("daily spending limit"));
+        assert_eq!(host.personal_get(&a.id).unwrap().costs.len(), 1);
+        // The remaining allowance cannot be promised to the image
+        // provider while a shared reply has an unsettled charge.
+        host.change_assistant(&a.id, |a| {
+            a.budget.daily_limit_micros = Some(40);
+            a.extra.insert("alfredChatV1".into(), json!([{"reply":"Started"}]));
+            Ok(())
+        }).unwrap();
+        next.generation_id = "during-reply".into();
+        assert!(host.avatar_reserve(next.clone(), &profile).unwrap_err().contains("shared reply"));
         assert_eq!(host.personal_get(&a.id).unwrap().costs.len(), 1);
         // No saved limit holds nothing.
         host.change_assistant(&a.id, |a| { a.budget.daily_limit_micros = None; Ok(()) }).unwrap();

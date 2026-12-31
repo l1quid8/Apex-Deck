@@ -12,6 +12,47 @@ pub struct Scope {
 }
 
 impl Replica<'_> {
+    /// The list may have advanced while a signed message waited offline.
+    /// It must still describe the same uninterrupted computer agreement.
+    /// A transport link alone is never evidence of a Send gesture.
+    pub fn check_message_origin(
+        &mut self,
+        scope: Scope,
+        issued_on: Head,
+        at_home: bool,
+        now: u64,
+    ) -> Result<(), String> {
+        match (self.site, at_home) {
+            (Site::Home, true) => (),
+            (Site::Computer(d), false) if d.service == scope.machine => (),
+            _ => return Err("Wrong Alfred message endpoint".into()),
+        }
+        if self.current_until(now)?.is_none() {
+            return Err("Alfred membership is no longer current".into());
+        }
+        let original = self.at(issued_on)?;
+        let member = original
+            .members
+            .get(&scope.machine)
+            .ok_or("Unknown Alfred sender")?;
+        if original.stopped
+            || self.work_scope(member) != scope
+            || self
+                .history
+                .iter()
+                .skip(issued_on.revision as usize + 1)
+                .any(|view| {
+                    view.stopped
+                        || view.members.get(&scope.machine).is_none_or(|m| {
+                            m.device != member.device || self.work_scope(m) != scope
+                        })
+                })
+        {
+            return Err("The Alfred sender's agreement changed".into());
+        }
+        Ok(())
+    }
+
     /// Local cleanup may be retried after disconnect or a lost Off reply.
     pub fn retired_work(&self) -> Option<Scope> {
         let (Site::Computer(device), Record::Removed { attempt, .. }) =

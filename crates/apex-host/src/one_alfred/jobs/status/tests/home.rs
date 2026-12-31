@@ -242,7 +242,7 @@ async fn interrupted_attempt_reports_unknown_and_removal_blocks_receipt() -> Res
                 serde_json::from_slice(&authority_file::read(&path).unwrap()).unwrap();
             let status: Status =
                 serde_json::from_value(data["entries"][0]["status"].clone()).unwrap();
-            worker.locked(session, THREAD, NOW, |target, local| {
+            worker.locked(session, THREAD, NOW, |target, local, _| {
                 target.start(&status.job, local, NOW)
             })?;
             let mut worker = Worker::open(host, id, keys.service, session, false, NOW)?;
@@ -415,8 +415,14 @@ async fn a_visible_result_needs_a_successful_save_before_acknowledgement() -> Re
             .enqueue(session.home, [1; 16], &[offer], THREAD, NOW, NOW)?
             .unwrap();
         queue.advance(ticket, &mut worker, session, NOW)?;
+        // Fail only the result save, after the separate intent sync.
+        let scope = session.current(NOW)?;
+        let (status, action) = queue.prepare(session.home, scope, ticket, NOW)?;
+        let reply = worker.execute(session, &status, &action, NOW)?;
         queue.fail_after_publish.set(true);
-        assert!(queue.advance(ticket, &mut worker, session, NOW).is_err());
+        assert!(queue
+            .apply(session.home, &status, &action, reply, NOW)
+            .is_err());
         let file = keys.hub.store().root().join(QUEUE);
         let data: Value = serde_json::from_slice(&authority_file::read(&file).unwrap()).unwrap();
         assert!(data["entries"][0]["state"]["Finished"].is_object());
@@ -450,7 +456,7 @@ async fn only_a_clean_off_ledger_can_rotate_and_retired_agreements_stay_retired(
         let before = authority_file::read(&path).unwrap();
         assert!(Target::load(next, Some(&before), |_| Ok(()), true).is_err());
         session.computer.off()?;
-        Worker::retire(host, session.computer)?;
+        Worker::retire(host, session.computer, false)?;
         let retired = authority_file::read(&path).unwrap();
         assert!(Target::open(next, Some(&retired), |_| Ok(())).is_err());
         let other_service = Scope {
@@ -480,6 +486,153 @@ async fn only_a_clean_off_ledger_can_rotate_and_retired_agreements_stay_retired(
         drop(target);
         assert!(Target::load(old, Some(&updated), |_| Ok(()), true).is_err());
         assert!(Worker::open(host, id, keys.service, session, true, NOW).is_err());
+        Ok(())
+    })
+}
+
+#[tokio::test]
+async fn delayed_accept_and_restart_challenge_cannot_replace_a_persisted_stop() -> Result<(), String>
+{
+    trial("home-stop-race", |host, id, session, keys, _, _| {
+        let queue = Home::open(keys.hub, session.home, keys.home, true)?;
+        let mut worker = Worker::open(host, id, keys.service, session, true, NOW)?;
+        let offer = worker.offer(session, THREAD, NOW)?;
+        for n in 1..=3 {
+            let ticket = queue
+                .enqueue(
+                    session.home,
+                    [n; 16],
+                    std::slice::from_ref(&offer),
+                    THREAD,
+                    NOW,
+                    NOW,
+                )?
+                .unwrap();
+            if n > 1 {
+                queue.advance(ticket, &mut worker, session, NOW)?;
+            }
+            let scope = session.current(NOW)?;
+            let (status, action) = queue.prepare(session.home, scope, ticket, NOW)?;
+            if n == 2 {
+                worker = Worker::open(host, id, keys.service, session, false, NOW)?;
+            }
+            let reply = worker.execute(session, &status, &action, NOW)?;
+            assert!(matches!(
+                (n, &reply),
+                (1, Reply::Saved) | (2, Reply::Held(_)) | (3, Reply::Pending(Some(_)))
+            ));
+            queue.cancel(ticket)?;
+            // A blocked sender may not write even a FIN after cancellation.
+            assert!(queue
+                .with_current(
+                    session.home,
+                    &status,
+                    &action,
+                    |_| Ok(NOW),
+                    || -> Result<(), String> { panic!("released stale bytes") }
+                )
+                .is_err());
+            let reopened = Home::open(keys.hub, session.home, keys.home, false)?;
+            reopened.apply(session.home, &status, &action, reply, NOW)?;
+            if n != 3 {
+                assert_eq!(reopened.advance(ticket, &mut worker, session, NOW)?, None);
+            }
+            let expected = if n == 3 {
+                Outcome::Done("idle".into())
+            } else {
+                Outcome::Stopped
+            };
+            assert_eq!(
+                reopened.advance(ticket, &mut worker, session, NOW)?,
+                Some(expected)
+            );
+            assert_eq!(
+                worker.target.book.rows.last().unwrap().used.is_some(),
+                n == 3
+            );
+        }
+        Ok(())
+    })
+}
+
+#[tokio::test]
+async fn late_expiry_before_fin_survives_reopening_and_clock_rollback() -> Result<(), String> {
+    trial("home-late-expiry", |host, id, session, keys, _, _| {
+        let queue = Home::open(keys.hub, session.home, keys.home, true)?;
+        let mut worker = Worker::open(host, id, keys.service, session, true, NOW)?;
+        let offer = worker.offer(session, THREAD, NOW)?;
+        let ticket = queue
+            .enqueue(session.home, [1; 16], &[offer], THREAD, NOW - DAY + 1, NOW)?
+            .unwrap();
+        let scope = session.current(NOW)?;
+        let (status, action) = queue.prepare(session.home, scope, ticket, NOW)?;
+        queue.with_current(session.home, &status, &action, |_| Ok(NOW), || Ok(()))?;
+        assert!(queue
+            .with_current(
+                session.home,
+                &status,
+                &action,
+                |_| Ok(NOW + 1),
+                || -> Result<(), String> { panic!("Released FIN after expiry") }
+            )
+            .is_err());
+        assert!(worker.target.book.rows.is_empty());
+        let reopened = Home::open(keys.hub, session.home, keys.home, false)?;
+        assert_eq!(reopened.advance(ticket, &mut worker, session, NOW)?, None);
+        assert_eq!(
+            reopened
+                .advance(ticket, &mut worker, session, NOW)
+                .unwrap_err(),
+            "Ask again before starting this Alfred job"
+        );
+        assert!(worker.target.book.rows[0].used.is_none());
+        Ok(())
+    })
+}
+
+#[tokio::test]
+async fn off_before_the_first_stream_retires_only_a_new_agreement() -> Result<(), String> {
+    trial("off-before-first", |host, id, session, keys, _, _| {
+        session.computer.off()?;
+        assert!(Worker::retire(host, session.computer, false).is_err());
+        Worker::retire(host, session.computer, true)?;
+        Worker::retire(host, session.computer, false)?;
+        let saved = authority_file::read(&host.store().root().join(RECEIPTS)).unwrap();
+        let ledger: Book = serde_json::from_slice(&saved).unwrap();
+        assert!(ledger.off && ledger.rows.is_empty());
+        assert!(Worker::open(host, id, keys.service, session, true, NOW).is_err());
+        Ok(())
+    })
+}
+
+#[tokio::test]
+async fn failed_final_sync_keeps_the_acknowledged_job_discoverable() -> Result<(), String> {
+    trial("home-final-sync", |host, id, session, keys, _, _| {
+        let queue = Home::open(keys.hub, session.home, keys.home, true)?;
+        let mut worker = Worker::open(host, id, keys.service, session, true, NOW)?;
+        let offer = worker.offer(session, THREAD, NOW)?;
+        let request = [5; 16];
+        let ticket = queue
+            .enqueue(session.home, request, &[offer], THREAD, NOW, NOW)?
+            .unwrap();
+        for _ in 0..2 {
+            assert_eq!(queue.advance(ticket, &mut worker, session, NOW)?, None);
+        }
+        let scope = session.current(NOW)?;
+        let (status, action) = queue.prepare(session.home, scope, ticket, NOW)?;
+        let reply = worker.execute(session, &status, &action, NOW)?;
+        queue.fail_after_publish.set(true);
+        assert!(queue
+            .apply(session.home, &status, &action, reply, NOW)
+            .is_err());
+        let reopened = Home::open(keys.hub, session.home, keys.home, false)?;
+        assert!(reopened.pending(session.home, NOW)?.is_empty());
+        assert!(reopened.completed(session.home, NOW)? == [(request, ticket)]);
+        assert_eq!(
+            reopened.advance(ticket, &mut worker, session, NOW)?,
+            Some(Outcome::Done("idle".into()))
+        );
+        assert_eq!(worker.status_reads(), 1);
         Ok(())
     })
 }

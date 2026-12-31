@@ -1,4 +1,4 @@
-//! Closed, in-process trial. The two native endpoints retain their own live
+//! Closed, read-only trial. The two native endpoints retain their own live
 //! connection evidence and journal locks. No task string or model call crosses
 //! the boundary. The only report is a thread's working/idle state.
 use super::*;
@@ -10,17 +10,27 @@ use crate::{
     personal_worker::{gateway, rooms},
     Host,
 };
+#[cfg(any(test, feature = "test-support"))]
+use apex_provenance::alfred_membership::roster::Link;
 use apex_provenance::{
-    alfred_membership::roster::{signing_identity, Link, Replica},
+    alfred_membership::roster::{signing_identity, Replica},
     sign,
 };
 use ring::signature::Ed25519KeyPair;
 
+#[cfg(any(test, feature = "test-support"))]
+pub mod protocol;
 mod queue;
 
 const RECEIPTS: &str = "alfred-jobs-v1.json";
-type Writer = Box<dyn FnMut(&[u8]) -> Result<(), String>>;
+type Writer = Box<dyn FnMut(&[u8]) -> Result<(), String> + Send>;
 
+trait Current {
+    fn sample(&self, at: u64) -> u64;
+    fn current(&mut self, now: u64) -> Result<Scope, String>;
+}
+
+#[cfg(test)]
 struct Session<'a, 'j> {
     home: &'a mut Replica<'j>,
     computer: &'a mut Replica<'j>,
@@ -31,7 +41,11 @@ struct Session<'a, 'j> {
     binding: Key,
 }
 
-impl Session<'_, '_> {
+#[cfg(test)]
+impl Current for Session<'_, '_> {
+    fn sample(&self, at: u64) -> u64 {
+        at
+    }
     fn current(&mut self, now: u64) -> Result<Scope, String> {
         let h =
             self.home
@@ -50,7 +64,7 @@ impl Session<'_, '_> {
     }
 }
 
-struct Offer {
+pub struct Offer {
     machine: Machine,
     scope: Scope,
     operation: Key,
@@ -194,7 +208,7 @@ impl LocalPolicy for Local<'_> {
     }
 }
 
-struct Worker<'a> {
+pub struct Worker<'a> {
     host: &'a Host,
     assistant: &'a str,
     service: &'a Ed25519KeyPair,
@@ -226,8 +240,19 @@ impl Report {
     }
 }
 
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+enum Action {
+    Accept,
+    Dispatch,
+    Resume(Id, Signed),
+    Stop,
+    Ack(Signed),
+}
+
 enum Step<'a> {
     Accept,
+    Recall,
     Dispatch,
     Stop,
     Resume(&'a Signed),
@@ -235,6 +260,8 @@ enum Step<'a> {
     Acknowledge(&'a Signed),
 }
 
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 enum Reply {
     Saved,
     Held(Id),
@@ -242,13 +269,25 @@ enum Reply {
 }
 
 impl<'a> Worker<'a> {
-    /// Only a first join can initialize storage. A lost ledger on recovery
-    /// must not turn a duplicate into a fresh attempt.
+    #[cfg(test)]
     fn open(
         host: &'a Host,
         assistant: &'a str,
         service: &'a Ed25519KeyPair,
         session: &mut Session<'_, '_>,
+        first: bool,
+        now: u64,
+    ) -> Result<Self, String> {
+        Self::open_local(host, assistant, service, session, first, now)
+    }
+
+    /// Only a first join can initialize storage. A lost ledger on recovery
+    /// must not turn a duplicate into a fresh attempt.
+    fn open_local(
+        host: &'a Host,
+        assistant: &'a str,
+        service: &'a Ed25519KeyPair,
+        session: &mut impl Current,
         first: bool,
         now: u64,
     ) -> Result<Self, String> {
@@ -295,25 +334,37 @@ impl<'a> Worker<'a> {
 
     /// The durable roster Off blocks delivery immediately. Erase the book
     /// even when disconnected, including on retry after interrupted cleanup.
-    fn retire(host: &Host, computer: &Replica<'_>) -> Result<(), String> {
+    pub fn retire(host: &Host, computer: &Replica<'_>, first: bool) -> Result<(), String> {
         let _lock = crate::personal::authority_guard(host.store().folder());
         let scope = computer
             .retired_work()
             .ok_or("Expected a retired local agreement")?;
         let path = host.store().root().join(RECEIPTS);
-        let saved = authority_file::read(&path).map_err(|e| e.to_string())?;
-        let mut target = Target::open(scope, Some(&saved), |bytes| {
-            authority_file::write(&path, bytes).map_err(|e| e.to_string())
-        })?;
+        let saved = match authority_file::read(&path) {
+            Ok(bytes) => Some(bytes),
+            // A fresh join may leave before its first job stream opens.
+            Err(e) if first && e.kind() == std::io::ErrorKind::NotFound => None,
+            Err(e) => return Err(e.to_string()),
+        };
+        let mut target = Target::load(
+            scope,
+            saved.as_deref(),
+            |bytes| authority_file::write(&path, bytes).map_err(|e| e.to_string()),
+            first,
+        )?;
         target.off()
     }
 
     fn locked<T>(
         &mut self,
-        session: &mut Session<'_, '_>,
+        session: &mut impl Current,
         thread: &str,
         now: u64,
-        run: impl FnOnce(&mut Target<Writer>, &Local<'_>) -> Result<T, String>,
+        run: impl FnOnce(
+            &mut Target<Writer>,
+            &Local<'_>,
+            &mut dyn FnMut() -> Result<u64, String>,
+        ) -> Result<T, String>,
     ) -> Result<T, String> {
         self.host.change_assistant(self.assistant, |assistant| {
             self.check_owner()?;
@@ -331,17 +382,24 @@ impl<'a> Worker<'a> {
                     route,
                     thread,
                 },
+                &mut || {
+                    if session.current(now)? != scope {
+                        return Err("Changed Alfred work agreement".into());
+                    }
+                    Ok(session.sample(now))
+                },
             )
         })
     }
 
     fn offer(
         &mut self,
-        session: &mut Session<'_, '_>,
+        session: &mut impl Current,
         thread: &str,
         now: u64,
     ) -> Result<Offer, String> {
-        self.locked(session, thread, now, |_, local| {
+        self.locked(session, thread, now, |_, local, current| {
+            let now = current()?;
             Ok(Offer {
                 scope: local.scope,
                 operation: local.operation(now)?,
@@ -363,16 +421,46 @@ impl<'a> Worker<'a> {
         })
     }
 
+    /// One request after a verified FIN. Recover the existing phase before
+    /// considering a dispatch. A lost result must never cause another read.
+    fn execute(
+        &mut self,
+        session: &mut impl Current,
+        req: &Status,
+        action: &Action,
+        now: u64,
+    ) -> Result<Reply, String> {
+        match action {
+            Action::Stop => self.status(session, req, Step::Stop, now),
+            Action::Ack(proof) => self.status(session, req, Step::Acknowledge(proof), now),
+            Action::Accept => self.status(session, req, Step::Accept, now),
+            Action::Resume(boot, proof) => match self.status(session, req, Step::Recall, now)? {
+                Reply::Held(current) if current == *boot => {
+                    self.status(session, req, Step::Resume(proof), now)
+                }
+                other => Ok(other),
+            },
+            Action::Dispatch => match self.status(session, req, Step::Recall, now)? {
+                Reply::Saved => {
+                    self.status(session, req, Step::Dispatch, now)?;
+                    self.status(session, req, Step::Poll, now)
+                }
+                other => Ok(other),
+            },
+        }
+    }
+
     fn status(
         &mut self,
-        session: &mut Session<'_, '_>,
+        session: &mut impl Current,
         request: &Status,
         step: Step<'_>,
         now: u64,
     ) -> Result<Reply, String> {
         let job = &request.job;
         let service = self.service;
-        self.locked(session, &request.thread, now, |target, local| {
+        self.locked(session, &request.thread, now, |target, local, current| {
+            let now = current()?;
             let ticket = job.ticket()?;
             local.current(job.scope, now)?;
             let report = |result| -> Result<Report, String> {
@@ -392,9 +480,17 @@ impl<'a> Worker<'a> {
                         _ => None,
                     }));
                 }
-                Step::Accept => {
+                Step::Accept | Step::Recall => {
                     local.authorize(job, now)?;
-                    match target.accept(job, local, now)? {
+                    // A dispatch or fresh confirmation refers to an acceptance
+                    // the home already observed. Missing evidence after a
+                    // target restore must never turn into a fresh acceptance.
+                    let phase = if matches!(step, Step::Recall) {
+                        target.book.rows[target.index(ticket)?].phase.clone()
+                    } else {
+                        target.accept(job, local, now)?
+                    };
+                    match phase {
                         Phase::Held => return Ok(Reply::Held(target.book.boot)),
                         Phase::Finished(result) => {
                             return Ok(Reply::Pending(Some(report(result)?)))
@@ -409,6 +505,22 @@ impl<'a> Worker<'a> {
                 }
                 Step::Dispatch => {
                     target.start(job, local, now)?;
+                    // Saving the attempt can straddle expiry. Recheck both
+                    // the live link and the job deadline at the actual read.
+                    let admitted = current().and_then(|at| {
+                        if !at.checked_sub(job.asked).is_some_and(|age| age < DAY) {
+                            return Err("Ask again before starting this Alfred job".into());
+                        }
+                        local.authorize(job, at)
+                    });
+                    if let Err(reason) = admitted {
+                        target.finish(ticket, Outcome::Stopped)?;
+                        return Err(reason);
+                    }
+                    #[cfg(any(test, feature = "test-support"))]
+                    {
+                        target.status_reads += 1;
+                    }
                     let busy = local.host.room_is_busy(&request.thread);
                     let state = if busy { "working" } else { "idle" };
                     target.finish(ticket, Outcome::Done(state.into()))?;

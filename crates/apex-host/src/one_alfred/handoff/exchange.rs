@@ -3,7 +3,7 @@
 use super::memory::Reconcile;
 use super::*;
 use apex_provenance::{
-    alfred_membership::roster::{Link, Replica},
+    alfred_membership::roster::{Head, Link, Replica},
     verify, Signed, DOMAIN,
 };
 use serde_json::{json, Value};
@@ -19,7 +19,7 @@ pub enum Side {
     Home,
 }
 
-type Check<'a> = dyn FnMut(Side, &Route, Key) -> Result<(), String> + 'a;
+type Check<'a> = dyn FnMut(Side, &Route, Key, Option<Head>) -> Result<(), String> + 'a;
 
 /// Use inside the current roster transaction. Obtain peer and binding from
 /// the same live connection as the Link. Do not send until the journal saves.
@@ -42,7 +42,7 @@ impl<'a> Channel<'a> {
     ) -> Self {
         Self {
             binding,
-            check: Box::new(move |side, pins, exporter| {
+            check: Box::new(move |side, pins, exporter, issued| {
                 let scope =
                     roster.check_work_link(link, peer, exporter, side == Side::Home, clock())?;
                 if scope.alfred != pins.alfred
@@ -52,6 +52,9 @@ impl<'a> Channel<'a> {
                 {
                     return Err("Wrong Alfred handoff agreement".into());
                 }
+                if let Some(head) = issued {
+                    roster.check_message_origin(scope, head, side == Side::Home, clock())?;
+                }
                 Ok(())
             }),
         }
@@ -60,19 +63,28 @@ impl<'a> Channel<'a> {
     #[cfg(any(test, feature = "test-support"))]
     pub fn fixture(
         binding: Key,
-        check: impl FnMut(Side, &Route, Key) -> Result<(), String> + 'a,
+        mut check: impl FnMut(Side, &Route, Key) -> Result<(), String> + 'a,
     ) -> Self {
         Self {
             binding,
-            check: Box::new(check),
+            check: Box::new(move |side, route, binding, _| check(side, route, binding)),
         }
     }
 
     fn authorize(&mut self, side: Side, pins: &Route) -> Result<(), String> {
+        self.check_origin(side, pins, None)
+    }
+
+    pub(super) fn check_origin(
+        &mut self,
+        side: Side,
+        pins: &Route,
+        issued: Option<Head>,
+    ) -> Result<(), String> {
         if self.binding == [0; 32] {
             return Err("Missing Alfred channel binding".into());
         }
-        (self.check)(side, pins, self.binding)
+        (self.check)(side, pins, self.binding, issued)
     }
 }
 
@@ -137,6 +149,7 @@ fn stopped(a: &PersonalAssistant, event: &PersonalEvent) -> bool {
 enum Body {
     Final(Snapshot),
     Line(Forward),
+    Message(Signed),
     Check(Reconcile),
 }
 
@@ -184,6 +197,14 @@ impl Prepared {
         if expected != proof {
             return Err("Receipt does not match the pending Alfred transfer".into());
         }
+        if proof["kind"] == chat::RECEIVED {
+            channel.authorize(Side::Source, &self.pins)?;
+            return path.confirm_message(
+                source,
+                serde_json::from_value(proof["seal"].clone())
+                    .map_err(|_| "Invalid Alfred message receipt")?,
+            );
+        }
         path.confirm_verified(
             source,
             proof,
@@ -229,6 +250,7 @@ impl Body {
         match self {
             Self::Final(copy) => Ok((copy.manifest.digest, None)),
             Self::Line(line) => Ok((line.seal, Some(line.cursor()?))),
+            Self::Message(note) => Ok((chat::digest(note), None)),
             Self::Check(check) => Ok((check.seal, None)),
         }
     }
@@ -298,7 +320,12 @@ impl Handoff {
 
     fn send_document(&self, binding: Key, body: &Body) -> Result<Value, String> {
         let (seal, cursor) = body.ticket()?;
-        let mut doc = self.document(SEND, binding, seal, cursor);
+        let kind = if matches!(body, Body::Message(_)) {
+            chat::TRANSFER
+        } else {
+            SEND
+        };
+        let mut doc = self.document(kind, binding, seal, cursor);
         if let Body::Line(Forward {
             stopped: Some(_),
             after,
@@ -448,11 +475,24 @@ impl Handoff {
         sign: impl FnOnce(&Value) -> Result<Signed, String>,
     ) -> Result<Option<Prepared>, String> {
         channel.authorize(Side::Source, &self.pins)?;
-        let body = match state(&source.personal_get(&self.pins.source_id)?)? {
-            Some(State::Joined { .. }) => match self.next_line(source, turn)? {
-                Some(line) => Body::Line(line),
-                None => return Ok(None),
-            },
+        let current = source.personal_get(&self.pins.source_id)?;
+        let body = match state(&current)? {
+            Some(State::Joined {
+                ref manifest,
+                pending,
+                ..
+            }) => {
+                if manifest.turn != turn || manifest.route != self.pins {
+                    return Err("Stale Alfred handoff".into());
+                }
+                if let Some(note) = self.next_message(&current, pending.is_some(), channel)? {
+                    Body::Message(note)
+                } else if let Some(line) = self.next_line(source, turn)? {
+                    Body::Line(line)
+                } else {
+                    return Ok(None);
+                }
+            }
             _ => Body::Final(self.seal(source, turn, call_active)?),
         };
         let (seal, cursor) = body.ticket()?;
@@ -467,6 +507,7 @@ impl Handoff {
         // delivery winning that race must prevent releasing stale bytes.
         source.change_assistant(&self.pins.source_id, |a| {
             check_source(a)?;
+            let message = matches!(packet.body, Body::Message(_));
             let (m, deadline) = match state(a)? {
                 Some(State::Sealed(m)) if cursor.is_none() => (m, None),
                 Some(State::Joined {
@@ -474,7 +515,7 @@ impl Handoff {
                     pending,
                     withdrawn,
                     ..
-                }) if cursor.is_some() && pending == cursor => {
+                }) if (cursor.is_some() || message) && pending == cursor => {
                     let (urgent, deadline) = Reconcile::pending(source, a, &manifest, &withdrawn)?;
                     if urgent {
                         return Err("Withdraw changed Alfred memories before sending chat".into());
@@ -483,7 +524,9 @@ impl Handoff {
                 }
                 _ => return Err("Stale Alfred transfer".into()),
             };
-            if m.digest != seal || m.route != self.pins || m.allowed != a.privacy.allowed_endpoints
+            if (!message && m.digest != seal)
+                || m.route != self.pins
+                || m.allowed != a.privacy.allowed_endpoints
             {
                 return Err("Changed Alfred handoff".into());
             }
@@ -491,7 +534,10 @@ impl Handoff {
             if matches!(&packet.body, Body::Line(line) if !line.current(a)) {
                 return Err("Queued Alfred message changed during signing".into());
             }
-            let expires = if let Body::Final(copy) = &mut packet.body {
+            let expires = if let Body::Message(note) = &packet.body {
+                let until = self.recheck_message(a, note, channel)?;
+                Some(until.min(deadline.unwrap_or(u64::MAX)))
+            } else if let Body::Final(copy) = &mut packet.body {
                 copy.require_current(a, now())?;
                 copy.rows
                     .iter()
@@ -505,7 +551,12 @@ impl Handoff {
             };
             Ok(Some(Prepared {
                 bytes: frame,
-                expected: self.document(COMMIT, channel.binding, seal, cursor),
+                expected: self.document(
+                    if message { chat::RECEIVED } else { COMMIT },
+                    channel.binding,
+                    seal,
+                    cursor,
+                ),
                 pins: self.pins.clone(),
                 binding: channel.binding,
                 revision: a.revision,
@@ -558,6 +609,10 @@ impl Handoff {
         match body {
             Body::Final(copy) => self.install(home, &copy)?,
             Body::Line(line) => self.store_line(home, line)?,
+            Body::Message(note) => {
+                self.store_message(home, note, channel)?;
+                doc = self.document(chat::RECEIVED, channel.binding, seal, None);
+            }
             Body::Check(check) => {
                 let kind = if check.apply(home, self)? {
                     COMMIT

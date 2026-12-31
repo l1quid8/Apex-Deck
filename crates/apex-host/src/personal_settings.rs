@@ -164,6 +164,7 @@ impl crate::Host {
     pub fn personal_conversation_new(&self, id: &str) -> Result<Changed, String> {
         self.changed(id, |assistant| {
             assistant.conversation_from = now();
+            crate::one_alfred::handoff::new_conversation(assistant)?;
             // New-conversation clears unresolved routing drafts without deleting task history.
             assistant.pending_handoffs.clear();
             Ok(())
