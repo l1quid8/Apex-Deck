@@ -74,7 +74,7 @@ import { composerCopy, doingNow, elapsed, headLine, heardFrom, isCommandLine, qu
 import { botIdentity, mentionable, mentionFor, slug } from "./slug";
 import { copyRenamer, savedToAgents, type CopyOutcome, type CopyRename } from "./agentRenames";
 import { nameForModel, uniqueName } from "./quickAdd";
-import { agentLabel, copiesUnderOriginals, copyOriginalId } from "./copyNames";
+import { changeRoster, copiesUnderOriginals, copyOriginalId, speakerLabel, threadNames, type ThreadRoster } from "./copyNames";
 import { addInOrder, batchLabel, checkBatch, lineupText, MAX_NEW_BOTS, splitAdded } from "./batchAdd";
 import { Fragment, memo, type CSSProperties, type ReactNode, type WheelEvent, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 
@@ -158,7 +158,7 @@ import { queueSync } from "./phoneQueue";
 import { handOffChoices, handOffLabel, moreDetailsText, partQuote, quoteFor, quoteTarget, replyText, replyLead, replyWith, type ReplyQuote } from "./reply";
 import { SelectionActions } from "./SelectionActions";
 import { MenuList } from "./Menu";
-import { messageAtOrigin, originRef, type ParentThread, parseOriginRef, placeSubThreads, START_NEW_SUB_THREAD, SUB_THREAD_FROM_REPLY, subThreadAnchor, subThreadUsed, type SubThreadRequest, type SubThreadTarget } from "./subThreads";
+import { originRef, type ParentThread, placeSubThreads, resolveThreadCitationSeq, START_NEW_SUB_THREAD, SUB_THREAD_FROM_REPLY, subThreadAnchor, subThreadUsed, type SubThreadRequest, type SubThreadTarget } from "./subThreads";
 import { ParentThreadLink, SubThreadLinks } from "./SubThreadLinks";
 import { checkingImages, imageInputNotice } from "./imageInput";
 import { attachedAudio, attachedImages, attachedVideos, attachmentName, isImage, replyAudio, replyImages, replyVideos, withAttachments, type Attachment } from "./attachments";
@@ -721,7 +721,11 @@ export function ChatPane({ onRunner, onRunnerStarted, tagThreads, onTagThread, m
   // Read when a thread is first made, so changing settings never restarts an open one.
   const defaults = useRef({ newThread, newBotAccess });
   defaults.current = { newThread, newBotAccess };
-  const [participants, setParticipants] = useState<ParticipantConfig[]>(profileMode ? profiles : []);
+  const [threadRoster, setThreadRoster] = useState<ThreadRoster<ParticipantConfig>>({ participants: profileMode ? profiles : [] });
+  const { participants, formerParticipants } = threadRoster;
+  const setParticipants = useCallback((next: React.SetStateAction<ParticipantConfig[]>) => {
+    setThreadRoster(before => changeRoster(before, typeof next === "function" ? next(before.participants) : next));
+  }, []);
   const [options, setOptions] = useState<RoomOptions>(newThread);
   const [entries, setEntries] = useState<Entry[]>([]);
   /** What this sub-thread was started from, as its machine saved it. */
@@ -1264,14 +1268,14 @@ export function ChatPane({ onRunner, onRunnerStarted, tagThreads, onTagThread, m
       );
   const noAddChoices = !remoteWorker && availablePresets.length === 0 && availableProfiles.length === 0;
 
-  const names = useMemo(() => new Map(participants.map((p) => [p.id, p.display_name])), [participants]);
-  const namesRef = useRef(names);
-  namesRef.current = names;
-  // An agent that left the chat keeps its messages, so keep the name it had here
-  // (or its Agents-tab name) rather than labelling them with its permanent id.
-  const lastNames = useRef(new Map<string, string>());
-  for (const p of [...profiles, ...participants]) lastNames.current.set(p.id, p.display_name);
-  const agentName = (id: string) => namesRef.current.get(id) ?? lastNames.current.get(id) ?? agentLabel(id, [...participants, ...profiles]);
+  // Retry and mention targets must never include former speakers.
+  const liveNames = useMemo(() => threadNames({ participants }), [participants]);
+  const namesRef = useRef(liveNames);
+  namesRef.current = liveNames;
+  const names = useMemo(() => threadNames(threadRoster), [threadRoster]);
+  const displayNames = useRef(names);
+  displayNames.current = names;
+  const agentName = (id: string) => speakerLabel(id, displayNames.current.get(id));
   const identities = useRef(new Map<string, AgentAppearance>());
   for (const p of remoteWorker ? participants : [...participants, ...profiles]) {
     identities.current.set(p.id, p.appearance ?? legacyAppearance(p.id));
@@ -1673,7 +1677,7 @@ export function ChatPane({ onRunner, onRunnerStarted, tagThreads, onTagThread, m
         setBusy(state.active.length > 0 || turnQueue.active);
         setDrafts(Object.fromEntries(state.active.map(id => [id, state.streams?.[id] ?? ""])));
         setChanges((saved.changes ?? []).map((c) => ({ seq: c.seq, by: c.by, change: { path: c.path, added: c.added, removed: c.removed, diff: "" } })));
-        setParticipants(saved.participants);
+        setThreadRoster({ participants: saved.participants, formerParticipants: saved.formerParticipants });
         setOptions(saved.options);
         setPins(saved.pins ?? []);
         setStartedFrom(saved.subThreadSeed ?? null);
@@ -1975,11 +1979,12 @@ export function ChatPane({ onRunner, onRunnerStarted, tagThreads, onTagThread, m
         setParticipants(next);
         onProfilesChange(next);
       } else if (editing) {
-        const saved = await backend.roomUpdateParticipant(pane.id, config, editingBase.current ?? undefined, cwd);
+        const saved = await backend.roomUpdateParticipant(pane.id, config, before ?? undefined, cwd);
         // Attach mode never creates the room: a popped view edits only while the owner has it open.
         if (!saved && attach) return setFormError("This chat isn't open in Deck right now. Return it to Deck and try again.");
         const actual = saved || (await backend.roomCreate(pane.id, [], { policy: "mention", max_bot_hops: 0, status_emojis: false }, "")).participants.find(p => p.id === config.id) || config;
-        if (!saved) setParticipants((list) => list.map((p) => (p.id === editing ? actual : p)));
+        // A newer roster event may have arrived while the save was in flight.
+        setParticipants((list) => list.map((p) => (p === before ? actual : p)));
         if (!remoteWorker && profiles.some(p => p.id === editing)) onProfilesChange(profiles.map(p => p.id === editing ? { ...p, appearance: config.appearance } : p));
       } else {
         const reason = membersBlocked ?? teammateBlock(pane, config);
@@ -2081,6 +2086,7 @@ export function ChatPane({ onRunner, onRunnerStarted, tagThreads, onTagThread, m
         turnQueue.items.forEach(item => turnQueue.remove(item.id));
         discardAnswerSettingsAfter(answerCurrent.current, 0);
         messageNumbers.truncate(0);
+        setThreadRoster(({ participants }) => ({ participants }));
         setTurnProgress({});
         loadedSteps.current = new Map();
         setStepsIndex(null);
@@ -2467,7 +2473,7 @@ export function ChatPane({ onRunner, onRunnerStarted, tagThreads, onTagThread, m
   const goBackPop = (message: Message) => {
     if (!goingBack || goingBack.message.seq !== message.seq) return null;
     const { kind, plan, scope, ticked } = goingBack;
-    const who = names.get(message.speaker.kind === "bot" ? message.speaker.id : "") ?? "the agent";
+    const who = message.speaker.kind === "bot" ? agentName(message.speaker.id) : "the agent";
     const showFiles = plan.available && plan.files.length > 0 && !(kind === "revert" && scope === "chat");
     const toggle = (path: string) => setGoingBack((g) => g && { ...g, ticked: g.ticked.includes(path) ? g.ticked.filter((p) => p !== path) : [...g.ticked, path] });
     return <div className="steer-pop goback-pop" role="dialog" aria-label={kind === "retry" ? "Retry?" : "Revert?"}
@@ -2562,7 +2568,7 @@ export function ChatPane({ onRunner, onRunnerStarted, tagThreads, onTagThread, m
   };
   const threadExport = async (): Promise<ThreadExport> => {
     await answersReady.current;
-    return { title: pane.title, participants, transcript: messagesOf(entries), pins, compaction: compactionOf(entries), answers: answerCurrent.current?.entries() };
+    return { title: pane.title, participants, formerParticipants, transcript: messagesOf(entries), pins, compaction: compactionOf(entries), answers: answerCurrent.current?.entries() };
   };
   /** Save the thread. Resolves with the path, "" when the browser started a download, or null if nothing was saved. */
   const saveExport = async (format: "markdown" | "json"): Promise<string | null> => {
@@ -3363,7 +3369,7 @@ export function ChatPane({ onRunner, onRunnerStarted, tagThreads, onTagThread, m
     if (images && images.blocked) return images.text;
     const unknown = to.length && to.every(id => now.serverLists[id] !== undefined)
       ? resolveServerRequests(servers, to.flatMap(id => now.serverLists[id])).unknown : [];
-    if (unknown.length) return `No server, app or plugin called "${unknown[0]}" for ${to.map(id => now.participants.find(p => p.id === id)?.display_name ?? id).join(", ")}`;
+    if (unknown.length) return `No server, app or plugin called "${unknown[0]}" for ${to.map(agentName).join(", ")}`;
     const missing = missingPicture(mediaSendsFor(to, now.participants, now.providerModels, pictures));
     return missing ? `${missing.name} needs a picture: attach one to animate.` : null;
   };
@@ -3795,24 +3801,11 @@ export function ChatPane({ onRunner, onRunnerStarted, tagThreads, onTagThread, m
       onCitationRevealed?.(citationReveal.id, false);
       return;
     }
-    let seq: number | null = null;
-    const seqMatch = /^seq:(\d+)$/.exec(ref);
-    const origin = parseOriginRef(ref);
-    if (origin !== null) {
-      seq = messageAtOrigin(messagesOf(entries), origin)?.seq ?? null;
-    } else if (seqMatch) {
-      seq = Number(seqMatch[1]);
-    } else {
-      const matched = entries.find(
-        (entry): entry is Extract<Entry, { kind: "message" }> =>
-          entry.kind === "message" && entry.message.clientMessageId === ref,
-      );
-      if (matched) seq = matched.message.seq;
-    }
+    const { seq, isOrigin } = resolveThreadCitationSeq(messagesOf(entries), ref);
     const row = seq !== null ? scroller.current?.querySelector<HTMLElement>(`[data-seq="${seq}"]`) : null;
     if (!row) {
       // A sub-thread's link still opened its parent; the reply it came from may just be reverted away.
-      onCitationRevealed?.(citationReveal.id, origin === null);
+      onCitationRevealed?.(citationReveal.id, !isOrigin);
       return;
     }
     const calm = window.matchMedia?.("(prefers-reduced-motion: reduce)").matches;

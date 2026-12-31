@@ -1354,3 +1354,22 @@ async fn replacement_needs_local_folder_and_exact_review_then_new_decision_and_f
     assert_eq!(a.schedules.len(), 1);
     assert!(a.schedules[0].paused && a.schedules[0].next_at.is_none());
 }
+
+#[tokio::test]
+async fn an_ignored_setting_offer_never_blocks_a_move() {
+    use crate::alfred::{home::Card, policy::Attention, proposals::{Change, Proposal}};
+    let pair = Pair::new();
+    let host = pair.local();
+    let blocker = || pair.inspect(Role::Source).blocker;
+    assert_eq!(blocker(), None);
+    chat(&host, ID, "offer", "keep me posted");
+    host.change_assistant(ID, |a| {
+        let change = Change::Attention { attention: Attention::Posted };
+        a.messages.last_mut().unwrap().card = Some(Card::Proposal { proposal: Proposal { change, words: "keep me posted".into(), accepted: None } });
+        Ok(())
+    })
+    .unwrap();
+    assert!(blocker().unwrap().contains("Finish pending"), "it was only just asked");
+    chat(&host, ID, "next", "What is running?");
+    assert_eq!(blocker(), None);
+}

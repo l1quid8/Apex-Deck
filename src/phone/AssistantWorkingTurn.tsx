@@ -1,19 +1,18 @@
 import type { CSSProperties } from 'react';
-import { Avatar } from '../Avatar';
-import { assistantAppearance } from '../assistantIdentity';
+import { AssistantWorkspaceAvatar, workspaceAvatarLook } from '../AssistantWorkspaceAvatar';
+import type { Backend } from '../backend';
 import type { PersonalLane, PersonalAssistantRecord } from '../personalAssistant';
 import { ParticleActivity } from '../ParticleActivity';
 import type { ThinkingIndicator } from '../thinkingMotion';
 
-export function AssistantWorkingTurn({ lane, event, busy, thinkingIndicator, onStop }: {
-  lane: PersonalLane; event: NonNullable<PersonalAssistantRecord['events']>[number];
+export function AssistantWorkingTurn({ lane, backend, event, busy, thinkingIndicator, onStop }: {
+  lane: PersonalLane; backend?: Backend; event: NonNullable<PersonalAssistantRecord['events']>[number];
   thinkingIndicator: ThinkingIndicator; busy: boolean; onStop?: () => void;
 }) {
-  const ref = lane.ref ?? { hostId: lane.assistant!.hostId, assistantId: lane.assistant!.id };
-  const look = assistantAppearance(ref, lane.assistant?.look);
+  const { ref, look } = workspaceAvatarLook(lane);
   const active = event.state === 'processing' && !lane.offline;
   return <section className="ph-msg ph-live" aria-busy="true">
-    <div className="ph-by" style={{ '--agent-color': look.color } as CSSProperties}><Avatar seed={look.seed} color={look.color} size="sm" working={active} /><span className="ph-by-text">{lane.name}</span></div>
+    <div className="ph-by" style={{ '--agent-color': look.color } as CSSProperties}><AssistantWorkspaceAvatar lane={lane} backend={backend} working={active} /><span className="ph-by-text">{lane.name}</span></div>
     <div className="ph-working">
       <div className="ph-grow">
         {active ? <ParticleActivity runKey={`assistant:${ref.hostId}:${ref.assistantId}:${event.id}`} prefs={thinkingIndicator} status="Thinking" />

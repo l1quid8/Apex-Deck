@@ -53,14 +53,21 @@ fn rejected_request<'a>(
     .then_some(&attempt.request_id)
 }
 
+pub(in crate::personal_handoff) enum ConsumeChatHandoff {
+    Skipped,
+    Held,
+    Staged,
+}
+
 impl crate::Host {
-    pub(super) fn consume_chat_handoff(
+    pub(in crate::personal_handoff) fn consume_and_stage_chat_handoff(
         self: &std::sync::Arc<Self>,
         before: &PersonalAssistant,
         original: &PendingHandoff,
         event_id: &str,
         confirming: bool,
-    ) -> Result<bool, String> {
+        prep: &crate::personal_worker::ResolvedHandoffPrep,
+    ) -> Result<ConsumeChatHandoff, String> {
         let waiting = confirming
             && self
                 .assistant_tasks
@@ -98,10 +105,10 @@ impl crate::Host {
                 || a.events.last().is_none_or(|e| e.id != event_id || e.state != EventState::Processing || !matches!(e.source, EventSource::Human { .. }))
                 || a.messages.last().is_none_or(|m| m.role != "human" || m.event_id.as_deref() != Some(event_id))
             {
-                return Ok(false);
+                return Ok(ConsumeChatHandoff::Skipped);
             }
             let at = now();
-            if confirming && (waiting || self.assistant_tasks.alfred_jobs(a, at, &[]).iter().any(|j| j.needs_you)) {
+            if confirming && (waiting || self.assistant_tasks.has_pending_decision(a)) {
                 let held = &mut a.pending_handoffs[0];
                 let plan = held.plan.as_deref().ok_or("The plan changed.")?;
                 let words = format!("I haven’t started this yet. Please check the other work that needs you first. Then ask me “what needs approval?” or tell me which agent to use.\n\n{plan}?");
@@ -109,11 +116,33 @@ impl crate::Host {
                 held.revision = held.revision.checked_add(1).ok_or("The request changed.")?;
                 held.updated_at_ms = at;
                 held.selection_event_ids.push(format!("reply:{event_id}"));
+                if let Some(confirm) = a.events.iter_mut().find(|e| e.id == event_id && e.state == EventState::Processing) {
+                    confirm.state = EventState::Done;
+                }
                 a.post("assistant", "chat", words, None, Some(event_id.to_owned()), at);
-                return Ok(false);
+                return Ok(ConsumeChatHandoff::Held);
+            }
+            if let crate::personal_worker::ResolvedHandoffPrep::Stage { prepared, retryable, .. } = prep {
+                self.stage_resolved_personal_handoff_locked(
+                    a,
+                    &original.source_event_id,
+                    prepared,
+                    *retryable,
+                )?;
             }
             a.pending_handoffs.clear();
-            Ok(true)
+            let markers = a
+                .extra
+                .entry("handoffConfirmEvents")
+                .or_insert_with(|| serde_json::json!({}));
+            markers
+                .as_object_mut()
+                .ok_or("Invalid handoff confirmation markers.")?
+                .insert(
+                    event_id.to_owned(),
+                    serde_json::json!(original.source_event_id),
+                );
+            Ok(ConsumeChatHandoff::Staged)
         })
     }
 
@@ -139,11 +168,19 @@ impl crate::Host {
             .checked_add(1)
             .ok_or("The request changed.")?;
         draft.updated_at_ms = at;
-        let Settled::Wait(next, question) =
+        let Settled::Wait(mut next, question) =
             self.settle_handoff(&current, &self.handoff_choices(&current)?, draft)
         else {
             return Ok(false);
         };
+        let access_block = next
+            .project
+            .as_ref()
+            .and_then(|project| crate::alfred::projects::may_work_in(&current, project).err());
+        if access_block.is_some() {
+            next.plan = None;
+            next.confirm_required = true;
+        }
         self.change_assistant(&before.id, |a| {
             if a.revision != current.revision
                 || self
@@ -154,7 +191,9 @@ impl crate::Host {
             {
                 return Ok(false);
             }
-            let words = if next.ready_for_consent() {
+            let words = if let Some(why) = &access_block {
+                format!("I kept your request, but I can’t start it yet: {why} Update my access in Settings first, or tell me to drop it.")
+            } else if next.ready_for_consent() {
                 format!("I kept your request. You can change the plan or try again.\n\n{question}")
             } else {
                 question

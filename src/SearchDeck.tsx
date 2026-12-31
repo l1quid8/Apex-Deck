@@ -2,7 +2,7 @@ import { useEffect, useLayoutEffect, useMemo, useRef, useState, type KeyboardEve
 import { createPortal } from "react-dom";
 import {
   GROUP_LABEL, TIER_1_KINDS, createSearch, emptyView, highlightParts, loadRecents, machineLine, parseQuery, pushRecent, saveRecents,
-  shownRows, showMoreLabel,
+  searchSpeaker, shownRows, showMoreLabel,
   type GroupKind, type MergedHit, type RecentPlace, type Recents, type SearchControl, type SearchFilters, type SearchMachine,
   type SearchPort, type SearchView, type SettingMatch,
 } from "./globalSearch.ts";
@@ -46,7 +46,7 @@ function detailOf(hit: MergedHit, manyMachines: boolean): string {
   else if (t.type === "setting") parts.push(hit.project ?? "");
   else {
     if (hit.project) parts.push(folderOf(hit.project));
-    if (t.type === "message") { if (hit.roomTitle) parts.push(hit.roomTitle); parts.push(t.speaker); }
+    if (t.type === "message") { if (hit.roomTitle) parts.push(hit.roomTitle); parts.push(searchSpeaker(t.speaker)); }
   }
   if (manyMachines && hit.machineName && t.type !== "setting") parts.push(hit.machineName);
   if (hit.trashed) parts.push("In Trash"); else if (hit.archived) parts.push("Archived");

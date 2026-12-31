@@ -20,7 +20,7 @@ const Attention = lazy(() => import("./parts/Attention.tsx"));
 const PAGES: Record<Exclude<PageId, "main">, ReturnType<typeof lazy>> = {
   photo: lazy(() => import("./parts/Photo.tsx")), exceptions: lazy(() => import("./parts/Exceptions.tsx")), interruptions: lazy(() => import("./parts/Interruptions.tsx")),
   connections: lazy(() => import("./parts/Connections.tsx")), github: lazy(() => import("./parts/GitHub.tsx")), google: lazy(() => import("./parts/Google.tsx")),
-  imessage: lazy(() => import("./parts/IMessage.tsx")), mac: lazy(() => import("./parts/Mac.tsx")), advanced: lazy(() => import("./parts/Advanced.tsx")),
+  imessage: lazy(() => import("./parts/IMessage.tsx")), mac: lazy(() => import("./parts/Mac.tsx")), actions: lazy(() => import("./home/Pages.tsx").then(pages => ({ default: pages.RecentActions }))), advanced: lazy(() => import("./parts/Advanced.tsx")),
 };
 /** One broken part never takes the page down. */
 class Part extends Component<{ name: string; children: ReactNode; readOnly?: string }, { error?: Error }> {
@@ -57,11 +57,9 @@ function Main() {
       <LinkRow label="Connections" onClick={() => go("connections")} />
       <LinkRow label="Memory" onClick={() => open("memory")} />
       {phone && openScheduled && <LinkRow label="Scheduled" onClick={openScheduled} />}
-      {!phone && <>
-        <LinkRow label="Watches and schedules" onClick={() => open("watches")} />
-        <LinkRow label="Recent actions" onClick={() => open("actions")} />
-        <LinkRow label="Notifications" onClick={() => open("notices")} />
-      </>}
+      {!phone && <LinkRow label="Watches and schedules" onClick={() => open("watches")} />}
+      <LinkRow label="Recent actions" onClick={() => phone ? go("actions") : open("actions")} />
+      {!phone && <LinkRow label="Notifications" onClick={() => open("notices")} />}
       <LinkRow label="Advanced" note={`Daily spending limit, Local only, remove ${name}`} onClick={() => go("advanced")} />
     </Group>
   </div>;
@@ -98,7 +96,7 @@ function Body({ phone }: { phone?: boolean }) {
       {readOnly && <p className="al-group-note">{readOnly}</p>}
       <Part name={page} key={page} readOnly={readOnly}><Sub /></Part>
     </div> : <Main />}
-    <Part name="Toast"><Toast /></Part>
+    {!phone && <Part name="Toast"><Toast /></Part>}
   </div>;
 }
 /** Desktop: sits in Alfred's own workspace. */
@@ -112,6 +110,7 @@ function Screen({ onClose }: { onClose: () => void }) {
   useEffect(() => { const el = dialog.current; if (el && !el.open) { el.showModal(); el.querySelector<HTMLElement>("[data-page-title]")?.focus({ preventScroll: true }); } return () => { if (el?.open) el.close(); }; }, []);
   return <dialog ref={dialog} className="al-screen" aria-label={title} onCancel={(e) => { e.preventDefault(); leave(); }} onKeyDown={(e) => { if (e.key === "Escape") e.stopPropagation(); }}>
     <header className="alfred-memory-header"><button type="button" className="alfred-memory-back" aria-label="Back" onClick={leave}><ArrowLeft size={20} /></button><h1 tabIndex={-1} data-page-title>{title}</h1><span /></header>
+    <Part name="Toast"><Toast /></Part>
     <div className="al-scroll"><Body phone /></div>
   </dialog>;
 }

@@ -7,7 +7,7 @@ import electron from 'electron';
 import { createServer } from 'vite';
 import { runElectronScenario } from './helpers/electron-test.mjs';
 
-test('desktop assistant actions fit narrow screens and the latest reply stays above the composer', async () => {
+test('desktop assistant actions fit narrow screens, the latest reply stays above the composer, and a brief opens on its headline', async () => {
   const temp = fs.mkdtempSync(path.join(os.tmpdir(), 'assistant-header-'));
   const html = `<div id="root"></div><script type="module">
     import React from 'react';
@@ -136,6 +136,27 @@ test('desktop assistant actions fit narrow screens and the latest reply stays ab
       await settle();
       return {initial,connected,keptFocus,expanded,updated,resized,returned,reading,disconnected,reopened,after,cleared,draft:workspace.querySelector('textarea').value};
     };
+    window.checkBrief = async height => {
+      const id = 'brief-'+height, now = Date.now(), ago = minutes => now-minutes*60000;
+      const work = n => ({threadId:'t'+n,title:'Thread '+n,who:['Claude'],projectName:'Website',at:ago(n),progress:null,now:null,failed:false});
+      const home = {at:now,watches:[],jobs:[],actions:[],finished:[1,2,3].map(work),running:[work(4)],needs:[
+        {id:'n1',threadId:'t5',threadTitle:'Thread 5',projectName:'Website',why:'Waiting for you',since:ago(5),from:'waiting'},
+        {id:'n2',threadId:null,threadTitle:'',projectName:'',why:'',since:ago(6),from:'alfred',decisionId:'n2',decisionKind:'approve',paramsHash:'h',title:'Email the invoice',detail:'',risky:true}]};
+      const personal = {name:'Alfred',hostName:'VPS',draftKey:id,ref:{hostId:'vps',assistantId:id},offline:false,home:async()=>home,
+        assistant:{id,hostId:'vps',name:'Alfred',tasks:[],events:[],messages:[
+          {id:id+'-ask',role:'human',kind:'chat',at:ago(2),text:'Catch me up. '.repeat(60)},
+          {id,role:'assistant',kind:'chat',at:ago(1),text:'Two things need you.',card:{kind:'brief'}}]}};
+      const chat = h(ApexAgentAll,{embedded:true,personal,voiceBackend:{onAssistantStream:async()=>()=>{}},personalLaneId:id,draftKey:id,workspaces:[],monitors:[]});
+      flushSync(() => root.render(h(AssistantWorkspace,{key:id,lane:personal,section:'chat',chat})));
+      document.querySelector('.assistant-workspace').style.height = height+'px';
+      for (let i=0;i<200&&!document.querySelector('.al-brief .al-work-row');i++) await new Promise(r => setTimeout(r,25));
+      await new Promise(r => setTimeout(r,800)); // It brings itself into view for the first 600 ms, and never again.
+      const box = sel => document.querySelector(sel).getBoundingClientRect();
+      const panel = box('.apex-agent-tabpanel'), composer = box('.assistant-thread-composer'), brief = box('.al-brief'), room = composer.top-panel.top;
+      return {height,headline:box('.al-brief h3').top>=panel.top,end:brief.bottom<=composer.top,fits:brief.height+40<=room,
+        underComposer:brief.height>room&&brief.height+40<=panel.height,
+        times:[...new Set([...document.querySelectorAll('.al-brief .al-work-when')].map(time=>Math.round(time.getBoundingClientRect().right)))]};
+    };
   </script>`;
   const server = await createServer({cacheDir:path.join(temp,'vite'),server:{port:0}, logLevel:'error',
     plugins:[{name:'assistant-header',configureServer(s){
@@ -174,6 +195,13 @@ test('desktop assistant actions fit narrow screens and the latest reply stays ab
           assert.equal(cleared,true);
           assert.equal(draft,'Keep this draft');
         }
+        const briefs = [];
+        for (const height of [420,520,620,720,820]) briefs.push(await run('checkBrief('+height+')'));
+        for (const brief of briefs) {
+          assert.ok(brief.headline && (brief.end || !brief.fits),'a brief opens on its headline, and shows its end too when there is room: '+JSON.stringify(briefs));
+          assert.equal(brief.times.length,1,'the times line up, with or without a thread to open: '+JSON.stringify(brief));
+        }
+        assert.ok(briefs.some(brief=>brief.fits)&&briefs.some(brief=>brief.underComposer),'the heights cover a brief that fits, and one that only seems to: '+JSON.stringify(briefs));
         app.exit(0);
       }).catch(error=>{console.error(error);app.exit(1)});`);
     const result = await runElectronScenario(electron,main,temp,{attempts:1, timeoutMs:process.platform==='win32'?150000:60000});

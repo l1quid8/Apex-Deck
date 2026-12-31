@@ -259,10 +259,10 @@ const scenario = `
             const input = document.querySelector('.apex-agent-all-input').getBoundingClientRect();
             const row = feedback.getBoundingClientRect();
             const dismiss = feedback.querySelector('button').getBoundingClientRect();
-            return getComputedStyle(feedback).position === 'static' && row.top >= input.bottom &&
-              row.bottom <= frame.getBoundingClientRect().bottom && feedback.scrollWidth <= feedback.clientWidth &&
+            return getComputedStyle(feedback).position === 'static' && row.bottom <= input.top &&
+              row.top >= frame.getBoundingClientRect().top && feedback.scrollWidth <= feedback.clientWidth &&
               dismiss.width >= 44 && dismiss.height >= 44;
-          }, width), true, 'feedback stays clear of the input at ' + width);
+          }, width), true, 'feedback stays above the input at ' + width);
         }
         await run(() => document.querySelector('.ph-feedback button').click());
         await wait(() => !document.querySelector('.ph-feedback'));

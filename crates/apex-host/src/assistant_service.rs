@@ -10,7 +10,6 @@ use crate::{
     assistant_conversation::{
         self, ConversationEvidence, ConversationRequest, ConversationStatus, ThreadChoice,
     },
-    assistant_delegation::same_project_path as same_project_folder,
     assistant_git,
     assistant_tasks::{
         AssistantTask, HumanRequest, TaskDestination, TaskMode, TaskOutcome, TaskOwner, TaskStatus,
@@ -867,7 +866,13 @@ impl Host {
                         .store()
                         .room(&parent_id)?
                         .ok_or("Selected destination chat was not found.")?;
-                    if !saved.cwd.as_deref().is_some_and(|cwd| same_project_folder(cwd, &owner.cwd)) {
+                    if !self.room_in_project(
+                        &parent_id,
+                        saved.cwd.as_deref(),
+                        &owner.workspace_id,
+                        &owner.host_id,
+                        &owner.cwd,
+                    ) {
                         return Err("Selected thread is not in the assigned project.".into());
                     }
                     let available: std::collections::HashSet<_> = saved
@@ -888,17 +893,23 @@ impl Host {
                         parent_id.clone(),
                         Vec::new(),
                         saved.snapshot.options,
-                        Some(owner.cwd.clone()),
+                        saved.cwd.clone().or_else(|| Some(owner.cwd.clone())),
                     )?;
                     self.handle(&parent_id)?
                 }
             };
-            if parent
+            let parent_cwd = parent
                 .context
                 .cwd
                 .as_deref()
-                .is_none_or(|cwd| !same_project_folder(&cwd.to_string_lossy(), &owner.cwd))
-            {
+                .map(|cwd| cwd.to_string_lossy().into_owned());
+            if !self.room_in_project(
+                &parent_id,
+                parent_cwd.as_deref(),
+                &owner.workspace_id,
+                &owner.host_id,
+                &owner.cwd,
+            ) {
                 return Err("Selected thread is not in the assigned project.".into());
             }
             Some(parent)
@@ -2155,7 +2166,7 @@ impl Host {
                 if destination.new_thread || destination.workers.len()!=1 {return Err("Choose one configured worker in a saved project chat.".into());}
                 let parent=destination.thread_id.as_deref().ok_or("Choose a saved project worker chat.")?;
                 let saved=self.store().room(parent)?.ok_or("Worker configuration is unavailable.")?;
-                if !saved.cwd.as_deref().is_some_and(|cwd|same_project_folder(cwd,&input.owner.cwd)) {return Err("Worker chat is outside this task’s exact project folder.".into());}
+                if !self.room_in_project(parent, saved.cwd.as_deref(), &input.owner.workspace_id, &input.owner.host_id, &input.owner.cwd) {return Err("Worker chat is outside this task’s exact project folder.".into());}
                 let selected:Vec<_>=saved.snapshot.participants.into_iter().filter(|profile|destination.workers.contains(&profile.id.to_string())).collect();
                 if selected.len()!=1 {return Err("Selected worker is not in that project chat.".into());}
                 verify_task_workers(&selected)?;
@@ -2837,7 +2848,7 @@ impl Host {
                         .store()
                         .room(thread_id)?
                         .ok_or("Selected destination chat was not found.")?;
-                    if !saved.cwd.as_deref().is_some_and(|cwd|same_project_folder(cwd, &input.owner.cwd)) {
+                    if !self.room_in_project(thread_id, saved.cwd.as_deref(), &input.owner.workspace_id, &input.owner.host_id, &input.owner.cwd) {
                         return Err(
                             "Selected destination chat is outside the assigned project.".into()
                         );
@@ -3913,7 +3924,7 @@ mod tests {
         let task_id=task.id.clone();
         let (monitor_tx,monitor_rx)=std::sync::mpsc::channel();
         let (approval_tx,approval_rx)=std::sync::mpsc::channel();
-        let observed=crate::personal::with_personal_lock_for_test(|| {
+        let observed=crate::personal::with_personal_lock_for_test(f.host.store().folder(), || {
             let host=f.host.clone();let runtime=f.runtime.handle().clone();let owner=f.owner.clone();
             std::thread::spawn(move || {
                 let result=runtime.block_on(host.assistant_task_action(AssistantActionInput {task_id:task.id,revision:task.revision,owner,action:"approve".into(),mode:Some(TaskMode::ReadOnly),text:None,destination:task.destination,new_worker_profiles:vec![],checks:None,spend_limit_micros:None}));
@@ -4362,7 +4373,7 @@ mod tests {
         {
             // Assistant tools delete under this lock; notification must not
             // re-enter personal result reconciliation and deadlock.
-            let _authority = crate::personal::authority_guard();
+            let _authority = crate::personal::authority_guard(f.host.store().folder());
             f.host.room_delete("parent".into()).unwrap();
         }
 
@@ -5738,22 +5749,31 @@ mod tests {
         let before = serde_json::to_value(f.host.store().room(&child).unwrap().unwrap().snapshot).unwrap();
         let handle = f.host.handle(&child).unwrap();
         for curate in [false, true] {
-            let held = f.runtime.block_on(handle.lock_checkout_exclusive());
-            let clones = Arc::strong_count(&handle.room);
-            let (host, id) = (f.host.clone(), child.clone());
-            let command = f.runtime.spawn(async move {
-                if curate { host.room_curate(id).await.map(|_| ()) } else { host.room_compact(id).await }
+            let result = f.runtime.block_on(async {
+                let held = handle.lock_checkout_exclusive().await;
+                let mut command = Box::pin(async {
+                    if curate {
+                        f.host.room_curate(child.clone()).await.map(|_| ())
+                    } else {
+                        f.host.room_compact(child.clone()).await
+                    }
+                });
+                // Polling once drives the command synchronously past its first
+                // archive check and registers its wait on `handle.lock_checkout()`,
+                // without relying on `Arc::strong_count` while prior attempt
+                // teardown can drop its own room handle concurrently.
+                if let std::task::Poll::Ready(early) = futures::poll!(&mut command) {
+                    panic!("curate: {curate} finished before waiting on checkout: {early:?}");
+                }
+                let mark = f.host.mark_archiving(&child);
+                drop(held);
+                let res = tokio::time::timeout(TASK_WAIT, command)
+                    .await
+                    .unwrap_or_else(|_| panic!("curate: {curate} timed out waiting after checkout release"));
+                drop(mark);
+                res
             });
-            // Past the first check once it has cloned the handle.
-            let deadline = std::time::Instant::now() + TASK_WAIT;
-            while Arc::strong_count(&handle.room) == clones {
-                assert!(std::time::Instant::now() < deadline);
-                std::thread::sleep(std::time::Duration::from_millis(5));
-            }
-            let mark = f.host.mark_archiving(&child);
-            drop(held);
-            assert_eq!(f.runtime.block_on(command).unwrap(), Err(ARCHIVED.to_string()), "curate: {curate}");
-            drop(mark);
+            assert_eq!(result, Err(ARCHIVED.to_string()), "curate: {curate}");
         }
         assert_eq!(serde_json::to_value(f.host.store().room(&child).unwrap().unwrap().snapshot).unwrap(), before);
     }

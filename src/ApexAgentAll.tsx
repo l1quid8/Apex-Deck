@@ -2,6 +2,7 @@ import { useHostConnection } from './useHostConnection';
 import { PendingMessages } from './alfred/PendingMessages';
 import { assistantIdentityKey } from './assistantIdentity.ts';
 import { AlfredProvider } from './alfred/useAlfred';
+import { Brief } from './alfred/home/Home';
 import { Pill } from './alfred/home/Pill';
 import AlfredToast from './alfred/parts/Toast';
 import { AlfredAvatarMenu, AlfredBrowserDialog, type AlfredAvatarActions } from './phone/AlfredAvatarMenu';
@@ -185,6 +186,8 @@ export function ApexAgentAll({ workspaces, monitors, onReply, onMutate, onSetUp,
   const pendingReply=pendingReplies.find(e=>e.state==='processing')??pendingReplies[0];
   const replyWorking = pendingReply?.state === 'processing' && !personal?.offline;
   const homeEnabled = !!(assistant && personal?.home && alfredBackend);
+  // Drawn from how things stand now. Older briefs keep the words they were sent with.
+  const newestBrief = homeEnabled ? assistant?.messages?.filter(message => message.card?.kind === 'brief').at(-1)?.id : undefined;
   const [stream, setStream] = useState<{ backend: Backend; owner: string; event: string; text: string } | null>(null);
   useEffect(() => {
     setStream(null);
@@ -831,7 +834,7 @@ export function ApexAgentAll({ workspaces, monitors, onReply, onMutate, onSetUp,
           {showPhoneSend && <button type="submit" className="ph-send assistant-phone-send" aria-label={busy ? "Sending…" : queueCopy?.sendLabel ?? "Send"} disabled={sendDisabled}><ArrowUp size={21}/></button>}</>}
         {embedded&&round.send&&<button type="submit" className="round-send" aria-label="Send" disabled={busy||attachmentState.pending||attachmentState.hasErrors||(!text.trim()&&!hasFiles)}>↑</button>}</>;
   const composerToolsView = <ApexAgentComposerTools phone={phone && !embedded} render={phone && !embedded
-    ? (tools, tray) => <>{tray}{dictationError && <p className="ph-caption warn ph-dictate-error" role="alert"><span>{dictationError}</span><button type="button" className="ph-dictate-error-dismiss" aria-label="Dismiss dictation error" onClick={() => setDictationError('')}>×</button></p>}<PhoneComposerRow tools={tools} inputClassName={!phoneTab && phoneCall?.live ? 'ph-in-call' : dictating ? 'ph-dictating' : undefined}>{composerField}{composerControls}</PhoneComposerRow></>
+    ? (tools, tray) => <>{tray}<PhoneComposerRow tools={tools} inputClassName={!phoneTab && phoneCall?.live ? 'ph-in-call' : dictating ? 'ph-dictating' : undefined}>{composerField}{composerControls}</PhoneComposerRow></>
     : (tools, tray) => <>{tray}<ThreadComposerBox>{tools}<div className="composer-field">{composerField}</div>{composerControls}</ThreadComposerBox></>} draftKey={draftKey} ref={composerTools} value={text} disabled={busy} onChange={(value) => { stopDictation(true); setDictationError(''); setText(value); setCaret(composerInput.current?.selectionStart ?? value.length); }} inputRef={composerInput} menuRef={composerMenu} planOn={planOn} participants={lanes.map((lane) => ({ id: lane.id, display_name: lane.name, mention: laneHandles.get(lane.id) }))} servers={serversByLane[composerLane] ?? []} serverStatus={serverStatusByLane[composerLane]} includeAll={!!onOverview && !filterWorkspaceId} allMentionDetail="Ask across projects" onTools={composerLane === PERSONAL && assistant ? homeEnabled ? onAlfredSettings : () => setPanelOpen('connections') : undefined} folderUnavailableReason={pickFolderUnavailableReason} filesUnavailableReason={!saveAttachment ? 'File attachments are unavailable on this destination.' : undefined} trigger={dictating ? null : findTrigger(text, caret)}
           saveAttachment={saveAttachment && !selectedTaskContext ? (name, bytes) => {
             if (busy || sending.current) throw new Error('Wait until the current message finishes before adding attachments.');
@@ -873,6 +876,7 @@ export function ApexAgentAll({ workspaces, monitors, onReply, onMutate, onSetUp,
       ? <time className="alfred-dot-day" dateTime={date.toISOString()}>{day} {clock(at)}</time>
       : <div className="assistant-conversation-day">{date.toLocaleDateString(undefined, { month: 'long', day: 'numeric' })}</div>;
   };
+  const offlineDraft = phoneTab && personalDraft && personal?.offline;
   const conversation = <TaskViewContext.Provider value={taskContextValue}><section className={`apex-agent ${embedded ? 'assistant-conversation thread-chat' : 'widget'} apex-agent-all${phoneTab ? ' apex-agent-dot' : ''}${phoneTab && phoneCall?.live ? ' is-in-call' : ''}`} role="region" aria-label={conversationName} data-alfred-view={phoneTab ? view : undefined} onKeyDown={onEscape}>
     {phoneTab ? <header className="alfred-dot-header">
       <span aria-hidden="true" />
@@ -902,6 +906,9 @@ export function ApexAgentAll({ workspaces, monitors, onReply, onMutate, onSetUp,
       </div>}
     </header>}
     {phoneTab && assistant && personal && view === 'chat' && phoneCall && <div className="alfred-dot-call-banner-slot" ref={setPhoneCallBanner} />}
+    {phone && homeEnabled && <div className="al-home-toast"><AlfredToast /></div>}
+    {offlineDraft && view === 'chat' && <div className="alfred-offline" role="status">{canQueueOffline ? 'Offline · Messages queue here' : 'Offline'}</div>}
+    {phone && !embedded && dictationError && <p className="ph-caption warn ph-dictate-error" role="alert"><span>{dictationError}</span><button type="button" className="ph-dictate-error-dismiss" aria-label="Dismiss dictation error" onClick={() => setDictationError('')}>×</button></p>}
     {filterWorkspaceId && <div className="apex-agent-filter-bar" role="status"><span>Showing {filterName} only</span><button type="button" onClick={() => onClearFilter?.()}>Show all</button></div>}
     {error && <div className="apex-agent-error" role="alert">{error}</div>}
     {view === 'chat' && personal?.transferReviews?.map(review => <details className="al-transfer-review" key={assistantIdentityKey(review.owner)}>
@@ -955,7 +962,7 @@ export function ApexAgentAll({ workspaces, monitors, onReply, onMutate, onSetUp,
       {history.shown.map(({ workspaceId, project, message, ...entry }, entryIndex) => {
         const item = 'personal' in entry ? entry.personal as AssistantConversationMessage : null;
         if (item) {
-          const personalBubble = `${phone ? "ph-msg " : ""}assistant-chat-message ${message.role} apex-agent-personal`;
+          const personalBubble = `${phone ? "ph-msg " : ""}assistant-chat-message ${message.role} apex-agent-personal${item.id === newestBrief ? ' al-wide' : ''}`;
           const personalBody = <>
             <small className={`apex-agent-message-meta${phoneTab && lanes.length <= 1 && !item.legacy ? ' alfred-dot-redundant-author' : ''}`}>
               {embedded && item.role !== 'human' && assistantAvatar}
@@ -966,6 +973,7 @@ export function ApexAgentAll({ workspaces, monitors, onReply, onMutate, onSetUp,
             {item.role === 'human' ? <><p>{message.text}</p>{phone && phoneAssistantBackend && <PhonePictures paths={attachedImages(message.text)} read={phoneAssistantBackend.readAttachment} blocked={personal!.offline ? `${personal!.hostName} is offline.` : null} />}</>
               : item.kind === 'chat' && item.role === 'assistant' && !item.outside && !item.card
               ? <div className={`apex-agent-message-body${phone ? " ph-md" : ""}`}><Markdown text={message.text} onOpen={openMessageLink} /></div>
+              : item.id === newestBrief ? <Brief message={item} />
               : <p style={{ whiteSpace: 'pre-wrap', overflowWrap: 'anywhere' }}>{message.text}</p>}
           </>;
           const personalActions = (item.role === 'human' || item.role === 'assistant') ? <ApexAgentMessageActions work={messageWork(item, currentMenu)} compact={phone} mine={item.role === 'human'} text={item.text} at={item.at} stateKey={messageStateKey(assistant!.hostId, PERSONAL, item.id)} onRetry={item.role === 'assistant' && sendPersonal ? () => sendPersonal(retryMessageText(item.text)) : undefined} onRevert={item.role === 'human' ? () => restoreMessage(PERSONAL, item.text) : undefined} reactions={item.reactions} disabled={busy || !!personal?.offline} onReply={!attachmentLane || attachmentLane === PERSONAL ? () => {
@@ -1041,7 +1049,7 @@ export function ApexAgentAll({ workspaces, monitors, onReply, onMutate, onSetUp,
           </div>
         </article>
       )}
-      {phone && pendingReply && personal && <AssistantWorkingTurn thinkingIndicator={thinkingIndicator} key={pendingReply.id} lane={personal} event={pendingReply} busy={busy} onStop={personal.cancelReply ? () => void run(() => personal.cancelReply!(pendingReply.id)) : undefined} />}
+      {phone && pendingReply && personal && <AssistantWorkingTurn backend={phoneAssistantBackend} thinkingIndicator={thinkingIndicator} key={pendingReply.id} lane={personal} event={pendingReply} busy={busy} onStop={personal.cancelReply ? () => void run(() => personal.cancelReply!(pendingReply.id)) : undefined} />}
       {pendingDelivery && pendingCount > 0 && <PendingMessages delivery={pendingDelivery} offline={!!personal?.offline} />}
       {!filterWorkspaceId && personal?.problem && <article className="assistant-chat-message assistant"><small>{personal.name} · {personal.hostName}</small><p>{personal.problem}</p></article>}
       {!filterWorkspaceId && personal?.setUp && !monitors.length && <div className="apex-agent-intro"><strong>Your assistant can live on {personal.hostName}.</strong><p>It keeps one conversation that stays there when {LOCAL_HOST_REFERENCE} is closed. Choose “Set up assistant on {personal.hostName}” from ⋯.</p></div>}
@@ -1074,9 +1082,7 @@ export function ApexAgentAll({ workspaces, monitors, onReply, onMutate, onSetUp,
           }}>Attach design · {availableDesign?.path}</button>}
       </div>}
       {phone && planOn && <ComposerPlanControl onPlan={()=>setPlanOn(false)}/>}
-      {phoneTab && personalDraft && personal?.offline
-        ? <div className="alfred-offline" role="status">{canQueueOffline ? 'Offline · Messages queue here' : 'Offline'}</div>
-        : homeEnabled && phone && <Pill phone />}
+      {homeEnabled && phone && !offlineDraft && <Pill phone />}
       {composerToolsView}
       {homeEnabled && !phone && <Pill />}
       <div className="apex-agent-all-compose-row" hidden={embedded || (phone && !!assistant && composerLane === PERSONAL && !globalReply && lanes.length <= 1 && !selectedTaskContext && !attachmentLane && !replyQuotes.length)}><small className="apex-agent-muted apex-agent-all-destination">{selectedTaskContext ? `Reply to ${selectedTaskContext.project} · ${selectedTaskContext.label}` : globalReply ? 'About all projects' : (attachmentLane ?? replyQuotes[0]?.laneId ?? target) === PERSONAL ? `To ${personalTag}` : attachmentLane || replyQuotes.length ? `About ${laneNames[attachmentLane ?? replyQuotes[0]!.laneId] ?? 'Project'} · fixed for this reply` : target ? `About ${laneNames[target]}` : ''}{!selectedTaskContext && lanes.length > 1 && !replyQuotes.length && !attachmentLane ? ' · name a project to switch' : ''}{attachmentState.paths.length ? ` · ${attachmentState.paths.length} attachment${attachmentState.paths.length === 1 ? '' : 's'}` : ''}</small>{!phone && <button className="primary apex-agent-all-send" disabled={sendDisabled}>{embedded?<><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 20V4m-6 6 6-6 6 6"/></svg><span className="sr-only">{busy?'Sending…':'Send'}</span></>:busy ? 'Sending…' : 'Send'}</button>}</div>
@@ -1084,8 +1090,8 @@ export function ApexAgentAll({ workspaces, monitors, onReply, onMutate, onSetUp,
     {!embedded && calling && personal && <PersonalCall lane={personal} onEnd={() => setCalling(false)} />}
     {alfredBrowserOpen && personal && <AlfredBrowserDialog lane={personal} onClose={() => setAlfredBrowserOpen(false)} />}
     {embedded&&voiceHeader&&createPortal(<VoiceSessionStrip settings={voice.settings} candidates={voice.candidates} who={voice.who}/>,voiceHeader)}
-    {busy && <div className="apex-agent-busy" role="status">Saving…</div>}
-    {homeEnabled && <div className="al-home-toast"><AlfredToast /></div>}
+    {busy && <div className={phone ? "sr-only" : "apex-agent-busy"} role="status">Saving…</div>}
+    {!phone && homeEnabled && <div className="al-home-toast"><AlfredToast /></div>}
   </section></TaskViewContext.Provider>;
   if (!homeEnabled || !personal || !alfredBackend) return <AlfredProvider disabled>{conversation}</AlfredProvider>;
   return <AlfredProvider lane={personal} backend={alfredBackend} phone={phone} machineName={personal.hostName}

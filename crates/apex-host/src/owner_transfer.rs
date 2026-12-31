@@ -504,7 +504,7 @@ impl Host {
             }
             _ => None,
         };
-        let _guard = personal::authority_guard();
+        let _guard = personal::authority_guard(self.store().folder());
         let local = self.local_host_id()?;
         let source = authority.role == Role::Source;
         if &local

@@ -142,20 +142,6 @@ export function useAlfredHome(): { home: AlfredHome | null; loading: boolean; er
   return { home: snap.home, loading: snap.loading, error: snap.error, refresh: store.refresh };
 }
 
-export function useNeedActions(): {
-  sending: ReadonlySet<string>; done: ReadonlyMap<string, DoneNeed>;
-  approve(need: AlfredHomeNeed): Promise<void>; decline(need: AlfredHomeNeed): Promise<void>; answer(need: AlfredHomeNeed, text: string): Promise<void>;
-} {
-  const { lane, name, machineName, say } = useAlfred(), store = homeStore(lane), snap = useSyncExternalStore(store.subscribe, store.get);
-  const send = (need: AlfredHomeNeed, answer: Answer) => store.answer(need, answer, { name, machineName, say });
-  return {
-    sending: snap.sending, done: snap.done,
-    approve: need => send(need, { approve: true }),
-    decline: need => send(need, { approve: false }),
-    answer: (need, text) => text.trim() ? send(need, { text: text.trim() }) : Promise.resolve(),
-  };
-}
-
 /** "just now", "6 min ago", "2 hr ago", "yesterday", "Dec 20". */
 export function ago(at: number, now = Date.now()): string {
   const minutes = Math.floor((now - at) / 60_000);

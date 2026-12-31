@@ -217,10 +217,7 @@ pub(crate) fn competing_non_handoff(a: &PersonalAssistant) -> bool {
                     state,
                     State::Question | State::Review | State::Proposed | State::Paused | State::Uncertain
                 )
-        }) || a.messages.iter().any(|m| {
-        m.at > a.conversation_from
-            && matches!(&m.card,Some(crate::alfred::home::Card::Proposal { proposal }) if proposal.accepted.is_none())
-    })
+        }) || crate::alfred::proposals::waiting(a).is_some()
 }
 
 fn in_flight(a: &PersonalAssistant) -> bool {
@@ -276,6 +273,11 @@ pub(crate) fn chat_actions(a: &PersonalAssistant, at: u64) -> ChatActions {
         && ((last.role == "system" && matches!(last.kind.as_str(), "approval" | "progress"))
             || receipt.is_some_and(|s| s.starts_with("menu:") || s.starts_with("reviewed:")));
     out
+}
+
+/// He has work of his own in this conversation that could still be stopped.
+pub(crate) fn has_work(a: &PersonalAssistant) -> bool {
+    !work(a).is_empty()
 }
 
 fn project_note(a: &PersonalAssistant) -> Option<&'static str> {
@@ -429,6 +431,8 @@ impl Host {
         }
         let action = intent(&input.text).ok_or("Please answer the current question directly.")?;
         let prefix = format!("chat-reply:{}:", fingerprint(&input));
+        let whats_running = input.target == ChatReplyTarget::Review && action == Intent::Review { work: true, index: None };
+        let mut brief = if whats_running { self.asked_brief(&input.assistant_id) } else { None };
         let (event_id, duplicate, stop) = self.change_assistant(&input.assistant_id, |a| {
             if a.host_id != input.expected_host_id || self.local_host_id()? != input.expected_host_id {
                 return Err("Reconnect to the original conversation before replying.".into());
@@ -472,7 +476,7 @@ impl Host {
             } else {
                 let allowed = chat_actions(a, at);
                 if !presented(a).is_some_and(|s| s.starts_with("reviewed:"))
-                    && self.assistant_tasks.alfred_jobs(a, at, &[]).iter().any(|j| j.needs_you)
+                    && self.assistant_tasks.has_pending_decision(a)
                 {
                     return Err("Another question is waiting. Ask me to review this request first.".into());
                 }
@@ -558,7 +562,13 @@ impl Host {
                     _ => return Err(CHANGED.into()),
                 }
             };
-            let id = record_chat_turn(a, &input.request_id, format!("{prefix}{state}"), &input.text, words, at);
+            // The brief already says nothing is running, unless there is something to add.
+            let alone = state == "empty" && project_note(a).is_none();
+            let marker = format!("{prefix}{state}");
+            let id = match brief.take().filter(|b| alone || !b.empty) {
+                Some(brief) => record_brief_turn(a, &input.request_id, marker, &input.text, brief, (!alone).then_some(words), at),
+                None => record_chat_turn(a, &input.request_id, marker, &input.text, words, at),
+            };
             if state == PROJECT_QUESTION {
                 a.messages.last_mut().ok_or(CHANGED)?.outside = Some(OutsideSource::Report);
             }

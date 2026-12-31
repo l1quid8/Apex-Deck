@@ -4643,6 +4643,7 @@ impl Host {
             }
             let mut saved = checkpoint.clone();
             saved.snapshot.participants = participants.clone();
+            saved.snapshot.former_participants = room.former_participants().to_vec();
             saved.snapshot.agent_copies = room.agent_copies().clone();
             saved.snapshot.untagged_responders = room.untagged_responders();
             saved.snapshot.import_profiles = room.import_profiles().clone();
@@ -5539,9 +5540,7 @@ impl Host {
                     .and_then(shown)
             })
     }
-    /// The names agents go by now in `thread` (falling back to former members
-    /// so kicked original workers still keep their names), for text a person or
-    /// a model reads; an id stands in only for an agent the thread never knew.
+    /// Names for text a person or model reads, including departed workers.
     pub(crate) fn agent_names(&self, thread: &str, ids: &[String]) -> Vec<String> {
         let (participants, former) = self
             .handle(thread)
@@ -5563,17 +5562,17 @@ impl Host {
             .unwrap_or_default();
         ids.iter()
             .map(|id| {
-                participants
+                let name = participants
                     .iter()
                     .find(|p| p.id.as_str() == id)
-                    .map(|p| p.display_name.clone())
+                    .map(|p| p.display_name.as_str())
                     .or_else(|| {
                         former
                             .iter()
                             .find(|p| p.id.as_str() == id)
-                            .map(|p| p.display_name.clone())
-                    })
-                    .unwrap_or_else(|| id.clone())
+                            .map(|p| p.display_name.as_str())
+                    });
+                apex_core::agent_label(id, name).to_owned()
             })
             .collect()
     }
@@ -6106,7 +6105,7 @@ impl Host {
         self: &Arc<Self>,
         id: String,
         participant: ParticipantConfig,
-        check: &(dyn Fn() -> Result<Option<std::sync::MutexGuard<'static, ()>>, String>
+        check: &(dyn Fn() -> Result<Option<crate::personal::PersonalAuthorityGuard>, String>
               + Send
               + Sync),
     ) -> Result<(), String> {
@@ -6118,7 +6117,7 @@ impl Host {
         id: String,
         participant: ParticipantConfig,
         direct: bool,
-        check: &(dyn Fn() -> Result<Option<std::sync::MutexGuard<'static, ()>>, String>
+        check: &(dyn Fn() -> Result<Option<crate::personal::PersonalAuthorityGuard>, String>
               + Send
               + Sync),
     ) -> Result<(), String> {
@@ -6170,7 +6169,7 @@ impl Host {
         self: &Arc<Self>,
         id: String,
         bot: crate::chat_bots::ChatBotRequest,
-        check: &(dyn Fn() -> Result<Option<std::sync::MutexGuard<'static, ()>>, String>
+        check: &(dyn Fn() -> Result<Option<crate::personal::PersonalAuthorityGuard>, String>
               + Send
               + Sync),
     ) -> Result<(), String> {
@@ -6517,7 +6516,7 @@ impl Host {
         &self,
         id: String,
         participant: ParticipantId,
-        check: &(dyn Fn() -> Result<Option<std::sync::MutexGuard<'static, ()>>, String>
+        check: &(dyn Fn() -> Result<Option<crate::personal::PersonalAuthorityGuard>, String>
               + Send
               + Sync),
     ) -> Result<(), String> {
@@ -6529,7 +6528,7 @@ impl Host {
         id: String,
         participant: ParticipantId,
         direct: bool,
-        check: &(dyn Fn() -> Result<Option<std::sync::MutexGuard<'static, ()>>, String>
+        check: &(dyn Fn() -> Result<Option<crate::personal::PersonalAuthorityGuard>, String>
               + Send
               + Sync),
     ) -> Result<(), String> {
@@ -6595,7 +6594,7 @@ impl Host {
         self: &Arc<Self>,
         id: String,
         participant: ParticipantId,
-        check: &(dyn Fn() -> Result<Option<std::sync::MutexGuard<'static, ()>>, String>
+        check: &(dyn Fn() -> Result<Option<crate::personal::PersonalAuthorityGuard>, String>
               + Send
               + Sync),
     ) -> Result<(), String> {
@@ -8141,7 +8140,7 @@ impl Host {
     pub(crate) async fn room_delete_owned_checked(
         self: &Arc<Self>,
         id: String,
-        check: &(dyn Fn() -> Result<Option<std::sync::MutexGuard<'static, ()>>, String>
+        check: &(dyn Fn() -> Result<Option<crate::personal::PersonalAuthorityGuard>, String>
               + Send
               + Sync),
     ) -> Result<(), String> {
@@ -13627,6 +13626,7 @@ pub(crate) fn names_of(
 #[cfg(test)]
 mod host_tests {
     use super::*;
+    use crate::thread_git::COMPUTER;
     use apex_core::Participant;
 
     #[test]
@@ -13977,6 +13977,8 @@ mod host_tests {
             );
             let saved = host.store.room("r").unwrap().unwrap();
             assert_eq!(saved.snapshot.participants.len(), 1);
+            assert_eq!(saved.snapshot.former_participants[0].id, cast);
+            assert_eq!(state["snapshot"]["formerParticipants"][0]["display_name"], "cast");
             assert_eq!(saved.snapshot.changes.len(), 1);
             assert!(
                 !handle.runtime.targets("@cast hello").await.contains(&cast),
@@ -14988,7 +14990,7 @@ mod host_tests {
         // A renamed agent keeps its id; text names it as the thread does now.
         assert_eq!(
             host.agent_names("pane-1", &["keystone".into(), "gone".into()]),
-            vec!["Asstra".to_owned(), "gone".to_owned()]
+            vec!["Asstra".to_owned(), "Former agent".to_owned()]
         );
         // A title set only on the open pane (a phone rename) still counts.
         assert_eq!(host.thread_title("pane-1"), None);
@@ -18657,7 +18659,11 @@ done
                 && merging.relayed_by.as_deref() == Some("alfred"),
             "{merging:?}"
         );
-        assert_eq!(merging.phase, Phase::Preparing);
+        // The worker may already have moved on to waiting for the checks.
+        assert!(
+            matches!(merging.phase, Phase::Preparing | Phase::Checks),
+            "{merging:?}"
+        );
         assert_eq!(offers()[0]["state"].as_str(), Some("merging"));
         t.finish();
     }
@@ -19073,7 +19079,7 @@ done
         t.runtime
             .block_on(t.host.advance_thread_merge("r".into(), job.clone()));
         let at = job.result_oid.clone().unwrap()[..8].to_owned();
-        t.until(|| t.notes() == vec![format!("**PR #42 is merged.**\n\nThe project folder on your Mac is up to date. It's ready for you to test.\n\nMerge commit {at}")]);
+        t.until(|| t.notes() == vec![format!("**PR #42 is merged.**\n\nThe project folder on your {COMPUTER} is up to date. It's ready for you to test.\n\nMerge commit {at}")]);
         assert_eq!(
             git(t.repo.root(), &["rev-parse", "HEAD"]),
             job.result_oid.clone().unwrap(),
@@ -19120,7 +19126,7 @@ done
             .display()
             .to_string();
         let at = job.result_oid.clone().unwrap()[..8].to_owned();
-        t.until(|| t.notes() == vec![format!("**PR #42 is merged.**\n\nI didn't update the project folder on your Mac: its main has commits that aren't on GitHub. Your files there are as you left them.\n\nI kept the task folder {shown}: it has changes the pull request doesn't contain.\n\nMerge commit {at}")]);
+        t.until(|| t.notes() == vec![format!("**PR #42 is merged.**\n\nI didn't update the project folder on your {COMPUTER}: its main has commits that aren't on GitHub. Your files there are as you left them.\n\nI kept the task folder {shown}: it has changes the pull request doesn't contain.\n\nMerge commit {at}")]);
         assert!(Path::new(&job.root).is_dir());
         assert_eq!(
             t.workflow().unwrap().phase,
@@ -19153,7 +19159,7 @@ done
             .display()
             .to_string();
         let at = job.result_oid.clone().unwrap()[..8].to_owned();
-        t.until(|| t.notes() == vec![format!("**PR #42 is merged.**\n\nThe project folder on your Mac is up to date. It's ready for you to test.\n\nI kept the task folder {shown}: its agent was still working in it.\n\nMerge commit {at}")]);
+        t.until(|| t.notes() == vec![format!("**PR #42 is merged.**\n\nThe project folder on your {COMPUTER} is up to date. It's ready for you to test.\n\nI kept the task folder {shown}: its agent was still working in it.\n\nMerge commit {at}")]);
         assert!(
             Path::new(&job.root).is_dir(),
             "never deleted under a running turn"
@@ -19249,7 +19255,7 @@ done
         // worker finishes saving the note. Poll the durable transcript (not a
         // reopened room) for the same exact note, as the other merge tests do.
         let deck = apex_core::Speaker::Bot(ParticipantId::new("deck"));
-        let expected = format!("**PR #42 is merged.**\n\nThe project folder on your Mac is up to date. It's ready for you to test.\n\nMerge commit {at}");
+        let expected = format!("**PR #42 is merged.**\n\nThe project folder on your {COMPUTER} is up to date. It's ready for you to test.\n\nMerge commit {at}");
         t.until(|| {
             let saved = t.host.store.room("r").unwrap().unwrap();
             saved.snapshot.transcript.iter().any(|m| m.speaker == deck && m.text == expected)

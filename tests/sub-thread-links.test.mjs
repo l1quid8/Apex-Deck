@@ -5,7 +5,7 @@ import { createRequire } from "node:module";
 import { parseChatEntry } from "../src/chatCatalog.ts";
 import { visibleReply } from "../src/replyDecision.ts";
 import { pickOpenPane } from "../src/phone/chatRoutes.ts";
-import { canNavigateThreadCitation, cleanParentId, messageAtOrigin, noteStartedHere, originRef, parentThread, parseOriginRef, placeSubThreads, startedAtPlace, subThreadKey, subThreadTargets } from "../src/subThreads.ts";
+import { canNavigateThreadCitation, cleanParentId, messageAtOrigin, noteStartedHere, originRef, parentThread, parseOriginRef, placeSubThreads, resolveThreadCitationSeq, startedAtPlace, subThreadKey, subThreadTargets } from "../src/subThreads.ts";
 
 // A sub-thread and its parent link to each other inside the conversation: ↰ at the top of the sub-thread,
 // ↳ under the parent's reply it was started from. Here: where each row goes, what it says and what a press opens.
@@ -160,7 +160,7 @@ test("the desktop shows the rows in the conversation, in deck threads and chats,
   assert.match(chat, /parentThread && roomReady && onOpenThreadCitation && <ParentThreadLink/);
   assert.match(chat, /targets\?\.length && onOpenThreadCitation\n/);
   assert.match(chat, /setStartedFrom\(saved\.subThreadSeed \?\? null\)/);
-  assert.match(chat, /onCitationRevealed\?\.\(citationReveal\.id, origin === null\)/, "a reverted reply still opens the parent quietly");
+  assert.match(chat, /onCitationRevealed\?\.\(citationReveal\.id, !isOrigin\)/, "a reverted reply still opens the parent quietly");
   assert.match(app, /const rows = [^\n]*assistantTaskId \? \[\] : threadRows\(hostId\);/, "a task's thread belongs to its assistant");
   assert.match(app, /subThreads: subThreadTargets\(rows, hostId, pane\.id\),\n\s*parentThread: parentThread\(rows, hostId, pane\.id, pane\.parentId\),/);
   assert.match(talk, /parentThread=\{parentThread\(rooms, row\.hostId, row\.id, row\.parentId\)\}/);
@@ -177,7 +177,7 @@ function phoneLinks({ panes, rooms = [], open, openHostId = "mac", started = new
   const chatPlaces = new Function("chatView", "chatSpace", "workSpace", "folderName", transform(places, { transforms: ["typescript"] }).code)(chatView, (host) => `chats:${host}`, (host, cwd) => `work:${host}:${cwd}`, String);
   const go = (openHost, openId) => Object.assign(log.at, { openHost, openId });
   const scope = {
-    panes, chatView, chatPlaces, openHostId, openPane: open, openChat: null, replyJump, parseOriginRef, startedAtPlace, startedHere: { current: started },
+    panes, chatView, chatPlaces, openHostId, openPane: open, openChat: null, replyJump, startedAtPlace, startedHere: { current: started },
     pickOpenPane, canNavigateThreadCitation, sessionHost: (pane) => pane.hostId ?? "mac",
     findRoom: (view, host, id) => view.hosts[host]?.rooms.find((row) => row.id === id) ?? null,
     setNotice: (words) => log.notices.push(words), openThread: (id) => go(null, id), openChatRow: (row) => go(row.hostId, row.id), setOpenHost: (host) => { log.at.openHost = host; },
@@ -254,11 +254,15 @@ test("a tap on the phone opens the other thread on its own machine, and ↰ asks
   const up = phoneLinks({ ...family, open: { id: "c" } });
   up.openLinkedThread({ roomId: "p", messageRef: originRef(4) });
   assert.deepEqual(up.log, { at: { openHost: "mac", openId: "p" }, notices: [] });
-  assert.deepEqual(up.replyJump.current, { hostId: "mac", room: "p", originSeq: 4 });
+  assert.deepEqual(up.replyJump.current, { hostId: "mac", room: "p", messageRef: "origin:4" });
   const down = phoneLinks({ ...family, open: { id: "p" } });
-  down.openLinkedThread({ roomId: "talk", messageRef: null });
+  down.openLinkedThread({ roomId: "talk", messageRef: "m1" });
   assert.deepEqual(down.log, { at: { openHost: "mac", openId: "talk" }, notices: [] });
-  assert.equal(down.replyJump.current, null);
+  assert.deepEqual(down.replyJump.current, { hostId: "mac", room: "talk", messageRef: "m1" });
+  const plain = phoneLinks({ ...family, open: { id: "p" } });
+  plain.openLinkedThread({ roomId: "talk", messageRef: null });
+  assert.deepEqual(plain.log, { at: { openHost: "mac", openId: "talk" }, notices: [] });
+  assert.equal(plain.replyJump.current, null);
 });
 
 test("a tap that can't open leaves you where you are and says why", () => {
@@ -278,35 +282,56 @@ test("a tap that can't open leaves you where you are and says why", () => {
 /** Run the phone's landing: its own effects and landOn over a small stand-in page. */
 function landing({ jump, openHostId = "mac", openId = "p", room, status = "online" }) {
   const land = between(phone, "  const landOn = (", "  useEffect(() => {\n    const jump = searchJump.current;");
-  const effects = between(phone, "  // A sub-thread's ↰ lands on the reply", "  const openParentId = openPane &&");
-  const log = { asked: [], landed: [] }, replyJump = { current: jump };
+  const effects = between(phone, "  // A sub-thread's ↰ or a linked-thread citation lands on the cited reply", "  const openParentId = openPane &&");
+  const log = { asked: [], landed: [], notices: [] }, replyJump = { current: jump };
   const page = (seq) => ({
     classList: { add() {}, remove() {} }, querySelector: () => null,
     scrollIntoView: () => log.landed.push(seq),
   });
   const scope = {
-    useEffect: (run) => { run(); }, stick() {}, tab: "threads", openId, openHostId, openLink: { status }, replyJump, messageAtOrigin,
+    useEffect: (run) => { run(); }, stick() {}, tab: "threads", openId, openHostId, openLink: { status }, replyJump, resolveThreadCitationSeq,
+    setNotice: (words) => log.notices.push(words),
     openRoom: room, searchHighlightTimer: { current: null }, searchHighlightNode: { current: null }, window: { setTimeout: () => 1, clearTimeout() {} },
     document: { querySelector: (selector) => { const seq = Number(/data-seq="(\d+)"/.exec(selector)[1]); log.asked.push(seq); return page(seq); } },
   };
   new Function(...Object.keys(scope), transform(`${land}\n${effects}`, { transforms: ["typescript"] }).code)(...Object.values(scope));
   return { ...log, jump: replyJump.current };
 }
-const jump = { hostId: "mac", room: "p", originSeq: 7 };
-const loaded = { messages: [human(0, 10, 0), bot(3, 60, 7)] };
+const jump = { hostId: "mac", room: "p", messageRef: "origin:7" };
+const loaded = { messages: [human(0, 10, 0), { ...bot(3, 60, 7), clientMessageId: "m1" }] };
 
 test("↰ lands on the reply once the parent has loaded, by its stable place", () => {
-  assert.deepEqual(landing({ jump, room: null }), { asked: [], landed: [], jump }, "waits for the thread");
+  assert.deepEqual(landing({ jump, room: null }), { asked: [], landed: [], notices: [], jump }, "waits for the thread");
   assert.deepEqual(landing({ jump, room: { ...loaded, stale: true } }).jump, jump, "and for the fresh copy");
   const there = landing({ jump, room: loaded });
-  assert.deepEqual([there.landed, there.jump], [[3], null]);
-  assert.deepEqual(landing({ jump: { ...jump, originSeq: 5 }, room: loaded }).landed, [], "a reverted reply just opens the parent");
+  assert.deepEqual([there.landed, there.notices, there.jump], [[3], [], null]);
+  assert.deepEqual(landing({ jump: { ...jump, messageRef: "origin:5" }, room: loaded }).landed, [], "a reverted reply just opens the parent");
+  assert.deepEqual(landing({ jump: { ...jump, messageRef: "origin:5" }, room: loaded }).notices, [], "without a source error");
+});
+
+test("citation links (#m1 and #seq:<n>) land on the cited message on the phone, or report missing", () => {
+  assert.deepEqual(resolveThreadCitationSeq(loaded.messages, "origin:7"), { seq: 3, isOrigin: true });
+  assert.deepEqual(resolveThreadCitationSeq(loaded.messages, "seq:3"), { seq: 3, isOrigin: false });
+  assert.deepEqual(resolveThreadCitationSeq(loaded.messages, "m1"), { seq: 3, isOrigin: false });
+  assert.deepEqual(resolveThreadCitationSeq(loaded.messages, "seq:9"), { seq: null, isOrigin: false });
+  assert.deepEqual(resolveThreadCitationSeq(loaded.messages, "missing"), { seq: null, isOrigin: false });
+  assert.deepEqual(resolveThreadCitationSeq(loaded.messages, null), { seq: null, isOrigin: false });
+
+  const byId = landing({ jump: { ...jump, messageRef: "m1" }, room: loaded });
+  assert.deepEqual([byId.landed, byId.notices, byId.jump], [[3], [], null]);
+  const bySeq = landing({ jump: { ...jump, messageRef: "seq:0" }, room: loaded });
+  assert.deepEqual([bySeq.landed, bySeq.notices, bySeq.jump], [[0], [], null]);
+  const missing = landing({ jump: { ...jump, messageRef: "m9" }, room: loaded });
+  assert.deepEqual([missing.landed, missing.notices, missing.jump], [[], ["Source unavailable."], null]);
+  const offlineMissing = landing({ jump: { ...jump, messageRef: "m9" }, status: "offline", room: { ...loaded, stale: true } });
+  assert.deepEqual([offlineMissing.landed, offlineMissing.notices, offlineMissing.jump], [[], [], { ...jump, messageRef: "m9" }]);
 });
 
 test("with the machine offline, ↰ lands in the copy the phone kept", () => {
   assert.deepEqual(landing({ jump, status: "offline", room: { ...loaded, stale: true } }).landed, [3]);
   assert.deepEqual(landing({ jump, status: "connecting", room: { ...loaded, stale: true } }).landed, [], "one still connecting may bring a newer copy");
-  assert.deepEqual(landing({ jump: { ...jump, originSeq: 5 }, status: "offline", room: { ...loaded, stale: true } }).jump, { ...jump, originSeq: 5 }, "a reply the copy lacks waits for the machine");
+  assert.deepEqual(landing({ jump: { ...jump, messageRef: "origin:5" }, status: "offline", room: { ...loaded, stale: true } }).jump, { ...jump, messageRef: "origin:5" }, "a reply the copy lacks waits for the machine");
+  assert.match(phone, /startedFrom: snap\.subThreadSeed \?\? null, stale: true \}\);/, "an offline cached chat copy stays marked stale until reconnect");
 });
 
 test("in a chat that took in another computer's history, a link means the reply said here", () => {
@@ -319,8 +344,8 @@ test("in a chat that took in another computer's history, a link means the reply 
 });
 
 test("swiping to a same-id thread on another machine before the parent loads drops the jump", () => {
-  assert.deepEqual(landing({ jump, openHostId: "vps", room: loaded }), { asked: [], landed: [], jump: null });
-  assert.deepEqual(landing({ jump, openId: "other", room: loaded }), { asked: [], landed: [], jump: null });
+  assert.deepEqual(landing({ jump, openHostId: "vps", room: loaded }), { asked: [], landed: [], notices: [], jump: null });
+  assert.deepEqual(landing({ jump, openId: "other", room: loaded }), { asked: [], landed: [], notices: [], jump: null });
 });
 
 /** The desktop's jump, from App's own code, with the real check of who may link to whom. */

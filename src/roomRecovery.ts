@@ -70,14 +70,16 @@ export async function loadRoomTotals(backend: Backend, id: string): Promise<Pick
 }
 
 /** Cursorless helpers return full snapshots: allow one read, plus one pending reread for a burst. */
-export function createRoomTotalsRefresh<T>({ load, apply, fail }: {
+export function createRoomTotalsRefresh<T>({ load, apply, fail, latestOnly }: {
   load(): Promise<T>; apply(state: T): void; fail(error: unknown): void;
+  /** Skip superseded reads when applying one could release queued work. */
+  latestOnly?: boolean;
 }) {
   let disposed = false; let dirty = false; let inFlight: Promise<void> | null = null;
   const drain = async () => {
     while (dirty && !disposed) {
       dirty = false;
-      try { const state = await load(); if (!disposed) apply(state); }
+      try { const state = await load(); if (!disposed && !(latestOnly && dirty)) apply(state); }
       catch (error) { if (!disposed) fail(error); }
     }
   };

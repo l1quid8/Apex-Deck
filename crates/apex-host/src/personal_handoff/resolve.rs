@@ -12,6 +12,8 @@ mod refine;
 mod initial;
 pub(crate) use initial::InitialHandoff;
 mod start;
+#[cfg(test)]
+pub(super) use start::ConsumeChatHandoff;
 use super::{
     ClarificationThread, HandoffClarification, HandoffConstraints, HandoffSlot, PendingHandoff,
 };
@@ -43,6 +45,10 @@ enum Settled {
 /// Everything the host knows about the choices, with current names.
 struct Choices {
     projects: Vec<(ProjectRef, String)>,
+    /// Assigned projects currently switched off (`ProjectTools::Off`). Never
+    /// offered as selectable targets; used only so naming a disabled project
+    /// explains why it isn't available instead of ignoring or rerouting it.
+    disabled_projects: Vec<(ProjectRef, String)>,
     /// (project, thread id, title, participant ids)
     threads: Vec<(ProjectRef, String, String, Vec<String>)>,
     /// Eligible room participant configs keyed by thread id.
@@ -87,6 +93,26 @@ impl Choices {
         out
     }
 
+    fn disabled_project_label(&self, project: &ProjectRef) -> String {
+        self.disabled_projects
+            .iter()
+            .find(|(p, _)| p == project)
+            .map(|(_, l)| l.clone())
+            .unwrap_or_else(|| project.cwd.clone())
+    }
+
+    fn disabled_project_names(&self) -> Vec<Named> {
+        let mut out = Vec::new();
+        for (project, label) in &self.disabled_projects {
+            out.push(Named { id: project.workspace_id.clone(), name: label.clone() });
+            let folder = std::path::Path::new(&project.cwd).file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+            if !folder.is_empty() && !folder.eq_ignore_ascii_case(label) {
+                out.push(Named { id: project.workspace_id.clone(), name: folder });
+            }
+        }
+        out
+    }
+
 
     fn threads_in(&self, project: Option<&ProjectRef>) -> Vec<Named> {
         self.threads.iter().filter(|(p, ..)| project.is_none_or(|want| want == p))
@@ -111,6 +137,121 @@ impl Choices {
 
     fn profile(&self, id: &str) -> Option<&apex_core::ParticipantConfig> {
         self.agents.iter().find(|p| p.id.as_str() == id)
+    }
+
+    /// `offered` was a plan with agents who can work in a separate copy, and
+    /// the person's answer put agents who can't on the job instead. That
+    /// turns the offer down: the offered agents stay off this request until
+    /// the person names them. Saved with the request's other exclusions, so
+    /// settling, model updates and the final dispatch check all honour it.
+    fn note_declined_swap(&self, offered: &PendingHandoff, next: &mut PendingHandoff) {
+        let capable = |id: &String| self.profile(id).is_some_and(crate::assistant_isolation::isolated_capable);
+        let (Some(was), Some(now)) = (offered.destination.as_ref(), next.destination.as_ref()) else { return };
+        if !offered.ready_for_consent() || offered.mode != TaskMode::Isolated || now.workers.is_empty() || now.workers.iter().any(capable) {
+            return;
+        }
+        let declined = was.workers.iter().filter(|id| !now.workers.contains(id) && capable(id)).cloned().collect::<Vec<_>>();
+        next.constraints.merge_exclusions(&[], false, &declined, &[], false);
+    }
+
+    /// Agents the reply says to keep ("no, keep Negron", "stick with Negron").
+    /// The leading "no" turns down the plan on the table, not the agent
+    /// named after "keep", so these count as chosen and never as rejected.
+    fn kept_agents(&self, text: &str) -> Vec<String> {
+        let norm = text.to_lowercase().replace('’', "'");
+        let wanted = Self::after_leading_no(&norm);
+        let named = self.agent_names();
+        let turned_down = wanted
+            .as_ref()
+            .map(|(rest, _)| intent::negated_workers(rest, &named))
+            .unwrap_or_default();
+        self.agents
+            .iter()
+            .zip(&named)
+            .filter(|(p, name)| {
+                refine::clause_keeps(&norm, &[p.display_name.to_lowercase().as_str()])
+                    || wanted.as_ref().is_some_and(|(rest, words)| {
+                        !turned_down.contains(&name.id)
+                            && intent::mentions_worker(rest, std::slice::from_ref(*name))
+                            && Self::after_no_words_only_name_choice(
+                                words,
+                                name,
+                                &named,
+                                &turned_down,
+                            )
+                    })
+            })
+            .map(|(p, _)| p.id.to_string())
+            .collect()
+    }
+
+    /// What follows a leading "no" that turns down the plan on the table
+    /// ("no, Negron", "nah — Negron.", "no thanks, I want Negron"), when the
+    /// rest is only a short statement of who the person wants. "No Opussy"
+    /// has no break after the "no": there it negates the name, as before.
+    fn after_leading_no(norm: &str) -> Option<(&str, Vec<&str>)> {
+        const FILLER: &[&str] = &["actually", "wait", "hmm", "um", "uh", "oh", "well"];
+        if norm.contains('?') {
+            return None;
+        }
+        let breaks = |c: char| !c.is_alphanumeric() && c != '\'';
+        let mut rest = norm.trim_start_matches(breaks);
+        while let Some(after) = FILLER.iter().find_map(|word| rest.strip_prefix(word).filter(|after| after.starts_with(breaks))) {
+            rest = after.trim_start_matches(breaks);
+        }
+        let (cue, after) = ["no thank you", "no thanks", "nope", "nah", "no"].iter().find_map(|cue| rest.strip_prefix(cue).map(|after| (*cue, after)))?;
+        if !after.starts_with(breaks) || (cue == "no" && !after.trim_start().starts_with(|c: char| breaks(c) && !c.is_whitespace())) {
+            return None;
+        }
+        let rest = after.trim_start_matches(breaks);
+        let words = rest.split(breaks).filter(|word| !word.is_empty()).collect::<Vec<_>>();
+        (!words.is_empty() && words.len() <= 6).then_some((rest, words))
+    }
+
+    /// Every word after a leading "no" must be a short preference word, the
+    /// chosen agent's own name/id words, or a negated other agent ("no, not
+    /// Opussy, Negron"). That keeps namesake threads ("no, the Methos thread.")
+    /// and short complaints ("no, Negron failed.") from being treated as
+    /// picking that agent.
+    fn after_no_words_only_name_choice(
+        words: &[&str],
+        chosen: &Named,
+        all_agents: &[Named],
+        turned_down: &[String],
+    ) -> bool {
+        const WANT: &[&str] = &[
+            "i", "i'd", "want", "wanted", "said", "meant", "mean", "like", "prefer",
+            "would", "rather", "just", "only", "still", "please", "it's", "use",
+            "the", "agent", "for", "me", "though",
+        ];
+        const TURN_DOWN: &[&str] = &[
+            "not", "no", "never", "without", "except", "dont", "don't", "skip", "avoid",
+        ];
+        let breaks = |c: char| !c.is_alphanumeric() && c != '\'';
+        let tokens_of = |agent: &Named| -> Vec<String> {
+            let mut out = Vec::new();
+            for raw in [agent.name.as_str(), agent.id.as_str()] {
+                let lower = raw.to_lowercase().replace('’', "'");
+                for w in lower.split(breaks).filter(|w| !w.is_empty()) {
+                    if !out.iter().any(|existing| existing == w) {
+                        out.push(w.to_owned());
+                    }
+                }
+            }
+            out
+        };
+        let chosen_tokens = tokens_of(chosen);
+        let declined_tokens: Vec<String> = all_agents
+            .iter()
+            .filter(|a| turned_down.contains(&a.id))
+            .flat_map(tokens_of)
+            .collect();
+        words.iter().all(|w| {
+            WANT.contains(w)
+                || chosen_tokens.iter().any(|t| t == w)
+                || (!turned_down.is_empty()
+                    && (TURN_DOWN.contains(w) || declined_tokens.iter().any(|t| t == w)))
+        })
     }
 
     fn separate_copy_capable(
@@ -164,6 +305,12 @@ impl crate::Host {
     fn handoff_choices(&self, assistant: &PersonalAssistant) -> Result<Choices, String> {
         let projects = assistant.projects.iter().filter(|b| self.checked_handoff_project(assistant, &b.project).is_ok())
             .map(|b| (b.project.clone(), self.delegation_project(&b.project))).collect::<Vec<_>>();
+        let disabled_projects = assistant
+            .projects
+            .iter()
+            .filter(|b| b.tools == crate::personal_workspace::ProjectTools::Off)
+            .map(|b| (b.project.clone(), self.delegation_project(&b.project)))
+            .collect::<Vec<_>>();
         let (rooms, skipped_thread) = self.personal_handoff_rooms(assistant)?;
         let mut room_names = Vec::new();
         let mut threads = Vec::new();
@@ -179,7 +326,7 @@ impl crate::Host {
         }
         let agents = self.saved_handoff_profiles()?.into_iter()
             .filter(|p| crate::personal_worker::endpoint_refusal(assistant, p).is_none()).collect();
-        Ok(Choices { projects, threads, thread_profiles, agents, room_names, skipped_thread })
+        Ok(Choices { projects, disabled_projects, threads, thread_profiles, agents, room_names, skipped_thread })
     }
 
     /// The verified human text behind `event_id`, or why it can't start work.
@@ -213,7 +360,19 @@ impl crate::Host {
         let choices = self.handoff_choices(assistant)?;
         let names_agent = !intent::named_workers(&language::routing_words(text), &choices.agent_names(), false).is_empty();
         let new_thread = matches!(intent::thread_pick(&text, &[]), Some(ThreadPick::New { .. }));
-        if !(names_agent && new_thread) && (!intent::requests_work(text) || !names_agent && !new_thread) {
+        let disabled_names = choices.disabled_project_names();
+        let names_disabled_project = !disabled_names.is_empty() && {
+            let mut known = choices.project_names();
+            known.extend(disabled_names.iter().cloned());
+            let project_route = intent::strip_title_spans(text, &known);
+            matches!(
+                language::project(&project_route, &choices.disabled_projects, &disabled_names, false),
+                Target::Assigned(_)
+            )
+        };
+        if !(names_agent && new_thread)
+            && (!intent::requests_work(text) || (!names_agent && !new_thread && !names_disabled_project))
+        {
             return Ok(None);
         }
         match self.resolve_handoff(assistant, event_id, None, seen_outside, true, None)? {
@@ -239,6 +398,14 @@ impl crate::Host {
         let route = language::routing_words(authored);
         let seen_outside = seen_outside || authored != text.trim();
         let work = intent::requests_work(&route);
+        // No verified plan consumed this answer. A fresh model proposal
+        // cannot turn a bare yes into another request to confirm itself.
+        if assistant.pending_handoffs.is_empty() && intent::confirms(authored) {
+            return Ok(HandoffResolution::Refuse("I don’t have a handoff plan to confirm. What should the agent work on?".into()));
+        }
+        if interpretation.is_none() && intent::refers_to_task(&route) {
+            return Ok(HandoffResolution::Refuse("I couldn’t verify the earlier request. What should the agent work on?".into()));
+        }
         if !work && interpretation.is_none() && (!hold && proposal.is_none() || intent::clearly_not_work(authored)) {
             return Ok(HandoffResolution::Refuse("I haven’t started any work. Did you want me to hand this off or just talk it through?".into()));
         }
@@ -251,16 +418,38 @@ impl crate::Host {
         let all_thread_intent = intent::thread_intent(authored, &choices.threads_in(None));
         let named_thread = all_thread_intent.target;
         let all_project_names = choices.project_names();
-        let project_route = intent::strip_title_spans(authored, &all_project_names);
+        let disabled_project_names = choices.disabled_project_names();
+        let mut all_known_project_names = all_project_names.clone();
+        all_known_project_names.extend(disabled_project_names.iter().cloned());
+        let project_route = intent::strip_title_spans(authored, &all_known_project_names);
         let excluded_projects = intent::negated_projects(&project_route, &all_project_names);
+        let excluded_disabled_projects =
+            intent::negated_projects(&project_route, &disabled_project_names);
         let excluded_workers = intent::negated_workers(&route, &choices.agent_names());
         if seen_outside && interpretation.is_none() && !work && named_thread == ThreadTarget::Absent && intent::named_workers(&route, &choices.agent_names(), false).is_empty() {
-            return Ok(HandoffResolution::Refuse("I haven’t started anything. Were you asking me to hand this off?".into()));
+            return Ok(HandoffResolution::Refuse("I haven’t started anything. What should the agent work on?".into()));
         }
         let target = language::project(&project_route, &choices.projects, &all_project_names, false);
+        let disabled_named = if matches!(target, Target::Absent) && !disabled_project_names.is_empty() {
+            match language::project(
+                &project_route,
+                &choices.disabled_projects,
+                &disabled_project_names,
+                false,
+            ) {
+                Target::Assigned(p) if !excluded_disabled_projects.contains(&p.workspace_id) => Some(p),
+                _ => None,
+            }
+        } else {
+            None
+        };
+        if disabled_named.is_some() {
+            confirm_required = true;
+        }
         let mut project = match &target {
             Target::Assigned(project) => Some(project.clone()),
             Target::Unclear => None,
+            Target::Absent if disabled_named.is_some() => None,
             Target::Absent => (match &named_thread { ThreadTarget::Picked(ThreadPick::Existing(id)) => choices.thread(id).map(|t| t.0.clone()), _ => None })
                 .or_else(|| focused.as_deref().and_then(|id| choices.thread(id)).map(|t| t.0.clone()))
                 .or_else(|| (choices.projects.len() == 1).then(|| choices.projects[0].0.clone())),
@@ -426,7 +615,32 @@ impl crate::Host {
             };
             draft
         } else { draft };
-        let settled = if draft.mode == TaskMode::Isolated
+        let settled = if let Some(disabled_proj) = disabled_named.as_ref().filter(|_| draft.project.is_none()) {
+            let mut waiting = draft;
+            let disabled_label = choices.disabled_project_label(disabled_proj);
+            let other_labels = choices
+                .projects
+                .iter()
+                .filter(|(p, _)| !waiting.constraints.excluded_projects.contains(&p.workspace_id))
+                .map(|(_, l)| l.clone())
+                .take(4)
+                .collect::<Vec<_>>();
+            waiting.missing = HandoffSlot::Project;
+            waiting.confirm_required = true;
+            waiting.plan = None;
+            waiting.clarification = None;
+            let ask = if other_labels.is_empty() {
+                format!(
+                    "I haven’t started anything: {disabled_label} is switched off in my settings. Turn {disabled_label} on in Settings and let me know, or tell me to drop this request."
+                )
+            } else {
+                format!(
+                    "I haven’t started anything: {disabled_label} is switched off in my settings. Turn it on in Settings, or pick another project: {}?",
+                    join_names(&other_labels, "or")
+                )
+            };
+            Settled::Wait(waiting, ask)
+        } else if draft.mode == TaskMode::Isolated
             && draft.constraints.avoid_separate_copy
             && draft.project.is_some()
             && draft.destination.as_ref().is_some_and(|d| {
@@ -646,6 +860,18 @@ impl crate::Host {
                 .take(4)
                 .collect::<Vec<_>>();
             if labels.is_empty() {
+                if !choices.disabled_projects.is_empty() {
+                    let off = choices
+                        .disabled_projects
+                        .iter()
+                        .map(|(_, l)| l.clone())
+                        .take(4)
+                        .collect::<Vec<_>>();
+                    return Settled::Refuse(format!(
+                        "I haven’t started yet: {} is switched off in my settings. Turn it on in Settings, then ask again.",
+                        join_names(&off, "and")
+                    ));
+                }
                 return Settled::Refuse("I haven’t started yet. Assign me a project in my settings on your computer, then ask again.".into());
             }
             return Settled::Wait(draft, format!("Which project: {}?", join_names(&labels, "or")));
@@ -852,6 +1078,29 @@ impl crate::Host {
                         );
                     }
                 }
+                // The person already turned down a replacement for this job.
+                // Don't pick another agent for them: keep theirs and offer
+                // the one thing those agents can do here.
+                let declined_swap = draft.constraints.excluded_workers.iter().any(|id| {
+                    choices.profile(id).is_some_and(crate::assistant_isolation::isolated_capable)
+                });
+                if declined_swap && room.is_none() && destination.workers.iter().all(|id| blocked.contains(id)) {
+                    // The offer is read-only with these agents only: naming
+                    // someone else answers a different question.
+                    draft.clarification = Some(Box::new(HandoffClarification {
+                        mode: Some(TaskMode::ReadOnly),
+                        workers: Some(destination.workers.clone()),
+                        ..Default::default()
+                    }));
+                    draft.destination = Some(destination);
+                    draft.confirm_required = true;
+                    draft.missing = HandoffSlot::Confirm;
+                    draft.plan = None;
+                    return Settled::Wait(
+                        draft,
+                        format!("{blocked_names} can’t work in a separate copy of {label}. Should I have {blocked_names} do it with read-only access instead?"),
+                    );
+                }
                 let able = destination
                     .workers
                     .iter()
@@ -931,6 +1180,40 @@ impl crate::Host {
         }
         let naming = draft.missing == HandoffSlot::Thread && draft.destination.as_ref().is_some_and(|d| d.new_thread && d.new_thread_title.is_none());
         let text = language::authored_words(text);
+        if draft.missing == HandoffSlot::Project
+            && choices.projects.is_empty()
+            && !choices.disabled_projects.is_empty()
+        {
+            if refine::declines_blocked_plan(text) {
+                self.replace_handoff_draft(&assistant.id, draft, None)?;
+                return Ok(Some("Okay, I dropped that request.".into()));
+            }
+            let disabled_names = choices.disabled_project_names();
+            let named_off = matches!(
+                language::project(text, &choices.disabled_projects, &disabled_names, true),
+                Target::Assigned(_)
+            );
+            if intent::confirms(text) || named_off {
+                let mut paused = draft.clone();
+                paused.revision = paused.revision.checked_add(1).ok_or("The request changed.")?;
+                paused.confirm_required = true;
+                paused.plan = None;
+                paused.clarification = None;
+                paused.selection_event_ids.push(format!("reply:{event_id}"));
+                paused.updated_at_ms = crate::personal::now();
+                self.replace_handoff_draft(&assistant.id, draft, Some(paused))?;
+                let names: Vec<String> = choices
+                    .disabled_projects
+                    .iter()
+                    .map(|(_, l)| l.clone())
+                    .take(4)
+                    .collect();
+                return Ok(Some(format!(
+                    "I haven’t started anything: {} is switched off in my settings. Turn it on in Settings and let me know, or tell me to drop this request.",
+                    join_names(&names, "and")
+                )));
+            }
+        }
         let agents = choices.agent_names();
         let all_project_names = choices.project_names();
         let rename_title = intent::rename_title_in(text, &all_project_names);
@@ -953,6 +1236,12 @@ impl crate::Host {
                 == TaskMode::ReadOnly;
         let bare = matches!(draft.missing, HandoffSlot::Workers | HandoffSlot::Confirm);
         let mut named = intent::named_workers(&route, &agents, bare);
+        let kept = if bare { choices.kept_agents(text) } else { vec![] };
+        for id in &kept {
+            if !named.contains(id) {
+                named.push(id.clone());
+            }
+        }
         let explicitly_assigned =
             !named.is_empty() && intent::named_workers(&route, &agents, false) == named;
         let project_route = if title.is_some() {
@@ -1029,6 +1318,7 @@ impl crate::Host {
         if !named.is_empty()
             && !language::clear_assignment(&route, &agents)
             && !((!pure_question || affirms_read_only) && explicitly_assigned)
+            && (pure_question || kept.is_empty())
         {
             return Ok(None);
         }
@@ -1092,7 +1382,7 @@ impl crate::Host {
             thread: thread_patch,
             unclear_thread,
             workers: (!named.is_empty()).then(|| named.clone()),
-            rejected_workers: intent::negated_workers(&route, &agents),
+            rejected_workers: intent::negated_workers(&route, &agents).into_iter().filter(|id| !kept.contains(id)).collect(),
             rejected_threads: all_thread_intent.excluded_threads,
             rejected_new_thread: all_thread_intent.excluded_new_thread,
             rejected_projects: intent::negated_projects(&project_route, &all_project_names),
@@ -1168,6 +1458,9 @@ impl crate::Host {
         if suggestion.is_some() {
             next.confirm_required = true;
         }
+        if suggestion.is_none() {
+            choices.note_declined_swap(draft, &mut next);
+        }
         next.revision = next.revision.checked_add(1).ok_or("The request changed.")?;
         next.updated_at_ms = crate::personal::now();
         next.selection_event_ids.push(format!("reply:{event_id}"));
@@ -1222,16 +1515,44 @@ impl crate::Host {
         let (Some(project), Some(destination)) = (draft.project.clone(), draft.destination.clone()) else { return Err("That handoff isn't ready yet.".into()) };
         let sentence = Self::handoff_plan(choices, &draft, true);
         let confirming = original.missing == HandoffSlot::Confirm && draft.revision == original.revision;
-        if !self.consume_chat_handoff(assistant, &original, event_id, confirming)? {
-            return Ok(String::new());
+        let prep = match self.prepare_resolved_personal_handoff(
+            &assistant.id,
+            &draft.source_event_id,
+            draft.brief.clone(),
+            project,
+            destination,
+            draft.mode,
+            sentence,
+        ) {
+            Ok(prep) => prep,
+            Err(why) => return Ok(format!("I couldn't start it: {why}")),
+        };
+        match self.consume_and_stage_chat_handoff(assistant, &original, event_id, confirming, &prep)? {
+            start::ConsumeChatHandoff::Skipped | start::ConsumeChatHandoff::Held => return Ok(String::new()),
+            start::ConsumeChatHandoff::Staged => {}
         }
-        match self.commit_resolved_personal_handoff(&assistant.id, &draft.source_event_id, draft.brief.clone(), project, destination, draft.mode, sentence, Some(event_id)) {
+        let outcome = match prep {
+            crate::personal_worker::ResolvedHandoffPrep::AlreadyAdmitted(id) => Ok(id),
+            crate::personal_worker::ResolvedHandoffPrep::AlreadyPrepared { asked, request_id, saved } => {
+                self.finish_resolved_personal_handoff(&assistant.id, &draft.source_event_id, &request_id, &asked, Some(saved), Some(event_id))
+            }
+            crate::personal_worker::ResolvedHandoffPrep::Stage { asked, request_id, .. } => {
+                self.finish_resolved_personal_handoff(&assistant.id, &draft.source_event_id, &request_id, &asked, None, Some(event_id))
+            }
+        };
+        match outcome {
             Ok(_) => Ok(String::new()),
             Err(why) => {
-                if self.offer_rejected_handoff(assistant, draft, Some(event_id))? {
+                if self.offer_rejected_handoff(assistant, draft.clone(), Some(event_id))? {
                     return Ok(String::new());
                 }
-                Ok(format!("I couldn't start it: {why}"))
+                self.change_assistant(&assistant.id, |a| {
+                    if !self.reply_is_stopped(a, &draft.source_event_id) {
+                        a.post("assistant", "chat", format!("I couldn't start it: {why}"), None, Some(event_id.to_owned()), crate::personal::now());
+                    }
+                    Ok(())
+                })?;
+                Ok(String::new())
             }
         }
     }
@@ -1269,26 +1590,242 @@ impl crate::Host {
     }
 
     /// A tap on Start or Cancel from the app. Returns the started task id.
+    #[cfg(test)]
     pub(crate) fn personal_handoff_tap(self: &std::sync::Arc<Self>, assistant_id: &str, draft_id: &str, expected_revision: u64, start: bool) -> Result<Option<String>, String> {
-        let assistant = self.personal_get(assistant_id)?;
-        let draft = assistant.pending_handoffs.iter().find(|d| d.id == draft_id && d.assistant_id == assistant.id && d.host_id == assistant.host_id)
-            .cloned().ok_or("That handoff was cancelled or replaced.")?;
-        if draft.revision != expected_revision { return Err("That handoff changed. Look at the newest plan.".into()) }
-        if !start {
-            self.replace_handoff_draft(assistant_id, &draft, None)?;
-            return Ok(None);
+        match self.personal_handoff_tap_with_receipt(assistant_id, draft_id, expected_revision, start, None)? {
+            TapOutcome::Cancelled => Ok(None),
+            TapOutcome::Started(id) => Ok(Some(id)),
+            TapOutcome::AlreadyRecorded(_) => unreachable!("no receipt record supplied"),
         }
-        if !draft.ready_for_consent() { return Err("That handoff still needs an answer in the chat.".into()) }
-        let (ready, choices) = self.recheck_confirmed(assistant_id, &draft, None)??;
-        let (Some(project), Some(destination)) = (ready.project.clone(), ready.destination.clone()) else { return Err("That handoff isn't ready yet.".into()) };
+    }
+
+    /// Atomically consumes a tapped Start or Cancel alongside its durable
+    /// handoff preparation and selection receipt, so a crash between disk
+    /// writes can neither lose the approval nor misreport a retry as cancelled.
+    pub(crate) fn personal_handoff_tap_with_receipt(
+        self: &std::sync::Arc<Self>,
+        assistant_id: &str,
+        draft_id: &str,
+        expected_revision: u64,
+        start: bool,
+        receipt_record: Option<(&str, &super::HandoffSelectInput)>,
+    ) -> Result<TapOutcome, String> {
+        if !start {
+            return self.change_assistant(assistant_id, |a| {
+                if let Some((key, input)) = receipt_record {
+                    if let Some(saved) = a.extra.get("handoffSelectReceipts").and_then(|r| r.get(key)).cloned() {
+                        let (previous, receipt): (super::HandoffSelectInput, super::HandoffSelectReceipt) =
+                            serde_json::from_value(saved).map_err(|e| e.to_string())?;
+                        if previous != *input {
+                            return Err("Selection request id belongs to a different selection.".into());
+                        }
+                        return Ok(TapOutcome::AlreadyRecorded(receipt));
+                    }
+                }
+                let draft = a
+                    .pending_handoffs
+                    .iter()
+                    .find(|d| d.id == draft_id && d.assistant_id == a.id && d.host_id == a.host_id)
+                    .ok_or("That handoff was cancelled or replaced.")?;
+                if draft.revision != expected_revision {
+                    return Err("That handoff changed. Look at the newest plan.".into());
+                }
+                a.pending_handoffs.retain(|d| d.id != draft_id);
+                if let Some((key, input)) = receipt_record {
+                    let receipt = super::HandoffSelectReceipt {
+                        draft: None,
+                        task_id: None,
+                        task_revision: None,
+                        duplicate: false,
+                    };
+                    let records = a.extra.entry("handoffSelectReceipts").or_insert_with(|| serde_json::json!({}));
+                    records
+                        .as_object_mut()
+                        .ok_or("Invalid selection receipts.")?
+                        .insert(key.to_owned(), serde_json::json!([input, receipt]));
+                }
+                Ok(TapOutcome::Cancelled)
+            });
+        }
+        let existing_receipt = |a: &PersonalAssistant| -> Result<Option<super::HandoffSelectReceipt>, String> {
+            let Some((key, input)) = receipt_record else {
+                return Ok(None);
+            };
+            let Some(saved) = a.extra.get("handoffSelectReceipts").and_then(|r| r.get(key)).cloned() else {
+                return Ok(None);
+            };
+            let (previous, receipt): (super::HandoffSelectInput, super::HandoffSelectReceipt) =
+                serde_json::from_value(saved).map_err(|e| e.to_string())?;
+            if previous != *input {
+                return Err("Selection request id belongs to a different selection.".into());
+            }
+            Ok(Some(receipt))
+        };
+        let assistant = self.personal_get(assistant_id)?;
+        if let Some(existing) = existing_receipt(&assistant)? {
+            return Ok(TapOutcome::AlreadyRecorded(existing));
+        }
+        let draft = match assistant
+            .pending_handoffs
+            .iter()
+            .find(|d| d.id == draft_id && d.assistant_id == assistant.id && d.host_id == assistant.host_id)
+            .cloned()
+        {
+            Some(draft) => draft,
+            None => {
+                if let Some(existing) = existing_receipt(&self.personal_get(assistant_id)?)? {
+                    return Ok(TapOutcome::AlreadyRecorded(existing));
+                }
+                return Err("That handoff was cancelled or replaced.".into());
+            }
+        };
+        if draft.revision != expected_revision {
+            return Err("That handoff changed. Look at the newest plan.".into());
+        }
+        if !draft.ready_for_consent() {
+            return Err("That handoff still needs an answer in the chat.".into());
+        }
+        let (ready, choices) = match self.recheck_confirmed(assistant_id, &draft, None) {
+            Ok(Ok(pair)) => pair,
+            Ok(Err(why)) | Err(why) => {
+                if let Some(existing) = existing_receipt(&self.personal_get(assistant_id)?)? {
+                    return Ok(TapOutcome::AlreadyRecorded(existing));
+                }
+                return Err(why);
+            }
+        };
+        let (Some(project), Some(destination)) = (ready.project.clone(), ready.destination.clone()) else {
+            return Err("That handoff isn't ready yet.".into());
+        };
         let sentence = Self::handoff_plan(&choices, &ready, true);
-        self.replace_handoff_draft(assistant_id, &draft, None)?;
-        match self.commit_resolved_personal_handoff(assistant_id, &ready.source_event_id, ready.brief.clone(), project, destination, ready.mode, sentence, None) {
-            Ok(id) => Ok(Some(id)),
+        let prep = match self.prepare_resolved_personal_handoff(
+            assistant_id,
+            &ready.source_event_id,
+            ready.brief.clone(),
+            project,
+            destination,
+            ready.mode,
+            sentence,
+        ) {
+            Ok(prep) => prep,
             Err(why) => {
+                if let Some(existing) = existing_receipt(&self.personal_get(assistant_id)?)? {
+                    return Ok(TapOutcome::AlreadyRecorded(existing));
+                }
+                return Err(why);
+            }
+        };
+        let recorded = self.change_assistant(assistant_id, |a| {
+            if let Some(existing) = existing_receipt(a)? {
+                return Ok(Some(existing));
+            }
+            let slot = a
+                .pending_handoffs
+                .iter()
+                .find(|d| d.id == draft.id && d.assistant_id == a.id && d.host_id == a.host_id)
+                .ok_or("That handoff was cancelled or replaced.")?;
+            if slot.revision != expected_revision || *slot != draft {
+                return Err("That handoff changed. Look at the newest plan.".into());
+            }
+            if let crate::personal_worker::ResolvedHandoffPrep::Stage { prepared, retryable, .. } = &prep {
+                self.stage_resolved_personal_handoff_locked(
+                    a,
+                    &ready.source_event_id,
+                    prepared,
+                    *retryable,
+                )?;
+            }
+            a.pending_handoffs.retain(|d| d.id != draft.id);
+            if let Some((key, input)) = receipt_record {
+                let records = a.extra.entry("handoffSelectReceipts").or_insert_with(|| serde_json::json!({}));
+                let map = records.as_object_mut().ok_or("Invalid selection receipts.")?;
+                // Finalize any older unfinished confirm receipt for this draft so a
+                // previously rejected revision cannot claim the new revision's task.
+                for value in map.values_mut() {
+                    if let Ok((prev, mut prev_receipt)) = serde_json::from_value::<(super::HandoffSelectInput, super::HandoffSelectReceipt)>(value.clone()) {
+                        if prev.draft_id == draft.id
+                            && prev.selection == super::HandoffSelection::Confirm
+                            && prev_receipt.task_id.is_none()
+                            && prev_receipt.draft.is_some()
+                        {
+                            prev_receipt.draft = None;
+                            *value = serde_json::json!([prev, prev_receipt]);
+                        }
+                    }
+                }
+                let pending_receipt = super::HandoffSelectReceipt {
+                    draft: Some(ready.clone()),
+                    task_id: None,
+                    task_revision: None,
+                    duplicate: false,
+                };
+                map.insert(key.to_owned(), serde_json::json!([input, pending_receipt]));
+            }
+            Ok(None)
+        })?;
+        if let Some(existing) = recorded {
+            return Ok(TapOutcome::AlreadyRecorded(existing));
+        }
+        let outcome = match prep {
+            crate::personal_worker::ResolvedHandoffPrep::AlreadyAdmitted(id) => Ok(id),
+            crate::personal_worker::ResolvedHandoffPrep::AlreadyPrepared { asked, request_id, saved } => {
+                self.finish_resolved_personal_handoff(assistant_id, &ready.source_event_id, &request_id, &asked, Some(saved), None)
+            }
+            crate::personal_worker::ResolvedHandoffPrep::Stage { asked, request_id, .. } => {
+                self.finish_resolved_personal_handoff(assistant_id, &ready.source_event_id, &request_id, &asked, None, None)
+            }
+        };
+        match outcome {
+            Ok(id) => Ok(TapOutcome::Started(id)),
+            Err(why) => {
+                if let Some((key, input)) = receipt_record {
+                    let rejected = super::HandoffSelectReceipt {
+                        draft: None,
+                        task_id: None,
+                        task_revision: None,
+                        duplicate: false,
+                    };
+                    let _ = self.change_assistant(assistant_id, |a| {
+                        let settled_without_task = a
+                            .events
+                            .iter()
+                            .find(|e| e.id == ready.source_event_id)
+                            .is_none_or(|e| {
+                                !matches!(
+                                    e.state,
+                                    crate::personal::EventState::Received
+                                        | crate::personal::EventState::Processing
+                                ) || self.reply_is_stopped(a, &ready.source_event_id)
+                            });
+                        if settled_without_task {
+                            let records = a
+                                .extra
+                                .entry("handoffSelectReceipts")
+                                .or_insert_with(|| serde_json::json!({}));
+                            let map = records.as_object_mut().ok_or("Invalid selection receipts.")?;
+                            let already_started = map.get(key).and_then(|saved| {
+                                serde_json::from_value::<(
+                                    super::HandoffSelectInput,
+                                    super::HandoffSelectReceipt,
+                                )>(saved.clone())
+                                .ok()
+                            }).is_some_and(|(_, existing)| existing.task_id.is_some());
+                            if !already_started {
+                                map.insert(key.to_owned(), serde_json::json!([input, rejected]));
+                            }
+                        }
+                        Ok(())
+                    });
+                }
                 self.offer_rejected_handoff(&assistant, draft, None)?;
                 Err(why)
             }
         }
     }
+}
+
+pub(crate) enum TapOutcome {
+    Cancelled,
+    Started(String),
+    AlreadyRecorded(super::HandoffSelectReceipt),
 }

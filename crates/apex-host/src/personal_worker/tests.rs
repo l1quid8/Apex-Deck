@@ -16,6 +16,10 @@ mod chat_reply_tests;
 mod dialogue_tests;
 #[path = "conversation_acceptance_tests.rs"]
 mod conversation_acceptance_tests;
+#[path = "handoff_safety_gate_tests.rs"]
+mod handoff_safety_gate_tests;
+#[path = "handoff_safety_adverse_tests.rs"]
+mod handoff_safety_adverse_tests;
 #[path = "read_control_tests.rs"]
 mod read_control_tests;
 #[path = "connectors_tests.rs"]
@@ -1597,6 +1601,512 @@ fn alive(pid: i32) -> bool {
     !state.trim().is_empty() && !state.trim().starts_with('Z')
 }
 
+const STOP_DIAG_MAX_ERROR_CHARS: usize = 120;
+
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+struct StopTiming {
+    t_task_lookup: Option<Duration>,
+    t_cancel: Option<Duration>,
+    t_cancelled: Option<Duration>,
+    cancelled_poll: Option<usize>,
+    t_result: Option<Duration>,
+    t_until_timeout: Option<Duration>,
+    t_pids_exited: Option<Duration>,
+    t_post_kill_assert: Option<Duration>,
+    until_polls: usize,
+    get_elapsed: Duration,
+    get_max: Duration,
+    exit_polls: usize,
+    alive_calls: usize,
+    kill_eperm: usize,
+    ps_calls: usize,
+    ps_live: usize,
+    ps_zombie: usize,
+    ps_empty: usize,
+    ps_elapsed: Duration,
+    ps_max: Duration,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum KillProbe {
+    Present,
+    Gone { eperm: bool },
+}
+
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+struct TaskDiagSnapshot {
+    read_error: Option<String>,
+    task_count: usize,
+    status: Option<TaskStatus>,
+    receipts: Option<usize>,
+    last_receipt_phase: Option<OpPhase>,
+    cancel_event_state: Option<EventState>,
+    result_messages: usize,
+}
+
+fn truncate_diag_error(error: &str, max_chars: usize) -> String {
+    let mut out = String::new();
+    for (index, ch) in error.chars().enumerate() {
+        if index >= max_chars {
+            out.push_str("...");
+            break;
+        }
+        out.push(if ch.is_control() { ' ' } else { ch });
+    }
+    out
+}
+
+fn extract_task_diag(assistant: &PersonalAssistant, task_id: &str) -> TaskDiagSnapshot {
+    let task = assistant.tasks.iter().find(|t| t.id == task_id);
+    let cancel_event_state = assistant
+        .events
+        .iter()
+        .rev()
+        .find(|e| matches!(&e.source, EventSource::Cancel { task_id: id } if id == task_id))
+        .map(|e| e.state);
+    TaskDiagSnapshot {
+        read_error: None,
+        task_count: assistant.tasks.len(),
+        status: task.map(|t| t.status),
+        receipts: task.map(|t| t.receipts.len()),
+        last_receipt_phase: task.and_then(|t| t.receipts.last().map(|r| r.phase)),
+        cancel_event_state,
+        result_messages: assistant.messages.iter().filter(|m| m.kind == "result").count(),
+    }
+}
+
+fn inspect_task_diag(host: &Host, assistant_id: &str, task_id: &str) -> TaskDiagSnapshot {
+    match host.personal_get(assistant_id) {
+        Ok(assistant) => extract_task_diag(&assistant, task_id),
+        Err(error) => TaskDiagSnapshot {
+            read_error: Some(truncate_diag_error(&error, STOP_DIAG_MAX_ERROR_CHARS)),
+            ..TaskDiagSnapshot::default()
+        },
+    }
+}
+
+fn fmt_opt_ms(value: Option<Duration>) -> String {
+    match value {
+        Some(duration) => format!("{}ms", duration.as_millis()),
+        None => "none".into(),
+    }
+}
+
+fn fmt_delta_ms(from: Option<Duration>, to: Option<Duration>) -> String {
+    match (from, to) {
+        (Some(start), Some(end)) => format!("+{}ms", end.saturating_sub(start).as_millis()),
+        _ => "none".into(),
+    }
+}
+
+impl StopTiming {
+    fn record_task_lookup(&mut self, at: Duration) {
+        self.t_task_lookup = Some(at);
+    }
+
+    fn record_cancel(&mut self, at: Duration) {
+        self.t_cancel = Some(at);
+    }
+
+    fn record_until_poll(&mut self, get_elapsed: Duration) -> usize {
+        self.until_polls += 1;
+        self.get_elapsed += get_elapsed;
+        if get_elapsed > self.get_max {
+            self.get_max = get_elapsed;
+        }
+        self.until_polls
+    }
+
+    fn observe_cancelled(&mut self, poll: usize, at: Duration) {
+        if self.t_cancelled.is_none() {
+            self.t_cancelled = Some(at);
+            self.cancelled_poll = Some(poll);
+        }
+    }
+
+    fn record_result(&mut self, at: Duration) {
+        self.t_result = Some(at);
+    }
+
+    fn record_until_timeout(&mut self, at: Duration) {
+        self.t_until_timeout = Some(at);
+    }
+
+    fn record_exit_poll(&mut self) {
+        self.exit_polls += 1;
+    }
+
+    fn record_pids_exited(&mut self, at: Duration) {
+        self.t_pids_exited = Some(at);
+    }
+
+    fn record_post_kill_assert(&mut self, at: Duration) {
+        self.t_post_kill_assert = Some(at);
+    }
+
+    fn format_report(&self, diag: Option<&TaskDiagSnapshot>) -> String {
+        let total = self.t_post_kill_assert.or(self.t_until_timeout);
+        let cancelled_poll = self
+            .cancelled_poll
+            .map_or_else(|| "none".into(), |poll| poll.to_string());
+        let mut out = format!(
+            "total={} lookup={} cancel={}({}) cancelled={}@poll={}({}) result={}({}/{}) until_timeout={} exited={}({}) post_assert={}({}) until_polls={} get={}ms/max={}ms exit_polls={} alive={}(eperm={}) ps={}(live={},zombie={},empty={},{}ms/max={}ms)",
+            fmt_opt_ms(total),
+            fmt_opt_ms(self.t_task_lookup),
+            fmt_opt_ms(self.t_cancel),
+            fmt_delta_ms(self.t_task_lookup, self.t_cancel),
+            fmt_opt_ms(self.t_cancelled),
+            cancelled_poll,
+            fmt_delta_ms(self.t_cancel, self.t_cancelled),
+            fmt_opt_ms(self.t_result),
+            fmt_delta_ms(self.t_cancel, self.t_result),
+            fmt_delta_ms(self.t_cancelled, self.t_result),
+            fmt_opt_ms(self.t_until_timeout),
+            fmt_opt_ms(self.t_pids_exited),
+            fmt_delta_ms(self.t_result, self.t_pids_exited),
+            fmt_opt_ms(self.t_post_kill_assert),
+            fmt_delta_ms(self.t_pids_exited, self.t_post_kill_assert),
+            self.until_polls,
+            self.get_elapsed.as_millis(),
+            self.get_max.as_millis(),
+            self.exit_polls,
+            self.alive_calls,
+            self.kill_eperm,
+            self.ps_calls,
+            self.ps_live,
+            self.ps_zombie,
+            self.ps_empty,
+            self.ps_elapsed.as_millis(),
+            self.ps_max.as_millis(),
+        );
+        if let Some(snapshot) = diag {
+            if let Some(error) = &snapshot.read_error {
+                out.push_str(&format!(" task_err={error}"));
+            } else {
+                let status = snapshot
+                    .status
+                    .map_or_else(|| "none".into(), |s| format!("{s:?}"));
+                let receipts = snapshot
+                    .receipts
+                    .map_or_else(|| "none".into(), |count| count.to_string());
+                let last_phase = snapshot
+                    .last_receipt_phase
+                    .map_or_else(|| "none".into(), |phase| format!("{phase:?}"));
+                let cancel_ev = snapshot
+                    .cancel_event_state
+                    .map_or_else(|| "none".into(), |state| format!("{state:?}"));
+                out.push_str(&format!(
+                    " tasks={} status={} receipts={}(last={}) cancel_ev={} results={}",
+                    snapshot.task_count, status, receipts, last_phase, cancel_ev, snapshot.result_messages,
+                ));
+            }
+        }
+        out
+    }
+}
+
+fn alive_with_probe(
+    pid: i32,
+    timing: &mut StopTiming,
+    kill_probe: impl FnOnce(i32) -> KillProbe,
+    ps_stat: impl FnOnce(i32, &StopTiming) -> (String, Duration),
+) -> bool {
+    timing.alive_calls += 1;
+    match kill_probe(pid) {
+        KillProbe::Gone { eperm } => {
+            if eperm {
+                timing.kill_eperm += 1;
+            }
+            false
+        }
+        KillProbe::Present => {
+            let (state, ps_elapsed) = ps_stat(pid, timing);
+            let trimmed = state.trim();
+            timing.ps_calls += 1;
+            timing.ps_elapsed += ps_elapsed;
+            if ps_elapsed > timing.ps_max {
+                timing.ps_max = ps_elapsed;
+            }
+            if trimmed.is_empty() {
+                timing.ps_empty += 1;
+                false
+            } else if trimmed.starts_with('Z') {
+                timing.ps_zombie += 1;
+                false
+            } else {
+                timing.ps_live += 1;
+                true
+            }
+        }
+    }
+}
+
+#[cfg(unix)]
+fn alive_traced(pid: i32, timing: &mut StopTiming) -> bool {
+    alive_with_probe(
+        pid,
+        timing,
+        |pid| {
+            if unsafe { libc::kill(pid, 0) } == 0 {
+                KillProbe::Present
+            } else {
+                let eperm = std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM);
+                KillProbe::Gone { eperm }
+            }
+        },
+        |pid, timing| {
+            let started = std::time::Instant::now();
+            let output = std::process::Command::new("ps")
+                .args(["-o", "stat=", "-p", &pid.to_string()])
+                .output()
+                .unwrap_or_else(|error| {
+                    panic!("ps failed for pid {pid}: {error} ({})", timing.format_report(None))
+                });
+            (String::from_utf8_lossy(&output.stdout).into_owned(), started.elapsed())
+        },
+    )
+}
+
+#[test]
+fn stop_timing_report_formats_phases_deltas_and_stays_bounded() {
+    let mut timing = StopTiming::default();
+    timing.record_task_lookup(Duration::from_millis(12));
+    timing.record_cancel(Duration::from_millis(95));
+    let p1 = timing.record_until_poll(Duration::from_millis(4));
+    assert_eq!(p1, 1);
+    let p2 = timing.record_until_poll(Duration::from_millis(11));
+    timing.observe_cancelled(p2, Duration::from_millis(420));
+    let p3 = timing.record_until_poll(Duration::from_millis(7));
+    assert_eq!(p3, 3);
+    timing.record_result(Duration::from_millis(2_850));
+    timing.record_exit_poll();
+    assert!(alive_with_probe(101, &mut timing, |_| KillProbe::Present, |_, _| ("S+\n".into(), Duration::from_millis(18))));
+    timing.record_exit_poll();
+    assert!(!alive_with_probe(101, &mut timing, |_| KillProbe::Present, |_, _| ("Z\n".into(), Duration::from_millis(27))));
+    assert!(!alive_with_probe(102, &mut timing, |_| KillProbe::Gone { eperm: false }, |_, _| panic!("ps must not run when kill(0) != 0")));
+    timing.record_pids_exited(Duration::from_millis(3_050));
+    assert!(!alive_with_probe(101, &mut timing, |_| KillProbe::Gone { eperm: false }, |_, _| panic!("ps must not run")));
+    assert!(!alive_with_probe(102, &mut timing, |_| KillProbe::Gone { eperm: false }, |_, _| panic!("ps must not run")));
+    timing.record_post_kill_assert(Duration::from_millis(3_062));
+
+    let diag = TaskDiagSnapshot {
+        read_error: None,
+        task_count: 1,
+        status: Some(TaskStatus::Cancelled),
+        receipts: Some(1),
+        last_receipt_phase: Some(OpPhase::Failed),
+        cancel_event_state: Some(EventState::Done),
+        result_messages: 1,
+    };
+    let report = timing.format_report(Some(&diag));
+    assert!(report.len() < 512, "diagnostic report must stay compact: {report}");
+    assert!(report.contains("total=3062ms lookup=12ms cancel=95ms(+83ms)"), "{report}");
+    assert!(report.contains("cancelled=420ms@poll=2(+325ms) result=2850ms(+2755ms/+2430ms)"), "{report}");
+    assert!(report.contains("until_timeout=none exited=3050ms(+200ms) post_assert=3062ms(+12ms)"), "{report}");
+    assert!(report.contains("until_polls=3 get=22ms/max=11ms exit_polls=2 alive=5(eperm=0)"), "{report}");
+    assert!(report.contains("ps=2(live=1,zombie=1,empty=0,45ms/max=27ms)"), "{report}");
+    assert!(report.contains("tasks=1 status=Cancelled receipts=1(last=Failed) cancel_ev=Done results=1"), "{report}");
+}
+
+#[test]
+fn stop_timing_latches_first_cancelled_observation_and_handles_same_poll_coalescing() {
+    let mut latched = StopTiming::default();
+    latched.record_task_lookup(Duration::from_millis(5));
+    latched.record_cancel(Duration::from_millis(20));
+    latched.observe_cancelled(2, Duration::from_millis(40));
+    latched.observe_cancelled(3, Duration::from_millis(55));
+    assert_eq!(latched.cancelled_poll, Some(2));
+    assert_eq!(latched.t_cancelled, Some(Duration::from_millis(40)));
+
+    let mut coalesced = StopTiming::default();
+    coalesced.record_task_lookup(Duration::from_millis(1));
+    coalesced.record_cancel(Duration::from_millis(10));
+    let poll = coalesced.record_until_poll(Duration::from_millis(3));
+    coalesced.observe_cancelled(poll, Duration::from_millis(150));
+    coalesced.record_result(Duration::from_millis(150));
+    let report = coalesced.format_report(None);
+    assert!(report.contains("cancelled=150ms@poll=1(+140ms) result=150ms(+140ms/+0ms)"), "{report}");
+}
+
+#[test]
+fn stop_timing_handles_partial_timeouts_non_monotonic_deltas_and_read_errors() {
+    // 1. Until timeout before Cancelled is observed.
+    let mut before_cancel = StopTiming::default();
+    before_cancel.record_task_lookup(Duration::from_millis(8));
+    before_cancel.record_cancel(Duration::from_millis(19));
+    for _ in 0..400 {
+        before_cancel.record_until_poll(Duration::from_millis(1));
+    }
+    before_cancel.record_until_timeout(Duration::from_millis(2_410));
+    let diag = TaskDiagSnapshot {
+        task_count: 1,
+        status: Some(TaskStatus::Running),
+        receipts: Some(1),
+        last_receipt_phase: Some(OpPhase::Attempted),
+        cancel_event_state: Some(EventState::Received),
+        result_messages: 0,
+        ..TaskDiagSnapshot::default()
+    };
+    let report = before_cancel.format_report(Some(&diag));
+    assert!(report.contains("total=2410ms"), "{report}");
+    assert!(report.contains("cancelled=none@poll=none(none) result=none(none/none) until_timeout=2410ms"), "{report}");
+    assert!(report.contains("until_polls=400 get=400ms/max=1ms"), "{report}");
+    assert!(report.contains("status=Running receipts=1(last=Attempted) cancel_ev=Received results=0"), "{report}");
+
+    // 2. Until timeout after Cancelled before result.
+    let mut after_cancel = StopTiming::default();
+    after_cancel.record_task_lookup(Duration::from_millis(6));
+    after_cancel.record_cancel(Duration::from_millis(24));
+    let p1 = after_cancel.record_until_poll(Duration::from_millis(2));
+    after_cancel.observe_cancelled(p1, Duration::from_millis(45));
+    after_cancel.record_until_timeout(Duration::from_millis(2_500));
+    let after_report = after_cancel.format_report(None);
+    assert!(
+        after_report.contains("total=2500ms")
+            && after_report.contains("cancelled=45ms@poll=1(+21ms) result=none(none/none) until_timeout=2500ms"),
+        "{after_report}"
+    );
+
+    // 3. Exit loop exhaustion (all_dead == false still records total/post_assert) + non-monotonic synthetic timestamps must saturate to 0ms without panicking.
+    let mut non_mono = StopTiming::default();
+    non_mono.record_task_lookup(Duration::from_millis(100));
+    non_mono.record_cancel(Duration::from_millis(50));
+    non_mono.observe_cancelled(1, Duration::from_millis(40));
+    non_mono.record_result(Duration::from_millis(30));
+    non_mono.record_exit_poll();
+    assert!(alive_with_probe(201, &mut non_mono, |_| KillProbe::Present, |_, _| ("R+\n".into(), Duration::from_millis(9))));
+    non_mono.record_post_kill_assert(Duration::from_millis(2_650));
+    let long_err = format!("failed\n{}", "é".repeat(160));
+    let err_diag = TaskDiagSnapshot {
+        read_error: Some(truncate_diag_error(&long_err, STOP_DIAG_MAX_ERROR_CHARS)),
+        ..TaskDiagSnapshot::default()
+    };
+    let report = non_mono.format_report(Some(&err_diag));
+    assert!(report.contains("total=2650ms"), "{report}");
+    assert!(report.contains("cancel=50ms(+0ms) cancelled=40ms@poll=1(+0ms) result=30ms(+0ms/+0ms)"), "{report}");
+    assert!(report.contains("exited=none(none) post_assert=2650ms(none)"), "{report}");
+    assert!(report.contains("ps=1(live=1,zombie=0,empty=0,9ms/max=9ms)"), "{report}");
+    assert!(report.contains("task_err=failed "), "{report}");
+    assert!(report.ends_with("..."), "{report}");
+    assert!(!report.contains('\n'), "diagnostic output must stay single-line: {report}");
+}
+
+#[test]
+fn stop_timing_alive_with_probe_accounts_for_kill_ps_outcomes_and_short_circuits() {
+    let mut timing = StopTiming::default();
+    assert!(!alive_with_probe(10, &mut timing, |_| KillProbe::Gone { eperm: true }, |_, _| panic!("ps must not run")));
+    assert!(!alive_with_probe(11, &mut timing, |_| KillProbe::Present, |_, _| ("  \n".into(), Duration::from_millis(6))));
+    assert!(!alive_with_probe(12, &mut timing, |_| KillProbe::Present, |_, _| ("ZN+\n".into(), Duration::from_millis(14))));
+    assert!(alive_with_probe(13, &mut timing, |_| KillProbe::Present, |_, _| ("S\n".into(), Duration::from_millis(9))));
+    assert_eq!(timing.alive_calls, 4);
+    assert_eq!(timing.kill_eperm, 1);
+    assert_eq!(timing.ps_calls, 3);
+    assert_eq!(timing.ps_empty, 1);
+    assert_eq!(timing.ps_zombie, 1);
+    assert_eq!(timing.ps_live, 1);
+    assert_eq!(timing.ps_elapsed, Duration::from_millis(29));
+    assert_eq!(timing.ps_max, Duration::from_millis(14));
+
+    // Confirm `.all(|pid| !alive_with_probe(...))` short-circuits on the first live PID.
+    let mut sc = StopTiming::default();
+    let pids = [301, 302];
+    let all_dead = pids.iter().all(|pid| {
+        !alive_with_probe(
+            *pid,
+            &mut sc,
+            |p| {
+                assert_eq!(p, 301, "second PID must not be probed after first PID is live");
+                KillProbe::Present
+            },
+            |_, _| ("S+\n".into(), Duration::from_millis(5)),
+        )
+    });
+    assert!(!all_dead);
+    assert_eq!(sc.alive_calls, 1);
+    assert_eq!(sc.ps_live, 1);
+}
+
+#[tokio::test]
+async fn stop_timing_inspect_task_diag_reads_non_dispatch_fixture_without_panicking() {
+    let fixture = Fixture::new();
+    // 0 tasks: must not panic or expect tasks.len() == 1.
+    let empty = inspect_task_diag(&fixture.host, &fixture.id, "task-missing");
+    assert_eq!(empty.read_error, None);
+    assert_eq!(empty.task_count, 0);
+    assert_eq!(empty.status, None);
+    assert_eq!(empty.receipts, None);
+    assert_eq!(empty.cancel_event_state, None);
+
+    // 1 synthetic task + receipt + Cancel event + result message (no worker started, no dispatch).
+    fixture.host.change_assistant(&fixture.id, |assistant| {
+        assistant.tasks.push(PersonalTask {
+            responsibility_id: None,
+            deleted_at: None,
+            id: "task-1".into(),
+            goal: "Synthetic stop diag".into(),
+            completion_criteria: vec![],
+            target_host: "vps-test".into(),
+            status: TaskStatus::Running,
+            operation: None,
+            decision: None,
+            receipts: vec![OperationReceipt {
+                op_id: "op-1".into(),
+                params_hash: "hash".into(),
+                phase: OpPhase::Attempted,
+                started_at: 1,
+                finished_at: None,
+                exit_code: None,
+                output_excerpt: String::new(),
+                output_hash: None,
+                rerun_after_restart: false,
+                note: None,
+                process: None,
+            }],
+            from_event: "ev-1".into(),
+            max_attempts: 1,
+            created_at: 1,
+            updated_at: 1,
+            last_update: None,
+            class: ToolClass::Read,
+            kind: TaskKind::Command,
+            wait: None,
+            runs_done: 0,
+            parent: None,
+            schedule_id: None,
+            assignment: None,
+        });
+        assistant.post("assistant", "result", "Synthetic stopped".into(), Some("task-1".into()), None, 2);
+        Ok(())
+    }).unwrap();
+    fixture.host.personal_cancel(&fixture.id, "req-cancel-1", "task-1").unwrap();
+
+    let populated = inspect_task_diag(&fixture.host, &fixture.id, "task-1");
+    assert_eq!(populated.read_error, None);
+    assert_eq!(populated.task_count, 1);
+    assert_eq!(populated.status, Some(TaskStatus::Running));
+    assert_eq!(populated.receipts, Some(1));
+    assert_eq!(populated.last_receipt_phase, Some(OpPhase::Attempted));
+    assert_eq!(populated.cancel_event_state, Some(EventState::Received));
+    assert_eq!(populated.result_messages, 1);
+
+    // 2 tasks + missing assistant error path must remain panic-free.
+    fixture.host.change_assistant(&fixture.id, |assistant| {
+        let mut second = assistant.tasks[0].clone();
+        second.id = "task-2".into();
+        second.status = TaskStatus::Cancelled;
+        assistant.tasks.push(second);
+        Ok(())
+    }).unwrap();
+    let multi = inspect_task_diag(&fixture.host, &fixture.id, "task-2");
+    assert_eq!(multi.task_count, 2);
+    assert_eq!(multi.status, Some(TaskStatus::Cancelled));
+
+    let missing_assistant = inspect_task_diag(&fixture.host, "no-such-assistant", "task-1");
+    assert!(missing_assistant.read_error.is_some());
+    let report = StopTiming::default().format_report(Some(&missing_assistant));
+    assert!(report.contains("task_err="), "{report}");
+}
+
 #[cfg(unix)]
 async fn wait_for_file(path: &std::path::Path) -> String {
     for _ in 0..400 {
@@ -1630,14 +2140,60 @@ async fn stop_task_kills_the_running_command_and_everything_it_started() {
     assert!(pids.iter().all(|pid| alive(*pid)), "the command and its child are running");
 
     let started = std::time::Instant::now();
-    fixture.host.personal_cancel(&fixture.id, "mac-2", &fixture.task().id).unwrap();
-    fixture.until("the stop is recorded", |a| a.messages.iter().any(|m| m.kind == "result")).await;
+    let mut timing = StopTiming::default();
+    let task_id = fixture.task().id;
+    timing.record_task_lookup(started.elapsed());
+    fixture.host.personal_cancel(&fixture.id, "mac-2", &task_id).unwrap();
+    timing.record_cancel(started.elapsed());
+    let mut saw_result = false;
+    let mut last_seen = None;
     for _ in 0..400 {
-        if pids.iter().all(|pid| !alive(*pid)) { break; }
+        let get_started = std::time::Instant::now();
+        let snapshot = fixture.get();
+        let get_elapsed = get_started.elapsed();
+        let elapsed = started.elapsed();
+        let poll = timing.record_until_poll(get_elapsed);
+        if snapshot.tasks.iter().any(|t| t.id == task_id && t.status == TaskStatus::Cancelled) {
+            timing.observe_cancelled(poll, elapsed);
+        }
+        if snapshot.messages.iter().any(|m| m.kind == "result") {
+            timing.record_result(elapsed);
+            saw_result = true;
+            break;
+        }
+        last_seen = Some(snapshot);
         tokio::time::sleep(Duration::from_millis(5)).await;
     }
-    assert!(pids.iter().all(|pid| !alive(*pid)), "the command and its child were killed: {pids:?}");
-    assert!(started.elapsed() < Duration::from_secs(3), "stopped promptly, not after the command would have ended");
+    if !saw_result {
+        timing.record_until_timeout(started.elapsed());
+        let diag = last_seen.as_ref().map(|a| extract_task_diag(a, &task_id));
+        panic!(
+            "timed out waiting for: the stop is recorded ({})",
+            timing.format_report(diag.as_ref())
+        );
+    }
+    drop(last_seen);
+    for _ in 0..400 {
+        timing.record_exit_poll();
+        if pids.iter().all(|pid| !alive_traced(*pid, &mut timing)) {
+            timing.record_pids_exited(started.elapsed());
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    let all_dead = pids.iter().all(|pid| !alive_traced(*pid, &mut timing));
+    let elapsed = started.elapsed();
+    timing.record_post_kill_assert(elapsed);
+    assert!(
+        all_dead,
+        "the command and its child were killed: {pids:?} ({})",
+        timing.format_report(Some(&inspect_task_diag(&fixture.host, &fixture.id, &task_id)))
+    );
+    assert!(
+        elapsed < Duration::from_secs(3),
+        "stopped promptly, not after the command would have ended ({})",
+        timing.format_report(Some(&inspect_task_diag(&fixture.host, &fixture.id, &task_id)))
+    );
     let task = fixture.task();
     assert_eq!(task.status, TaskStatus::Cancelled);
     assert_eq!(task.receipts.len(), 1, "it ran once and wasn't started again");

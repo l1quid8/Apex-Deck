@@ -34,6 +34,16 @@ pub struct ViewTurn {
     pub content: String,
 }
 
+/// A missing nickname cannot be reconstructed from a permanent id or a reusable copy number.
+pub fn agent_label<'a>(id: &str, name: Option<&'a str>) -> &'a str {
+    if id == "deck" { return "Deck"; }
+    let name = name.unwrap_or_default().trim();
+    if name.is_empty() || (name == id && (id.starts_with("agent-") || crate::agent_copies::original_in_copy_id(id).is_some())) {
+        return "Former agent";
+    }
+    name
+}
+
 pub(crate) fn display_name<'a>(id: &ParticipantId, roster: &'a [ParticipantConfig]) -> std::borrow::Cow<'a, str> {
     display_name_with_former(id, roster, &[])
 }
@@ -47,18 +57,12 @@ pub(crate) fn display_name_with_former<'a>(
         return "Deck".into();
     }
     if let Some(c) = roster.iter().find(|c| &c.id == id) {
-        return c.display_name.as_str().into();
+        return agent_label(id.as_str(), Some(&c.display_name)).into();
     }
     if let Some(gone) = former.iter().find(|f| &f.id == id) {
-        return format!("{} (no longer in room)", gone.display_name).into();
+        return format!("{} (no longer in room)", agent_label(id.as_str(), Some(&gone.display_name))).into();
     }
-    // A copy that left is still "Negron 2" while Negron is here (src/copyNames.ts agentLabel).
-    let copy = crate::agent_copies::original_in_copy_id(id.as_str()).and_then(|original| {
-        let number = id.as_str().strip_prefix(original)?.strip_prefix("-copy")?.split('-').next()?;
-        let original = roster.iter().find(|c| c.id.as_str() == original)?;
-        Some(format!("{} {number}", original.display_name))
-    });
-    copy.map_or("Former participant".into(), Into::into)
+    agent_label(id.as_str(), None).into()
 }
 
 /// The instructions given to `me` at the start of every turn.
@@ -194,7 +198,10 @@ pub fn system_prompt_with_former(
     }
     let gone: Vec<String> = former
         .iter()
-        .filter(|f| !roster.iter().any(|c| c.id == f.id))
+        // A temporary copy's handle can immediately create a new copy. Its
+        // old name belongs on its messages, never on the do-not-mention list.
+        .filter(|f| crate::agent_copies::original_in_copy_id(f.id.as_str()).is_none())
+        .filter(|f| !roster.iter().any(|c| c.id == f.id || mention_for(c) == f.mention))
         .map(|f| {
             if f.mention.is_empty() {
                 f.display_name.clone()
@@ -730,9 +737,9 @@ mod tests {
     fn deck_notes_are_shown_to_models_as_deck() {
         assert_eq!(display_name(&ParticipantId::new("deck"), &[]), "Deck");
         let negron = cfg("negron", "Negron");
-        assert_eq!(display_name(&ParticipantId::new("negron-copy2-a1b2c3"), std::slice::from_ref(&negron)), "Negron 2", "a copy that left");
-        assert_eq!(display_name(&ParticipantId::new("negron-copy2-a1b2c3"), &[]), "Former participant", "its original left too");
-        assert_eq!(display_name(&ParticipantId::new("ghost"), &[negron]), "Former participant");
+        assert_eq!(display_name(&ParticipantId::new("negron-copy2-a1b2c3"), &[negron]), "Former agent", "the original cannot prove the copy's last name");
+        assert_eq!(display_name(&ParticipantId::new("ghost"), &[]), "Former agent");
+        assert_eq!(agent_label("agent-abc", Some(" agent-abc ")), "Former agent");
     }
 
     #[test]

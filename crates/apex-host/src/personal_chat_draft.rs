@@ -87,7 +87,7 @@ pub(super) fn review(
                 && m.at > a.conversation_from
                 && m.event_id.as_ref() == Some(&draft.source_event_id)
         })
-        || host.assistant_tasks.alfred_jobs(a, at, &[]).iter().any(|j| j.needs_you)
+        || host.assistant_tasks.has_pending_decision(a)
     {
         return None;
     }
@@ -170,7 +170,7 @@ pub(crate) fn accept(host: &Host, a: &mut PersonalAssistant, input: &CheckedChat
     let confirm = choice(&input.text).ok_or(CHANGED_DRAFT)?;
     let allowed = if confirm { active.reply } else { active.cancel };
     if allowed.as_ref() != Some(&input.target)
-        || (confirm && host.assistant_tasks.alfred_jobs(a, at, &[]).iter().any(|j| j.needs_you))
+        || (confirm && host.assistant_tasks.has_pending_decision(a))
     {
         return Err(CHANGED_DRAFT.into());
     }

@@ -1,0 +1,37 @@
+.pairing-art { display: grid; grid-template-columns: minmax(0, 1fr); justify-items: center; gap: 10px; }
+.pairing-art-brand {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  color: var(--muted);
+  font-size: 12px;
+  line-height: 22px;
+  font-weight: 450;
+}
+.pairing-art-brand strong { color: var(--text); font-weight: 570; }
+.pairing-art-mark { display: block; width: 22px; height: 22px; }
+.pairing-art-divider { height: 13px; width: 1px; background: var(--line); margin-inline: 2px; }
+.pairing-art-devices { display: block; width: min(100%, 224px); height: auto; }
+@media (prefers-reduced-motion: no-preference) {
+  .pairing-art-signal, .pairing-art-check { transform-box: fill-box; transform-origin: center; }
+  /* A longer pause between waves while the person compares the numbers. */
+  .pairing-art:is([data-phase="dialing"], [data-phase="approving"]) { --pairing-period: 1.45s; }
+  .pairing-art:not([data-phase="paired"], [data-phase="unavailable"]) .pairing-art-signal {
+    animation: pairing-art-wave var(--pairing-period, 2.4s) ease-in-out calc(var(--pairing-step) * .11s) infinite backwards;
+  }
+  .pairing-art-check { animation: pairing-art-settle .24s cubic-bezier(.2, .8, .2, 1); }
+}
+@keyframes pairing-art-wave {
+  0%, 34%, 100% { opacity: .55; transform: scale(1); }
+  15% { opacity: 1; transform: scale(1.45); }
+}
+@keyframes pairing-art-settle {
+  from { opacity: .35; transform: scale(.75); }
+}
+@media (max-height: 800px) {
+  .pairing-art-devices { width: min(100%, 188px); }
+}
+@media (max-height: 640px) {
+  .pairing-art { gap: 4px; }
+  .pairing-art-devices { width: min(100%, 164px); }
+}

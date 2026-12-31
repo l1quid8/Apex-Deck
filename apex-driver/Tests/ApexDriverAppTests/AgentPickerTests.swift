@@ -51,29 +51,6 @@ struct AgentIdenticonTests {
         return h
     }
 
-    private static func referenceCells(_ seed: String) -> [Bool] {
-        func halfFrom(_ bits: UInt32) -> [Bool] {
-            (0..<15).map { ((bits >> $0) & 1) == 1 }
-        }
-        var half = halfFrom(referenceFNV1a32(seed))
-        for attempt in 1..<16 {
-            let lit = half.enumerated().reduce(0) { sum, entry in
-                sum + (entry.element ? (entry.offset % 3 == 2 ? 1 : 2) : 0)
-            }
-            if (7...18).contains(lit) { break }
-            half = halfFrom(referenceFNV1a32("\(seed)#\(attempt)"))
-        }
-        var cells: [Bool] = []
-        cells.reserveCapacity(25)
-        for row in 0..<5 {
-            for col in 0..<5 {
-                let source = col < 3 ? col : 4 - col
-                cells.append(half[row * 3 + source])
-            }
-        }
-        return cells
-    }
-
     @Test func fnv1aParityMatchesTypeScriptHash() {
         #expect(AgentIdenticon.fnv1a32("") == 0x811c_9dc5)
         #expect(AgentIdenticon.fnv1a32("a") == 0xe40c_292c)
@@ -82,26 +59,30 @@ struct AgentIdenticonTests {
         }
     }
 
-    @Test func cellsAreFiveByFiveMirroredAndBoundedInLitCount() {
-        let expectedA: [Bool] = [
-            false, false, true,  false, false,
-            true,  false, true,  false, true,
-            false, false, true,  false, false,
-            false, false, true,  false, false,
-            false, true,  false, true,  false
+    @Test func cellsAreTenByTenMirroredAndBoundedInLitCount() {
+        // Drawn by `src/identicon.ts`; tests/identicon.test.mjs holds the same pictures.
+        let drawn = [
+            "": "1101001011 0000000000 1111111111 0011111100 1100110011 0011001100 0011111100 1011111101 1011111101 0011111100",
+            "a": "1100110011 1011001101 0011001100 1000000001 0001001000 1000000001 0110110110 0110110110 1010110101 0000000000",
+            // The first draw lights only 26 squares. Both clients must retry the same way.
+            "agent-32": "0000110000 0111111110 0111001110 0010000100 0100000010 0010110100 0010110100 1111111111 1011001101 0111001110",
+            "wiseup": "0010110100 1101001011 0010110100 0010000100 1011111101 0011111100 1000110001 0101001010 1101111011 0110000110",
+            "café-\u{10437}": "0000110000 1111111111 1100110011 0001001000 1100000011 1110000111 0111111110 1111001111 0100110010 1011111101"
         ]
-        #expect(AgentIdenticon.cells(seed: "a") == expectedA)
+        for (seed, picture) in drawn {
+            #expect(AgentIdenticon.cells(seed: seed) == picture.filter { $0 != " " }.map { $0 == "1" }, "seed \(seed)")
+        }
 
         let seeds = ["", "a", "wiseup", "deck-driver"] + (0..<64).map { "agent-seed-\($0)" }
         for seed in seeds {
             let cells = AgentIdenticon.cells(seed: seed)
-            #expect(cells.count == 25)
-            #expect(cells == Self.referenceCells(seed))
+            #expect(cells.count == 100)
             let lit = cells.filter { $0 }.count
-            #expect((7...18).contains(lit), "seed \(seed) lit count \(lit) outside 7...18")
-            for row in 0..<5 {
-                #expect(cells[row * 5 + 0] == cells[row * 5 + 4])
-                #expect(cells[row * 5 + 1] == cells[row * 5 + 3])
+            #expect((28...72).contains(lit), "seed \(seed) lit count \(lit) outside 28...72")
+            for row in 0..<10 {
+                for col in 0..<5 {
+                    #expect(cells[row * 10 + col] == cells[row * 10 + 9 - col])
+                }
             }
         }
     }
@@ -141,6 +122,19 @@ struct AgentIdenticonTests {
         #expect(!menuIcon.isTemplate)
         let menuBitmap = try #require(menuIcon.cgImage(forProposedRect: nil, context: nil, hints: nil))
         #expect(menuBitmap.width >= 20 && menuBitmap.height >= 20)
+
+        // Check the actual rows, including orientation and both outer columns.
+        let expected = AgentIdenticon.cells(seed: "wiseup")
+        for image in [bar, menuIcon] {
+            let bitmap = try #require(image.representations.first as? NSBitmapImageRep)
+            let inset = (bitmap.pixelsWide - 30) / 2
+            for index in expected.indices {
+                let x = inset + 3 * (index % 10) + 1
+                let y = inset + 3 * (index / 10) + 1
+                let pixel = try #require(bitmap.colorAt(x: x, y: y)?.usingColorSpace(.sRGB))
+                #expect((pixel.blueComponent > 0.5) == expected[index], "cell \(index) at \(image.size)")
+            }
+        }
     }
 }
 

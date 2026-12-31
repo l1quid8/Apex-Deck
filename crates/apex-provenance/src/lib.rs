@@ -1,6 +1,7 @@
 //! Root-owned submission authority. No shell execution and no general file API;
 //! updates are one queued request file that launchd hands to the update job.
 pub mod provisioner;
+pub mod alfred_membership;
 #[cfg(target_os="linux")]
 pub mod linux_runtime;
 #[cfg(target_os="linux")]
@@ -527,10 +528,7 @@ impl Journal {
         name: &str,
         trusted: bool,
     ) -> Result<ProtectedDocument, String> {
-        if !trusted {
-            return Err("Protected ledgers require the pinned daemon".into());
-        }
-        let key = document_key(uid, data_dir, name)?;
+        let key = broker_document_key(uid, data_dir, name, trusted)?;
         Ok(self
             .documents
             .get(&key)
@@ -549,8 +547,16 @@ impl Journal {
         value: Value,
         trusted: bool,
     ) -> Result<ProtectedDocument, String> {
-        let current = self.read_document(uid, data_dir, name, trusted)?;
-        if current.revision != expected {
+        let key = broker_document_key(uid, data_dir, name, trusted)?;
+        self.store_document(key, expected, value)
+    }
+    fn store_document(
+        &mut self,
+        key: String,
+        expected: u64,
+        value: Value,
+    ) -> Result<ProtectedDocument, String> {
+        if self.documents.get(&key).map_or(0, |d| d.revision) != expected {
             return Err(DOCUMENT_CHANGED.into());
         }
         if !value.is_object() {
@@ -560,7 +566,6 @@ impl Journal {
             revision: expected.checked_add(1).ok_or("Ledger revision exhausted")?,
             value,
         };
-        let key = document_key(uid, data_dir, name)?;
         if !self.changed.documents.contains_key(&key) {
             let old = self.documents.get(&key).cloned();
             self.changed.documents.insert(key.clone(), old);
@@ -793,11 +798,24 @@ fn absolute_scope(folder: &str) -> bool {
     folder.starts_with('/') || (folder.as_bytes().get(0).is_some_and(u8::is_ascii_alphabetic)
         && folder.as_bytes().get(1)==Some(&b':') && folder.as_bytes().get(2)==Some(&b'/'))
 }
+fn broker_document_key(uid: u32, data_dir: &str, name: &str, trusted: bool) -> Result<String, String> {
+    if !trusted {
+        return Err("Protected ledgers require the pinned daemon".into());
+    }
+    // This ledger has typed transitions. Neither generic broker operation
+    // may read it, replace a pending match, or rewind a local removal.
+    if matches!(name, alfred_membership::LEDGER | alfred_membership::ROSTER) {
+        return Err("Alfred membership requires a device check".into());
+    }
+    document_key(uid, data_dir, name)
+}
 fn document_key(uid: u32, data_dir: &str, name: &str) -> Result<String, String> {
     if !absolute_scope(data_dir)
         || !matches!(
             name,
             "personal-assistants.json"
+                | alfred_membership::LEDGER
+                | alfred_membership::ROSTER
                 | "computer-enabled.json"
                 | "driver-preview-enabled.json"
                 // ApexDriver's per-capability switches (decide, supervised, voice).

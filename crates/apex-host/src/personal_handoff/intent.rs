@@ -62,9 +62,12 @@ const TITLE_CUES: &[&str] = &[
     "call it ",
     "name it ",
     "title it ",
+    "new title ",
     "called ",
     "named ",
     "titled ",
+    "title:",
+    "title ",
 ];
 
 /// Lowercase with curly quotes and dashes folded, so matching is plain.
@@ -185,13 +188,112 @@ pub(super) fn mentions_worker(text: &str, agents: &[Named]) -> bool {
     agents.iter().any(|a| phrase_occurs(&text, &fold(&a.name)) || phrase_occurs(&text, &fold(&a.id)))
 }
 
+/// The object of the handoff is an earlier topic, not a thread or a worker.
+/// This only requests a read-only interpretation. It never authorizes work.
+pub(super) fn refers_to_task(text: &str) -> bool {
+    let text = fold(text);
+    ["assign", "delegate", "hand", "pass", "send"].iter().any(|verb| {
+        text.match_indices(verb).any(|(at, matched)| {
+            if text[..at].ends_with(char::is_alphanumeric) {
+                return false;
+            }
+            let Some(rest) = text[at + matched.len()..].strip_prefix(char::is_whitespace) else {
+                return false;
+            };
+            let mut words = rest.split_whitespace().map(|w| w.trim_end_matches(['.', '!', '?', ',']));
+            matches!((*verb, words.next(), words.next()),
+                ("assign" | "delegate", Some("it" | "this" | "that"), None | Some("to"))
+                | (_, Some("it" | "this" | "that"), Some("off" | "over" | "on" | "along" | "to"))
+                | (_, Some("off" | "over"), Some("it" | "this" | "that")))
+                && !is_negated_before(&text, at)
+        })
+    })
+}
+
+/// True when verified human text contains a non-negated anaphoric back-reference
+/// to a recent thread or worker ("have him ... in that thread", "put her on it
+/// in there") so the initial-handoff interpreter can resolve it against catalog.
+pub(super) fn references_prior_context(text: &str) -> bool {
+    const PHRASES: &[&str] = &[
+        "that thread",
+        "this thread",
+        "same thread",
+        "the thread",
+        "that conversation",
+        "this conversation",
+        "same conversation",
+        "the conversation",
+        "that chat",
+        "this chat",
+        "same chat",
+        "in there",
+        "over there",
+        "back there",
+        "there too",
+        "there as well",
+        "there again",
+        "have him",
+        "have her",
+        "have them",
+        "ask him",
+        "ask her",
+        "ask them",
+        "get him",
+        "get her",
+        "get them",
+        "tell him",
+        "tell her",
+        "tell them",
+        "let him",
+        "let her",
+        "let them",
+        "put him",
+        "put her",
+        "put them",
+        "send him",
+        "send her",
+        "send them",
+        "use him",
+        "use her",
+        "use them",
+        "assign him",
+        "assign her",
+        "assign them",
+    ];
+    let folded = fold(text);
+    PHRASES.iter().any(|phrase| {
+        folded.match_indices(phrase).any(|(at, found)| {
+            let end = at + found.len();
+            let before = folded[..at].chars().next_back();
+            let after = folded[end..].chars().next();
+            before.is_none_or(|c| !c.is_alphanumeric())
+                && after.is_none_or(|c| !c.is_alphanumeric())
+                && !is_negated_before(&folded, at)
+        })
+    })
+}
+
 /// "Can you…/could we…?" asks for action even with a question mark.
 fn asks_for_action(text: &str) -> bool {
     ["can you ", "could you ", "can we ", "could we ", "will you ", "would you "].iter().any(|p| text.starts_with(p))
 }
 
 /// Words that put the agents after them on the job.
-const ASSIGN: &[&str] = &["with", "use", "using", "have", "ask", "get", "put", "assign", "to", "by", "let", "add", "include", "tell"];
+const ASSIGN: &[&str] = &["with", "use", "using", "have", "ask", "get", "put", "assign", "to", "let", "add", "include", "tell"];
+/// Words before "by" that introduce a task assignee ("review by Methos",
+/// "handled by Opussy") rather than a source attribution ("written by Methos",
+/// "feedback by Methos").
+const BY_ASSIGN_PRECEDERS: &[&str] = &[
+    "done", "handled", "reviewed", "review", "checked", "check", "inspected", "inspection",
+    "fixed", "fix", "built", "run", "executed", "performed", "taken", "audited", "audit",
+    "investigated", "tested", "implemented", "pass", "work", "worked",
+];
+/// Words before "to" that introduce a source or comparison rather than assignment
+/// ("according to Methos", "compared to Opussy").
+const NON_ASSIGN_TO_PRECEDERS: &[&str] = &[
+    "according", "compared", "similar", "thanks", "due", "prior", "referring", "reference",
+    "replying", "responding", "related", "relative", "back", "up", "next", "close",
+];
 /// Words that keep a list of agents going.
 const JOIN: &[&str] = &["and", "&", "+", "plus", "also"];
 /// Words that take the next agent off the job.
@@ -231,10 +333,60 @@ pub fn named_workers(text: &str, agents: &[Named], bare: bool) -> Vec<String> {
         if NEGATE.contains(&word.as_str()) {
             negated = true;
             listing = false;
+        } else if word == "by" {
+            let prev = index.checked_sub(1).map(|i| tokens[i].0.as_str());
+            if prev.is_some_and(|w| BY_ASSIGN_PRECEDERS.contains(&w)) {
+                listing = !negated;
+            } else {
+                listing = false;
+                negated = false;
+            }
+        } else if word == "to"
+            && index
+                .checked_sub(1)
+                .is_some_and(|i| NON_ASSIGN_TO_PRECEDERS.contains(&tokens[i].0.as_str()))
+        {
+            listing = false;
+            negated = false;
         } else if ASSIGN.contains(&word.as_str()) {
             listing = !negated;
             // "don't use Negron": the negation carries through the verb.
-        } else if JOIN.contains(&word.as_str()) || word == "," {
+        } else if word == "," {
+            // A comma keeps comma-separated lists going ("with Opussy, Methos,
+            // and Negron" or "not Opussy, Methos, or Negron"), but resets
+            // negation after a standalone "no," or before a new positive clause
+            // ("no, use Negron", "not Methos, use Opussy").
+            let after_no = index > 0
+                && matches!(tokens[index - 1].0.as_str(), "no" | "nope" | "nah");
+            let before_positive_clause = tokens.get(index + 1).is_some_and(|(w, _)| {
+                ASSIGN.contains(&w.as_str())
+                    || matches!(
+                        w.as_str(),
+                        "keep"
+                            | "stick"
+                            | "stay"
+                            | "make"
+                            | "switch"
+                            | "change"
+                            | "swap"
+                            | "go"
+                            | "try"
+                            | "pick"
+                            | "choose"
+                            | "give"
+                            | "hand"
+                            | "i"
+                            | "let's"
+                            | "lets"
+                            | "we"
+                            | "just"
+                    )
+            });
+            if negated && (after_no || before_positive_clause) {
+                negated = false;
+                listing = false;
+            }
+        } else if JOIN.contains(&word.as_str()) {
             // Keeps the current list (or negation) going.
         } else {
             listing = false;
@@ -242,7 +394,159 @@ pub fn named_workers(text: &str, agents: &[Named], bare: bool) -> Vec<String> {
         }
         index += 1;
     }
+    if out.is_empty() && bare {
+        if let Some(ids) = bare_assignment_workers(text, agents) {
+            return ids;
+        }
+    }
     out
+}
+
+/// Extract explicit worker IDs from a short bare or casual-correction reply
+/// ("Methos", "use Methos", "actually, make that Methos", "wait, switch to Opussy and Methos").
+/// Every remaining name segment must match a saved agent via `bare_choice`.
+pub(in crate::personal_handoff) fn bare_assignment_workers(
+    text: &str,
+    agents: &[Named],
+) -> Option<Vec<String>> {
+    let mut part = text.trim().trim_end_matches(['.', '!']).trim();
+    if part.is_empty() || part.contains('?') {
+        return None;
+    }
+    let lower = part.to_ascii_lowercase();
+    let mut requires_explicit_cue = false;
+    let mut matched_lead = false;
+    for lead in [
+        "on second thought,",
+        "on second thought ",
+        "no wait,",
+        "no wait ",
+        "actually,",
+        "actually ",
+        "instead,",
+        "instead ",
+        "wait,",
+        "wait ",
+        "hmm,",
+        "hmm ",
+        "okay,",
+        "okay ",
+        "ok,",
+        "ok ",
+        "oh,",
+        "oh ",
+    ] {
+        if lower.starts_with(lead) {
+            part = part[lead.len()..].trim();
+            matched_lead = true;
+            break;
+        }
+    }
+    if !matched_lead {
+        for lead in ["no,", "nah,", "nope,"] {
+            if lower.starts_with(lead) {
+                part = part[lead.len()..].trim();
+                requires_explicit_cue = true;
+                break;
+            }
+        }
+    }
+    let lower = part.to_ascii_lowercase().replace('’', "'");
+    let mut matched_cue = false;
+    for cue in [
+        "let's switch back to ",
+        "lets switch back to ",
+        "let's go back to ",
+        "lets go back to ",
+        "let's go with ",
+        "lets go with ",
+        "let's stick with ",
+        "lets stick with ",
+        "let's stay with ",
+        "lets stay with ",
+        "let's use ",
+        "lets use ",
+        "let's try ",
+        "lets try ",
+        "switch back to ",
+        "change back to ",
+        "go back to ",
+        "back to ",
+        "switch it to ",
+        "switch that to ",
+        "change it to ",
+        "change that to ",
+        "give it to ",
+        "hand it to ",
+        "stick with ",
+        "stay with ",
+        "just use ",
+        "make that ",
+        "make it ",
+        "switch to ",
+        "change to ",
+        "go with ",
+        "swap to ",
+        "swap in ",
+        "i meant ",
+        "i want ",
+        "choose ",
+        "with ",
+        "keep ",
+        "just ",
+        "pick ",
+        "use ",
+        "try ",
+        "ask ",
+    ] {
+        if lower.starts_with(cue) {
+            let cut = part
+                .char_indices()
+                .nth(cue.chars().count())
+                .map(|(i, _)| i)
+                .unwrap_or(part.len());
+            part = part[cut..].trim();
+            matched_cue = true;
+            break;
+        }
+    }
+    if requires_explicit_cue && !matched_cue {
+        return None;
+    }
+    loop {
+        let lower_tail = part.to_ascii_lowercase();
+        let trimmed = [", please", " please", ", instead", " instead"]
+            .iter()
+            .find_map(|suffix| {
+                lower_tail
+                    .strip_suffix(*suffix)
+                    .map(|_| part[..part.len() - suffix.len()].trim())
+            });
+        match trimmed {
+            Some(next) if next.len() < part.len() => part = next,
+            _ => break,
+        }
+    }
+    if part.is_empty() {
+        return None;
+    }
+    let mut out = Vec::new();
+    for segment in part
+        .split([',', '+', '&'])
+        .flat_map(|p| p.split(" and "))
+        .flat_map(|p| p.split(" AND "))
+        .flat_map(|p| p.split(" And "))
+    {
+        let name = segment.trim().trim_start_matches('@');
+        if name.is_empty() {
+            continue;
+        }
+        let id = bare_choice(name, agents)?;
+        if !out.contains(&id) {
+            out.push(id);
+        }
+    }
+    (!out.is_empty()).then_some(out)
 }
 
 /// Agents the human explicitly rejected or excluded ("don't use Methos",
@@ -313,8 +617,19 @@ pub fn negated_workers(text: &str, agents: &[Named]) -> Vec<String> {
         {
             // Negation carries through assignment framing ("don't use Methos",
             // "don't assign it to Methos", "skip agent Methos", "leave out Methos").
-        } else if JOIN.contains(&word.as_str()) || word == "or" {
-            // Compound exclusion ("not Methos or Negron").
+        } else if word == "," {
+            let after_no = index > 0
+                && matches!(tokens[index - 1].0.as_str(), "no" | "nope" | "nah");
+            let continues_list = !after_no
+                && tokens.get(index + 1).is_some_and(|(w, _)| {
+                    matches!(w.as_str(), "or" | "nor" | "and" | "&")
+                        || agent_at(&tokens, index + 1, agents).is_some()
+                });
+            if !continues_list {
+                negated = false;
+            }
+        } else if JOIN.contains(&word.as_str()) || matches!(word.as_str(), "or" | "nor") {
+            // Compound exclusion ("not Methos or Negron", "not Opussy, Methos, or Negron").
         } else {
             negated = false;
         }
@@ -1349,18 +1664,111 @@ fn is_deferred_title_cue(cue: &str, before: &str, after: &str) -> bool {
     })
 }
 
+fn is_valid_title_cue(cue: &str, before: &str, after: &str) -> bool {
+    if is_deferred_title_cue(cue, before, after) {
+        return false;
+    }
+    if !matches!(cue, "title:" | "title ") {
+        return true;
+    }
+    let trimmed_before = before.trim_end();
+    let before_ok = trimmed_before.is_empty()
+        || trimmed_before.ends_with(|c: char| {
+            matches!(c, ',' | ';' | ':' | '(' | '[' | '-' | '–' | '—' | '\n' | '.' | '!' | '?')
+        })
+        || trimmed_before
+            .split_whitespace()
+            .next_back()
+            .map(|w| w.trim_matches(['(', ')', '"', '\'', '“', '”', ':', ',']))
+            .is_some_and(|w| {
+                matches!(
+                    w,
+                    "with" | "new" | "thread" | "conversation" | "chat" | "room"
+                )
+            });
+    if !before_ok {
+        return false;
+    }
+    let trimmed_after = after.trim_start();
+    if trimmed_after.is_empty() {
+        return false;
+    }
+    if cue == "title:" || super::language::quoted(trimmed_after).is_some() {
+        return true;
+    }
+    let first_word = trimmed_after
+        .split(|c: char| !c.is_alphanumeric() && c != '\'' && c != '’')
+        .next()
+        .unwrap_or_default()
+        .replace('’', "'")
+        .to_ascii_lowercase();
+    !first_word.is_empty()
+        && !matches!(
+            first_word.as_str(),
+            "it" | "to"
+                | "of"
+                | "is"
+                | "was"
+                | "are"
+                | "were"
+                | "be"
+                | "should"
+                | "will"
+                | "would"
+                | "can"
+                | "could"
+                | "must"
+                | "may"
+                | "might"
+                | "needs"
+                | "has"
+                | "have"
+                | "does"
+                | "do"
+                | "in"
+                | "on"
+                | "for"
+                | "from"
+                | "at"
+                | "by"
+                | "with"
+                | "as"
+                | "later"
+                | "soon"
+                | "yet"
+                | "first"
+                | "bar"
+                | "case"
+                | "text"
+                | "field"
+                | "label"
+                | "bug"
+                | "issue"
+                | "error"
+                | "change"
+                | "changes"
+                | "update"
+                | "and"
+                | "or"
+                | "but"
+                | "then"
+                | "that"
+                | "which"
+        )
+}
+
 fn find_title_cue(text: &str, existing_only: Option<bool>) -> Option<&str> {
     // ASCII lowercasing keeps byte offsets, so the title is cut from the text as typed.
     let lower = text.to_ascii_lowercase();
     let mut matches = Vec::new();
     for cue in TITLE_CUES {
-        let always_new = matches!(*cue, "call it " | "name it " | "title it ");
+        let always_new = matches!(*cue, "call it " | "name it " | "title it " | "new title ");
         for (at, _) in lower.match_indices(cue) {
             if lower[..at].ends_with(|c: char| c.is_alphanumeric()) {
                 continue;
             }
             let after = &text[at + cue.len()..];
-            if is_deferred_title_cue(cue, &lower[..at], after) {
+            if !is_valid_title_cue(cue, &lower[..at], after) {
                 continue;
             }
             let existing = !always_new && is_existing_thread_prefix(&lower[..at]);
@@ -1420,7 +1828,7 @@ fn title_value_spans(text: &str, projects: &[Named], quoted_only: bool) -> Vec<(
             }
             let val_start = at + cue.len();
             let rest = &text[val_start..];
-            if is_deferred_title_cue(cue, &lower[..at], rest) {
+            if !is_valid_title_cue(cue, &lower[..at], rest) {
                 continue;
             }
             let trimmed = rest.trim_start();
@@ -2150,6 +2558,16 @@ mod tests {
     }
 
     #[test]
+    fn contextual_handoff_distinguishes_the_task_from_a_named_object() {
+        for words in ["We’ll pass that off to an agent.", "Hand this over", "Delegate it.", "Assign that to someone"] {
+            assert!(refers_to_task(words), "{words}");
+        }
+        for words in ["Don't pass that off", "Delegate this report", "Pass that test", "Reassign it to someone"] {
+            assert!(!refers_to_task(words), "{words}");
+        }
+    }
+
+    #[test]
     fn natural_requests_are_work() {
         for text in [
             "lets get opussy and methos on bug #4 in a new thread",
@@ -2236,6 +2654,9 @@ mod tests {
         assert_eq!(named_workers("@opussy please take bug 4", &a, false), ["jigga"]);
         assert_eq!(named_workers("Opussy + Methos", &a, true), ["jigga", "mythos"]);
         assert!(named_workers("Opussy + Methos", &a, false).is_empty());
+        assert!(named_workers("I see the earlier feedback written by Methos.", &a, false).is_empty());
+        assert!(named_workers("Notes by Opussy and according to Negron.", &a, false).is_empty());
+        assert_eq!(named_workers("Any chance of a quick review by Methos?", &a, false), ["mythos"]);
     }
 
     #[test]
@@ -2684,5 +3105,102 @@ mod tests {
                 excluded_new_thread: false,
             }
         );
+
+        // Explicit `title <Name>` / `title: <Name>` with trailing brief sentence keeps the explicit title
+        // without false-matching ordinary noun phrases like "the title bar" or "the title of the form".
+        assert_eq!(
+            new_title_in(
+                "Start a new thread with Methos in slice, title Login polish. I want a remember-me checkbox on the sign-in form.",
+                &projects,
+            ),
+            Some("Login polish".into()),
+        );
+        assert_eq!(
+            new_title_in(
+                "Start a new thread with Methos in slice, title: Login polish. I want a remember-me checkbox on the sign-in form.",
+                &projects,
+            ),
+            Some("Login polish".into()),
+        );
+        assert_eq!(
+            new_title_in(
+                "Start a new thread with Methos in slice with title Login polish. Check the sign-in form.",
+                &projects,
+            ),
+            Some("Login polish".into()),
+        );
+        assert_eq!(
+            new_title_in("Fix the title bar in slice with Methos.", &projects),
+            None,
+        );
+        assert_eq!(
+            new_title_in("What about the title of the sign-in form in slice?", &projects),
+            None,
+        );
+        assert_eq!(
+            new_title_in("Fix the title: Login polish wraps on mobile in slice with Methos.", &projects),
+            None,
+        );
+        let stripped_title_proj = strip_title_spans(
+            "Start a new thread with Methos in slice, title hem. Check the sign-in form.",
+            &projects,
+        );
+        assert_eq!(
+            project_pick(&stripped_title_proj, &projects).as_deref(),
+            Some("w1"),
+            "{stripped_title_proj}"
+        );
+
+        // Casual worker corrections work only in bare follow-up mode, never on bare=false initial coding prompts.
+        let agents_with_null = vec![
+            Named { id: "jigga".into(), name: "Opussy".into() },
+            Named { id: "mythos".into(), name: "Methos".into() },
+            Named { id: "null".into(), name: "Null".into() },
+        ];
+        assert_eq!(
+            named_workers("actually, make that Methos", &agents_with_null, true),
+            vec!["mythos"]
+        );
+        assert_eq!(
+            named_workers("wait, make it Opussy and Methos", &agents_with_null, true),
+            vec!["jigga", "mythos"]
+        );
+        assert_eq!(
+            named_workers("actually, Methos instead", &agents_with_null, true),
+            vec!["mythos"]
+        );
+        assert!(named_workers("make it null in slice", &agents_with_null, false).is_empty());
+
+        // Comma negation reset & refusal-lead safety: "no, use Negron" and "Not Methos, use Opussy"
+        // assign the positive worker without falsely negating it, while bare "no, Opussy" never assigns.
+        let agents_all = vec![
+            Named { id: "jigga".into(), name: "Opussy".into() },
+            Named { id: "mythos".into(), name: "Methos".into() },
+            Named { id: "forge".into(), name: "Negron".into() },
+        ];
+        assert_eq!(named_workers("no, use Negron", &agents_all, true), vec!["forge"]);
+        assert!(negated_workers("no, use Negron", &agents_all).is_empty());
+        assert_eq!(named_workers("Not Methos, use Opussy", &agents_all, true), vec!["jigga"]);
+        assert_eq!(negated_workers("Not Methos, use Opussy", &agents_all), vec!["mythos"]);
+        assert_eq!(
+            negated_workers("not Opussy, Methos, or Negron", &agents_all),
+            vec!["jigga", "mythos", "forge"]
+        );
+        assert!(named_workers("not Opussy, Methos, or Negron", &agents_all, false).is_empty());
+        assert_eq!(bare_assignment_workers("no, Opussy", &agents_all), None);
+        assert_eq!(bare_assignment_workers("no, don't use Methos", &agents_all), None);
+        assert_eq!(
+            bare_assignment_workers("no, I want Negron", &agents_all),
+            Some(vec!["forge".into()])
+        );
+        assert_eq!(
+            bare_assignment_workers("actually, switch back to Negron", &agents_all),
+            Some(vec!["forge".into()])
+        );
+        assert!(references_prior_context(
+            "ok now have him check the sign-in form for accessibility problems in that thread, no file changes"
+        ));
+        assert!(!references_prior_context("fix the login bug"));
+        assert!(!references_prior_context("don't use that thread"));
     }
 }

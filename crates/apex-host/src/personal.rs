@@ -18,7 +18,10 @@ pub mod controls;
 #[path = "personal_permissions.rs"]
 pub mod permissions;
 
-use std::sync::Mutex;
+use std::collections::HashMap;
+use std::marker::PhantomData;
+use std::path::{Component, Path, PathBuf};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, Weak};
 
 use apex_core::ParticipantConfig;
 use serde::{Deserialize, Serialize};
@@ -38,14 +41,101 @@ const MAX_ARGV: usize = 32;
 const MAX_ARG_BYTES: usize = 1024;
 const MESSAGE_REACTIONS: &[&str] = &["👍", "❤️", "😂", "🎉", "👀", "🙏"];
 
-/// One change to `personal-assistants.json` at a time. Never held across a
-/// model call or a command run.
-static PERSONAL: Mutex<()> = Mutex::new(());
-pub(crate) fn authority_guard() -> std::sync::MutexGuard<'static, ()> { PERSONAL.lock().unwrap_or_else(|p|p.into_inner()) }
+/// One change to a folder's `personal-assistants.json` at a time. Never held
+/// across a model call or a command run, and scoped per canonical store folder
+/// so separate Host instances do not serialize unrelated saves.
+struct FolderLock {
+    locked: Mutex<bool>,
+    ready: Condvar,
+}
+
+static PERSONAL_LOCKS: OnceLock<Mutex<HashMap<PathBuf, Weak<FolderLock>>>> = OnceLock::new();
+
+fn personal_locks() -> &'static Mutex<HashMap<PathBuf, Weak<FolderLock>>> {
+    PERSONAL_LOCKS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn canonical_personal_lock_key(folder: &Path) -> PathBuf {
+    let absolute = std::path::absolute(folder).unwrap_or_else(|_| folder.to_path_buf());
+    let mut current = absolute.as_path();
+    let mut tail = Vec::new();
+    loop {
+        if let Ok(resolved) = std::fs::canonicalize(current) {
+            let mut key = resolved;
+            for part in tail.into_iter().rev() {
+                match part {
+                    Component::CurDir => {}
+                    Component::ParentDir => { key.pop(); }
+                    Component::Normal(seg) => key.push(seg),
+                    Component::RootDir | Component::Prefix(_) => {}
+                }
+            }
+            return key;
+        }
+        let mut comps = current.components();
+        let Some(last) = comps.next_back() else {
+            return absolute;
+        };
+        let parent = comps.as_path();
+        if parent == current {
+            return absolute;
+        }
+        tail.push(last);
+        current = parent;
+    }
+}
+
+pub(crate) struct PersonalAuthorityGuard {
+    key: PathBuf,
+    lock: Option<Arc<FolderLock>>,
+    // Match `MutexGuard`'s `!Send` bound so blocking folder locks cannot be held across `.await`.
+    _not_send: PhantomData<MutexGuard<'static, ()>>,
+}
+
+impl Drop for PersonalAuthorityGuard {
+    fn drop(&mut self) {
+        if let Some(lock) = self.lock.take() {
+            {
+                let mut locked = lock.locked.lock().unwrap_or_else(|p| p.into_inner());
+                *locked = false;
+                lock.ready.notify_one();
+            }
+            let mut map = personal_locks().lock().unwrap_or_else(|p| p.into_inner());
+            drop(lock);
+            if map.get(&self.key).is_some_and(|w| w.strong_count() == 0) {
+                map.remove(&self.key);
+            }
+        }
+    }
+}
+
+pub(crate) fn authority_guard(folder: &Path) -> PersonalAuthorityGuard {
+    let key = canonical_personal_lock_key(folder);
+    let lock = {
+        let mut map = personal_locks().lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(existing) = map.get(&key).and_then(Weak::upgrade) {
+            existing
+        } else {
+            let created = Arc::new(FolderLock {
+                locked: Mutex::new(false),
+                ready: Condvar::new(),
+            });
+            map.insert(key.clone(), Arc::downgrade(&created));
+            created
+        }
+    };
+    let mut locked = lock.locked.lock().unwrap_or_else(|p| p.into_inner());
+    while *locked {
+        locked = lock.ready.wait(locked).unwrap_or_else(|p| p.into_inner());
+    }
+    *locked = true;
+    drop(locked);
+    PersonalAuthorityGuard { key, lock: Some(lock), _not_send: PhantomData }
+}
 
 #[cfg(test)]
-pub(crate) fn with_personal_lock_for_test<T>(run: impl FnOnce() -> T) -> T {
-    let _held = PERSONAL.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+pub(crate) fn with_personal_lock_for_test<T>(folder: &Path, run: impl FnOnce() -> T) -> T {
+    let _held = authority_guard(folder);
     run()
 }
 
@@ -1429,7 +1519,7 @@ impl crate::Host {
     }
 
     fn edit_personal<T>(&self, change: impl FnOnce(&mut Vec<PersonalAssistant>, &[PersonalAssistant], &std::collections::BTreeSet<String>) -> Result<T, String>) -> Result<T, String> {
-        let _held = PERSONAL.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let _held = authority_guard(self.store().folder());
         let mut document = self.store().personal()?.unwrap_or_default();
         let before = document.assistants.clone();
         let locked = crate::owner_transfer::reserved(&document)?;
@@ -1458,7 +1548,7 @@ impl crate::Host {
     /// document. An assistant id already in it keeps its protected record.
     pub(crate) fn import_legacy_personal(&self, plan: crate::legacy_personal::LegacyPersonalPlan, mut mark: crate::legacy_import::LedgerImport) -> Result<crate::assistant_tasks::LegacyImportOutcome, String> {
         use crate::assistant_tasks::LegacyImportOutcome;
-        let _held = PERSONAL.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let _held = authority_guard(self.store().folder());
         let mut document = self.store().personal()?.unwrap_or_default();
         if let Some(existing) = document.extra.get("legacyImport") {
             let existing: crate::legacy_import::LedgerImport = serde_json::from_value(existing.clone()).map_err(|e| e.to_string())?;
@@ -2067,5 +2157,154 @@ pub(crate) mod tests {
         // Pruning tasks should not drop receipts
         assistant.prune_tasks();
         assert!(assistant.announcement_receipts.contains_key("ann-1"), "permanent announcement receipts survive pruning");
+    }
+
+    #[test]
+    fn personal_lock_serializes_same_folder_and_isolates_different_folders() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+        let stamp = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
+        let base = std::env::temp_dir().join(format!("apex-personal-lock-test-{}-{stamp}", std::process::id()));
+        let dir_a = base.join("host-a");
+        let dir_b = base.join("host-b");
+        std::fs::create_dir_all(&dir_a).unwrap();
+        std::fs::create_dir_all(&dir_b).unwrap();
+        std::fs::write(dir_a.join("host-id"), "host-a\n").unwrap();
+        std::fs::write(dir_b.join("host-id"), "host-b\n").unwrap();
+        #[cfg(unix)]
+        let alias_a = {
+            let link = base.join("host-a-link");
+            std::os::unix::fs::symlink(&dir_a, &link).unwrap();
+            link
+        };
+        #[cfg(not(unix))]
+        let alias_a = dir_a.join(".");
+
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let host_a1 = crate::Host::try_new(crate::HostPaths { data: dir_a.clone(), downloads: None }, rt.handle().clone()).unwrap();
+        let host_a2 = crate::Host::try_new(crate::HostPaths { data: alias_a.clone(), downloads: None }, rt.handle().clone()).unwrap();
+        let host_b = crate::Host::try_new(crate::HostPaths { data: dir_b.clone(), downloads: None }, rt.handle().clone()).unwrap();
+
+        // Pre-creation canonical key matches across direct path and symlink/equivalent alias,
+        // including for an uncreated leaf directory before and after creation.
+        let key_before_a1 = canonical_personal_lock_key(host_a1.store().folder());
+        let key_before_a2 = canonical_personal_lock_key(host_a2.store().folder());
+        assert_eq!(key_before_a1, key_before_a2);
+        assert_ne!(key_before_a1, canonical_personal_lock_key(host_b.store().folder()));
+        let uncreated_direct = dir_a.join("uncreated-store");
+        let uncreated_alias = alias_a.join("uncreated-store");
+        let key_uncreated = canonical_personal_lock_key(&uncreated_direct);
+        assert_eq!(key_uncreated, canonical_personal_lock_key(&uncreated_alias));
+        std::fs::create_dir_all(&uncreated_direct).unwrap();
+        assert_eq!(canonical_personal_lock_key(&uncreated_direct), key_uncreated);
+        assert_eq!(canonical_personal_lock_key(&uncreated_alias), key_uncreated);
+
+        let profile: ParticipantConfig = serde_json::from_value(serde_json::json!({
+            "id": "pa",
+            "display_name": "Assistant",
+            "backend": {"kind": "open_ai_compatible", "base_url": "http://127.0.0.1:9/v1", "model": "text"}
+        })).unwrap();
+
+        let a1 = host_a1.personal_create(CreateInput {
+            name: "Alpha".into(), style: String::new(), folder: dir_a.to_string_lossy().into_owned(),
+            profile: profile.clone(), workspace_version: None, look: None, projects: None,
+            avatar_draft_id: None, avatar_generation_id: None, avatar_asset_id: None,
+        }).unwrap();
+        // Post-creation canonical key remains identical to pre-creation key.
+        assert_eq!(canonical_personal_lock_key(host_a1.store().folder()), key_before_a1);
+        assert_eq!(canonical_personal_lock_key(host_a2.store().folder()), key_before_a1);
+        let b1 = host_b.personal_create(CreateInput {
+            name: "Beta".into(), style: String::new(), folder: dir_b.to_string_lossy().into_owned(),
+            profile, workspace_version: None, look: None, projects: None,
+            avatar_draft_id: None, avatar_generation_id: None, avatar_asset_id: None,
+        }).unwrap();
+
+        // Holding folder A's lock blocks another Host on folder A (via alias),
+        // while folder B proceeds without waiting.
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let (same_done_tx, same_done_rx) = std::sync::mpsc::channel();
+        let holder_folder = host_a1.store().folder().to_path_buf();
+        let holder = std::thread::spawn(move || {
+            let _guard = authority_guard(&holder_folder);
+            let _ = entered_tx.send(());
+            let _ = release_rx.recv_timeout(Duration::from_secs(5));
+        });
+        entered_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+
+        let host_a2_clone = host_a2.clone();
+        let a1_id = a1.id.clone();
+        let same_waiter = std::thread::spawn(move || {
+            let res = host_a2_clone.change_assistant(&a1_id, |a| {
+                a.style = "serialized".into();
+                Ok(())
+            });
+            let _ = same_done_tx.send(res);
+        });
+
+        // Different folder saves immediately while folder A is locked.
+        let (diff_done_tx, diff_done_rx) = std::sync::mpsc::channel();
+        let host_b_clone = host_b.clone();
+        let b1_id = b1.id.clone();
+        let diff_worker = std::thread::spawn(move || {
+            let res = host_b_clone.change_assistant(&b1_id, |a| {
+                a.style = "independent".into();
+                Ok(())
+            });
+            let _ = diff_done_tx.send(res);
+        });
+        assert!(diff_done_rx.recv_timeout(Duration::from_secs(2)).expect("different folder must not block on folder A").is_ok());
+        assert!(same_done_rx.recv_timeout(Duration::from_millis(80)).is_err(), "same folder via alias must wait while folder A lock is held");
+
+        let _ = release_tx.send(());
+        holder.join().unwrap();
+        assert!(same_done_rx.recv_timeout(Duration::from_secs(5)).unwrap().is_ok());
+        same_waiter.join().unwrap();
+        diff_worker.join().unwrap();
+        assert_eq!(host_a1.personal_get(&a1.id).unwrap().style, "serialized");
+        assert_eq!(host_b.personal_get(&b1.id).unwrap().style, "independent");
+
+        // Concurrent saves across two Host objects on the same folder never overlap or lose updates.
+        let in_critical = Arc::new(AtomicUsize::new(0));
+        let max_concurrent = Arc::new(AtomicUsize::new(0));
+        let mut joins = Vec::new();
+        for i in 0..8 {
+            let h = if i % 2 == 0 { host_a1.clone() } else { host_a2.clone() };
+            let id = a1.id.clone();
+            let active = in_critical.clone();
+            let peak = max_concurrent.clone();
+            joins.push(std::thread::spawn(move || {
+                h.change_assistant(&id, |a| {
+                    let cur = active.fetch_add(1, Ordering::SeqCst) + 1;
+                    peak.fetch_max(cur, Ordering::SeqCst);
+                    std::thread::sleep(Duration::from_millis(5));
+                    a.counters.fact += 1;
+                    active.fetch_sub(1, Ordering::SeqCst);
+                    Ok(())
+                }).unwrap();
+            }));
+        }
+        for j in joins { j.join().unwrap(); }
+        assert_eq!(max_concurrent.load(Ordering::SeqCst), 1);
+        assert_eq!(host_a1.personal_get(&a1.id).unwrap().counters.fact, 8);
+
+        // A panic while holding a folder lock releases it cleanly for subsequent callers.
+        let panic_folder = host_a1.store().folder().to_path_buf();
+        let panicked = std::thread::spawn(move || {
+            let _guard = authority_guard(&panic_folder);
+            panic!("simulated panic under personal lock");
+        }).join();
+        assert!(panicked.is_err());
+        let (post_tx, post_rx) = std::sync::mpsc::channel();
+        let after_folder = host_a1.store().folder().to_path_buf();
+        let after = std::thread::spawn(move || {
+            let _guard = authority_guard(&after_folder);
+            let _ = post_tx.send(());
+        });
+        post_rx.recv_timeout(Duration::from_secs(2)).expect("lock must recover after holder panic");
+        after.join().unwrap();
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

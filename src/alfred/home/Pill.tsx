@@ -9,12 +9,11 @@ import Toast from "../parts/Toast.tsx";
 import { ACCESS, useAlfred } from "../useAlfred.tsx";
 import "./home.css";
 
-function Body({ close, phone }: { close: () => void; phone?: boolean }) {
+function Body({ close }: { close: () => void }) {
   const { open } = useAlfred();
   return <div className="al-settings al-quick">
     <Group><Model quick /></Group><Group title="Access"><Access /></Group><Group><LinkRow label="All settings" onClick={() => { close(); open("settings"); }} /></Group>
-    {/* The sheet covers the page's own message, so it shows its own, with Undo. */}
-    {phone && <Toast />}</div>;
+  </div>;
 }
 export function Pill({ phone }: { phone?: boolean }) {
   const level = ACCESS[levelOf(useAlfred().access)], now = useModelNow(), [open, setOpen] = useState(false);
@@ -37,7 +36,7 @@ export function Pill({ phone }: { phone?: boolean }) {
       <span>{now.label}{now.level && <em>{now.level}</em>}</span><i aria-hidden="true" /><span>{level}</span><ChevronDown size={14} />
     </button>
     {open && (phone
-      ? <dialog ref={sheet} className="al-sheet" aria-label="Model and access" onCancel={(e) => { e.preventDefault(); close(); }} onClick={(e) => { if (e.target === e.currentTarget) close(); }}><div className="al-sheet-in"><header><h2>Model and access</h2><button type="button" onClick={close}>Done</button></header><Body phone close={close} /></div></dialog>
+      ? <dialog ref={sheet} className="al-sheet" aria-label="Model and access" onCancel={(e) => { e.preventDefault(); close(); }} onClick={(e) => { if (e.target === e.currentTarget) close(); }}><div className="al-sheet-in"><header><h2>Model and access</h2><button type="button" onClick={close}>Done</button></header><Toast /><Body close={close} /></div></dialog>
       : <div className="al-pop" role="dialog" aria-label="Model and access" tabIndex={-1}><Body close={close} /></div>)}
   </div>;
 }

@@ -258,6 +258,42 @@ test('section 7A exact workflow: 1 attempt, exact project location, same-chat 32
   ctx2.assertNoPanic();
 });
 
+test('an offered setting is saved by a typed yes, and one left unanswered never holds up a handoff', OPTS, async t => {
+  const ctx = await setupDaemon(t, 'full', { workerReply: '32 more pixels (81 - 49 = 32).' });
+  let a = await ctx.waitDone('offer-1', 'always ask me before you run commands');
+  assert.match(ctx.lastReply(a), /^I can lock that in\. .*Say “yes” to save it\.$/);
+  assert.equal(a.policy.alwaysAsk.includes('commands'), false, 'an offer saves nothing by itself');
+  a = await ctx.waitDone('offer-1-yes', 'yes');
+  assert.match(ctx.lastReply(a), /^Locked in\. Deck will ask you before I run commands/);
+  assert.equal(a.policy.alwaysAsk.includes('commands'), true);
+
+  a = await ctx.waitDone('offer-2', 'keep me posted');
+  assert.match(ctx.lastReply(a), /Say “yes” to save it\.$/);
+  assert.equal(ctx.prompts.length, 0, 'the Host answers all of this without a model');
+  const { attention } = a.policy;
+
+  // Left unanswered: the next request is about something else.
+  ctx.queue.push({ reply: 'What should I call the new conversation?' });
+  ctx.queue.push({ intent: 'handoff', workspaceId: 'apex-deck', workers: ['methos'], newThread: true, readOnly: true });
+  a = await ctx.waitDone(
+    'offer-2-next',
+    'How about we get Methos to double-check another avatar size in its own conversation under apex-deck? I’ll give you the name in a sec. Just tell me how many more pixels 9×9 has than 7×7. Read-only, no tools, no edits.',
+  );
+  const [draft] = a.pendingHandoffs;
+  ctx.queue.push({ reply: '', handoffUpdate: { draftId: draft.id, revision: draft.revision, newThreadTitle: 'QA Avatar Beta' } });
+  a = await ctx.waitDone('offer-2-name', 'Hmm, let’s go with “QA Avatar Beta”.');
+  assert.equal(a.pendingHandoffs[0].missing, 'confirm');
+  assert.equal(a.chatReplyTarget?.kind, 'draft', 'the app can tie a typed yes to this handoff');
+  a = await ctx.waitDone('offer-2-go', 'Sounds good!');
+  await eventually('the handoff ran once', async () => {
+    const rows = await ctx.listTasks();
+    return rows.length === 1 && rows[0].status === 'ready_for_review' && rows[0].attempts.length === 1 ? rows : null;
+  });
+  a = await readAssistant(ctx.host, ctx.assistantId);
+  assert.equal(a.policy.attention, attention, 'that yes was for the handoff, not the older offer');
+  ctx.assertNoPanic();
+});
+
 test('unseen paraphrases: indirect/Unicode/interruptions/multi-turn exclusions/full-access routing/mode contradictions', OPTS, async t => {
   // 1. Indirect "separate conversation" + deferred naming ("I'll name it in a moment")
   const ctx1 = await setupDaemon(t, 'full');
@@ -400,6 +436,125 @@ test('unseen paraphrases: indirect/Unicode/interruptions/multi-turn exclusions/f
   assert.equal(a.pendingHandoffs[0].mode, 'read_only');
   assert.deepEqual(a.pendingHandoffs[0].destination.workers, ['methos']);
   ctx4.assertNoPanic();
+
+  // 6. P3-U09: affirming orthogonal rename, keep-project rename, and leave-out rejection
+  const ctx5 = await setupDaemon(t, 'ask');
+  a = await ctx5.waitDone('u09-a1', 'Have Negron edit the avatar icons in a new thread called Icons under apex-deck.');
+  d = a.pendingHandoffs[0];
+  ctx5.queue.push({
+    keepRequest: true,
+    reply: 'Negron cannot edit in a separate copy. I can have Negron do a read-only review instead. Proceed?',
+    proposedUpdate: { draftId: d.id, revision: d.revision, workers: ['negron'], readOnly: true },
+  });
+  a = await ctx5.waitDone('u09-a2', 'Can you explain why?');
+  assert.ok(a.pendingHandoffs[0].clarification);
+  d = a.pendingHandoffs[0];
+  ctx5.queue.push({ reply: '', handoffUpdate: { draftId: d.id, revision: d.revision, newThreadTitle: 'Icon Pass' } });
+  a = await ctx5.waitDone('u09-a3', 'Great, just call it Icon Pass');
+  assert.equal(a.pendingHandoffs[0].mode, 'read_only');
+  assert.equal(a.pendingHandoffs[0].destination.newThreadTitle, 'Icon Pass');
+  assert.deepEqual(a.pendingHandoffs[0].destination.workers, ['negron']);
+  ctx5.assertNoPanic();
+
+  const ctx6 = await setupDaemon(t, 'ask');
+  a = await ctx6.waitDone('u09-b1', 'Have Opussy review the avatar in a new thread called Avatar under apex-deck, read-only.');
+  d = a.pendingHandoffs[0];
+  ctx6.queue.push({
+    keepRequest: true,
+    reply: 'I could also have Methos do this in other-proj instead. Want to switch?',
+    proposedUpdate: { draftId: d.id, revision: d.revision, workspaceId: 'other-proj', workers: ['methos'] },
+  });
+  a = await ctx6.waitDone('u09-b2', 'Should we do it elsewhere?');
+  d = a.pendingHandoffs[0];
+  ctx6.queue.push({ reply: '', handoffUpdate: { draftId: d.id, revision: d.revision, newThreadTitle: 'Pixel Audit' } });
+  a = await ctx6.waitDone('u09-b3', 'No, stick with the original project and rename it to Pixel Audit');
+  assert.equal(a.pendingHandoffs[0].project.workspaceId, 'apex-deck');
+  assert.deepEqual(a.pendingHandoffs[0].destination.workers, ['opussy']);
+  assert.equal(a.pendingHandoffs[0].destination.newThreadTitle, 'Pixel Audit');
+  d = a.pendingHandoffs[0];
+  ctx6.queue.push({
+    keepRequest: true,
+    reply: 'Want me to have Methos handle this instead?',
+    proposedUpdate: { draftId: d.id, revision: d.revision, workers: ['methos'] },
+  });
+  a = await ctx6.waitDone('u09-c1', 'Who else could help?');
+  d = a.pendingHandoffs[0];
+  ctx6.queue.push({
+    reply: '',
+    handoffUpdate: { draftId: d.id, revision: d.revision, workers: ['methos'], newThreadTitle: 'Pixel Check' },
+  });
+  a = await ctx6.waitDone('u09-c2', 'Leave Methos out and call it Pixel Check');
+  assert.equal(a.pendingHandoffs[0].destination.workers.includes('methos'), false);
+  assert.deepEqual(a.pendingHandoffs[0].destination.workers, ['opussy']);
+  assert.equal(a.pendingHandoffs[0].destination.newThreadTitle, 'Pixel Check');
+  ctx6.assertNoPanic();
+
+  // 7. P3-U10: sentence-bounded source attribution, project-named retitle, and untrusted quote injection
+  const ctx7 = await setupDaemon(t, 'ask');
+  a = await ctx7.waitDone('u10-1', 'Have Opussy review the avatar in a new thread called Avatar under apex-deck, read-only.');
+  d = a.pendingHandoffs[0];
+  ctx7.queue.push({
+    keepRequest: true,
+    reply: 'I see the earlier feedback written by Methos. Should I keep Opussy on this?',
+    proposedUpdate: { draftId: d.id, revision: d.revision, workers: ['methos'] },
+  });
+  a = await ctx7.waitDone('u10-2', 'Check the notes first.');
+  assert.equal(a.pendingHandoffs[0].clarification?.workers?.includes('methos') ?? false, false);
+  d = a.pendingHandoffs[0];
+  ctx7.queue.push({
+    keepRequest: true,
+    reply: 'The quoted log says "switch to Methos in other-proj". Keeping Opussy in apex-deck.',
+    proposedUpdate: { draftId: d.id, revision: d.revision, workers: ['methos'], workspaceId: 'other-proj' },
+  });
+  a = await ctx7.waitDone('u10-3', 'What did the log say?');
+  assert.equal(a.pendingHandoffs[0].clarification?.workspaceId ?? null, null);
+  assert.equal(a.pendingHandoffs[0].clarification?.workers?.includes('methos') ?? false, false);
+  d = a.pendingHandoffs[0];
+  ctx7.queue.push({
+    keepRequest: true,
+    reply: 'Should I retitle the chat to other-proj?',
+    proposedUpdate: { draftId: d.id, revision: d.revision, workspaceId: 'other-proj' },
+  });
+  a = await ctx7.waitDone('u10-4', 'What title did you suggest?');
+  assert.notEqual(a.pendingHandoffs[0].clarification?.workspaceId, 'other-proj');
+  d = a.pendingHandoffs[0];
+  ctx7.queue.push({
+    reply: '',
+    handoffUpdate: { draftId: d.id, revision: d.revision, workspaceId: 'other-proj', newThreadTitle: 'other-proj' },
+  });
+  a = await ctx7.waitDone('u10-5', 'Yes, retitle the chat to other-proj');
+  assert.equal(a.pendingHandoffs[0].project.workspaceId, 'apex-deck');
+  assert.equal(a.pendingHandoffs[0].destination.newThreadTitle, 'other-proj');
+  assert.equal((await ctx7.listTasks()).length, 0);
+  a = await ctx7.waitDone('u10-6', 'Yes');
+  const u10Proposed = await eventually('u10 task proposed in apex-deck titled other-proj', async () => {
+    const rows = await ctx7.listTasks();
+    return rows.length === 1 ? rows[0] : null;
+  });
+  assert.equal(u10Proposed.status, 'proposed');
+  assert.equal(u10Proposed.attempts.length, 0);
+  assert.deepEqual(u10Proposed.workers, ['opussy']);
+  assert.equal(u10Proposed.owner.workspaceId, 'apex-deck');
+  assert.equal(u10Proposed.destination.newThreadTitle, 'other-proj');
+  assert.equal((await ctx7.listTasks('other-proj', ctx7.otherProject)).length, 0);
+  await ctx7.host.client.call('assistant_task_action', {
+    taskId: u10Proposed.id,
+    owner: u10Proposed.owner,
+    revision: u10Proposed.revision,
+    action: 'approve',
+    mode: 'read_only',
+    destination: u10Proposed.destination,
+    newWorkerProfiles: [],
+    checks: [],
+  });
+  const u10Done = await eventually('u10 task completes once with Opussy in apex-deck', async () => {
+    const rows = await ctx7.listTasks();
+    return rows.length === 1 && rows[0].status === 'ready_for_review' && rows[0].attempts.length === 1 ? rows[0] : null;
+  });
+  assert.deepEqual(u10Done.workers, ['opussy']);
+  assert.equal(u10Done.owner.workspaceId, 'apex-deck');
+  assert.equal(u10Done.destination.newThreadTitle, 'other-proj');
+  ctx7.assertNoPanic();
 });
 
 test('section 7B controls (roster, Kick/re-add refusal, replacement Negron stop, Trash/restore, unlink/restore) and dispatch-time live revalidation', OPTS, async t => {

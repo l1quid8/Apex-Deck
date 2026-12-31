@@ -675,6 +675,107 @@ async fn a_new_request_gets_its_own_turn_exactly_once_after_a_pending_choice() {
 }
 
 #[tokio::test]
+async fn contextual_handoff_uses_the_topic_before_the_follow_up_and_waits_for_a_plan() {
+    for (lookup, outside) in [(true, true), (false, true), (false, false)] {
+        let f = Fixture::new();
+        if outside {
+            older_outside_text(&f);
+        } else {
+            phone_agents(&f);
+        }
+        let fake = Fake::new(true);
+        let topic = "Do I have to say catch me up to pull up the briefing or can I use other words?";
+        fake.say(r#"{"reply":"Only the first phrase works."}"#);
+        say(&f, &fake, "topic", topic).await;
+        let reference = f.get().events.last().unwrap().id.clone();
+        fake.say(r#"{"reply":"Yes. Add natural phrases for the briefing."}"#);
+        say(&f, &fake, "opinion", "In your opinion, should we fix that?").await;
+        if lookup {
+            alfred_says(&fake, app_call("app.agent.list", serde_json::json!({})));
+        }
+        if lookup || !outside {
+            fake.say(r#"{"reply":"Done","handoffDraft":{"brief":"Unverified proposal"}}"#);
+        } else {
+            fake.say(r#"{"reply":"I handed it off."}"#);
+        }
+        alfred_says(&fake, serde_json::json!({"intent":"handoff","referenceEventId":reference}));
+        let words = if outside {
+            "Alright, we'll pass that off to an agent and start building it."
+        } else {
+            "Hand it over to a teammate."
+        };
+        let question = say(&f, &fake, "phone:delegate", words).await;
+        assert!(question.contains("New thread"), "lookup={lookup}, outside={outside}: {question}");
+        let a = f.get();
+        let draft = &a.pending_handoffs[0];
+        assert_eq!(draft.brief, format!("{topic}\n\n{words}"));
+        assert!(draft.confirm_required);
+        {
+            let requests = fake.requests.lock().unwrap();
+            let check = requests.last().unwrap();
+            assert!(check.system.contains(topic) && check.system.contains(&reference));
+            assert!(check.admin.is_none() && check.computer.is_none());
+            for outside in ["Unverified proposal", "An older thread summary", "Add natural phrases"] {
+                assert!(!check.system.contains(outside));
+            }
+        }
+        say(&f, &fake, "place", "New thread").await;
+        say(&f, &fake, "title", "Briefing phrases").await;
+        let plan = say(&f, &fake, "agent", "Opussy").await;
+        assert!(plan.contains(topic) && plan.contains("Briefing phrases"), "{plan}");
+        assert!(f.host.assistant_tasks.list(None).unwrap().is_empty());
+        say(&f, &fake, "confirm", "Yes.").await;
+        let tasks = f.host.assistant_tasks.list(None).unwrap();
+        assert_eq!(tasks.len(), 1, "{}", last_reply(&f));
+        assert_eq!(tasks[0].brief, draft.brief);
+        assert_eq!(tasks[0].workers, ["jigga"]);
+        assert!(f.get().pending_handoffs.is_empty());
+    }
+}
+
+#[tokio::test]
+async fn contextual_handoff_needs_a_verified_topic_and_a_bare_yes_is_not_a_job() {
+    let f = Fixture::new();
+    older_outside_text(&f);
+    let fake = Fake::new(true);
+    let proposal = r#"{"reply":"Done","handoffDraft":{"brief":"Unverified proposal"}}"#;
+    fake.say(proposal);
+    fake.say(r#"{"intent":"handoff"}"#);
+    let reply = say(&f, &fake, "missing", "Hand it off to a teammate.").await;
+    assert!(reply.contains("work on"), "{reply}");
+    assert!(f.get().pending_handoffs.is_empty());
+    fake.say(proposal);
+    let reply = say(&f, &fake, "orphan", "Yes.").await;
+    assert!(reply.contains("don’t have a handoff plan"), "{reply}");
+    fake.say(r#"{"reply":"Done","handoffDraft":{"brief":"Unverified"},"remember":[{"text":"Not requested"}]}"#);
+    let reply = say(&f, &fake, "mixed", "Hand it off to an agent").await;
+    assert!(reply.contains("work on"), "{reply}");
+    assert!(f.get().pending_handoffs.is_empty());
+    assert!(f.host.assistant_tasks.list(None).unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn contextual_handoff_status_request_shows_the_brief_without_proposing_work() {
+    let f = Fixture::new();
+    older_outside_text(&f);
+    let fake = Fake::new(true);
+    for (id, words) in [("phone:status", "Status update"), ("phone:brief", "Show my briefing")] {
+        say(&f, &fake, id, words).await;
+        assert_eq!(fake.reason_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(f.get().messages.last().unwrap().card, Some(crate::alfred::home::Card::Brief));
+    }
+    assert!(f.get().pending_handoffs.is_empty());
+    assert!(f.host.assistant_tasks.list(None).unwrap().is_empty());
+
+    let f = Fixture::new();
+    naming_thread(&f, &fake).await;
+    let reply = say(&f, &fake, "thread-name", "Status update").await;
+    assert!(reply.contains("Opussy"), "{reply}");
+    let draft = f.get().pending_handoffs.pop().unwrap();
+    assert_eq!(draft.destination.unwrap().new_thread_title.as_deref(), Some("Status update"));
+}
+
+#[tokio::test]
 async fn prior_human_question_survives_reports_and_a_correction_to_saved_work() {
     let f = Fixture::new();
     older_outside_text(&f);
@@ -4298,4 +4399,570 @@ async fn avoid_separate_copy_and_direct_exclusions_never_fall_back_to_prohibited
     .await;
     assert!(f3.host.assistant_tasks.list(None).unwrap().is_empty(), "auto-started separate copy: {no_copy}");
     assert!(no_copy.contains("read-only access without a separate copy"), "{no_copy}");
+}
+
+#[tokio::test]
+async fn affirming_rename_and_clause_bounded_source_attributions_preserve_intent() {
+    // 1. Natural affirming lead ("Great, just call it Icon Pass") accepts pending read-only
+    //    clarification while applying the orthogonal rename instead of reverting to isolated.
+    let (f1, fake1) = setup_negron_fallback_draft().await;
+    let d1 = f1.get().pending_handoffs[0].clone();
+    alfred_says(
+        &fake1,
+        serde_json::json!({
+            "keepRequest": true,
+            "reply": "Negron cannot edit in a separate copy. I can have Negron do a read-only review instead. Proceed?",
+            "proposedUpdate": {"draftId": d1.id, "revision": d1.revision, "workers": ["forge"], "readOnly": true}
+        }),
+    );
+    let _ = say(&f1, &fake1, "great-ask", "Can you explain why?").await;
+    let d1b = f1.get().pending_handoffs[0].clone();
+    assert!(d1b.clarification.is_some());
+    alfred_says(
+        &fake1,
+        serde_json::json!({
+            "reply": "",
+            "handoffUpdate": {"draftId": d1b.id, "revision": d1b.revision, "newThreadTitle": "Icon Pass"}
+        }),
+    );
+    let plan = say(&f1, &fake1, "great-rename", "Great, just call it Icon Pass").await;
+    let next1 = f1.get().pending_handoffs[0].clone();
+    assert_eq!(next1.mode, TaskMode::ReadOnly, "{plan}");
+    assert_eq!(next1.destination.as_ref().unwrap().new_thread_title.as_deref(), Some("Icon Pass"), "{plan}");
+    assert_eq!(next1.destination.as_ref().unwrap().workers, ["forge"], "{plan}");
+
+    // 2. Clause-bounded "written by <agent>. Should I ..." and "written by <agent>. Instead, ..."
+    //    never bleed across the sentence boundary into a worker role (namesake or non-namesake).
+    let (f2, fake2, _, _) = pending_avatar_with_methos_thread(&["jigga"]).await;
+    let d2 = f2.get().pending_handoffs[0].clone();
+    alfred_says(
+        &fake2,
+        serde_json::json!({
+            "keepRequest": true,
+            "reply": "I see the earlier feedback written by Methos. Should I keep Opussy on this?",
+            "proposedUpdate": {"draftId": d2.id, "revision": d2.revision, "workers": ["mythos"]}
+        }),
+    );
+    let _ = say(&f2, &fake2, "src-period-1", "Check the notes first.").await;
+    assert!(f2.get().pending_handoffs[0].clarification.is_none());
+
+    let d2b = f2.get().pending_handoffs[0].clone();
+    alfred_says(
+        &fake2,
+        serde_json::json!({
+            "keepRequest": true,
+            "reply": "I read the notes written by Negron. Instead, keep Opussy on this?",
+            "proposedUpdate": {"draftId": d2b.id, "revision": d2b.revision, "workers": ["forge"]}
+        }),
+    );
+    let _ = say(&f2, &fake2, "src-period-2", "Check Negron's notes too.").await;
+    assert!(f2.get().pending_handoffs[0].clarification.is_none());
+}
+
+async fn setup_scripted_two_project_git_fixture() -> (Fixture, Arc<Fake>, crate::personal_workspace::ProjectRef, crate::personal_workspace::ProjectRef) {
+    let f = Fixture::new();
+    let slice = phone_agents(&f);
+    let hem = second_project(&f);
+    let mut session = f.host.store().session().unwrap().unwrap();
+    session["profiles"][0]["backend"] = serde_json::json!({"kind":"scripted","lines":["Opussy finished the job."]});
+    session["profiles"][1]["backend"] = serde_json::json!({"kind":"scripted","lines":["Methos finished the job."]});
+    f.host.store().save_session(&session).unwrap();
+    for args in [
+        &["init", "-q"][..],
+        &["-c", "user.name=QA", "-c", "user.email=qa@example.invalid", "commit", "-q", "--allow-empty", "-m", "start"][..],
+    ] {
+        assert!(std::process::Command::new("git").args(args).current_dir(&slice.cwd).status().unwrap().success());
+    }
+    (f, Fake::new(true), slice, hem)
+}
+
+async fn wait_tasks_settled(f: &Fixture, fake: &Arc<Fake>) {
+    use crate::assistant_tasks::TaskStatus as S;
+    for _ in 0..600 {
+        if !f.host.assistant_tasks.list(None).unwrap().iter().any(|t| matches!(t.status, S::Queued | S::Running | S::Applying)) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    f.host.change_assistant(&f.id, |a| { a.budget.daily_limit_micros = None; a.budget.unknown_cost_ok = true; Ok(()) }).unwrap();
+    f.host.reconcile_delegation_results().unwrap();
+    f.drain(&fake.tools()).await;
+}
+
+async fn open_scripted_login_polish(f: &Fixture, fake: &Arc<Fake>, first: &str, mode: TaskMode) -> String {
+    alfred_says(fake, serde_json::json!({"reply":"Sure. Which project is it for?"}));
+    assert_eq!(say(f, fake, "open-1", first).await, "Which project: slice or hem?");
+    assert_eq!(say(f, fake, "open-2", "slice").await, "What should I call the new thread?");
+    let who = say(f, fake, "open-3", "Login polish").await;
+    assert!(who.starts_with("Who should take it") && who.contains("Methos"), "{who}");
+    let plan = say(f, fake, "open-4", "Methos").await;
+    assert!(plan.contains("Login polish") && plan.contains("Methos") && plan.contains("slice") && plan.ends_with('?'), "{plan}");
+    let start = say(f, fake, "open-5", "yes").await;
+    assert!(start.contains("Login polish") && start.contains("Methos"), "{start}");
+    wait_tasks_settled(f, fake).await;
+    let tasks = f.host.assistant_tasks.list(None).unwrap();
+    assert_eq!(tasks.len(), 1);
+    assert_eq!(tasks[0].mode, mode);
+    assert_eq!(tasks[0].workers, ["mythos"]);
+    assert_eq!(tasks[0].workspace_id, "w1");
+    assert_eq!(tasks[0].attempts.len(), 1);
+    tasks[0].execution_thread_id.clone().expect("opened execution thread")
+}
+
+#[tokio::test]
+async fn core_a2_existing_isolated_thread_is_addressable_and_preserves_security_boundaries() {
+    let (f, fake, _slice, hem) = setup_scripted_two_project_git_fixture().await;
+    let thread = open_scripted_login_polish(&f, &fake, "Can we start a new thread?", TaskMode::Isolated).await;
+
+    // Security boundary: direct manage/file lookup must still refuse isolated task worktrees,
+    // and cross-project or cross-host lookup must reject hem / remote host ids.
+    assert!(f.host.personal_room_target(&f.get(), &thread).is_err());
+    let saved_room = f.host.store().room(&thread).unwrap().unwrap();
+    assert!(!f.host.room_in_project(&thread, saved_room.cwd.as_deref(), &hem.workspace_id, &hem.host_id, &hem.cwd));
+    assert!(!f.host.room_in_project(&thread, saved_room.cwd.as_deref(), &_slice.workspace_id, "remote-other-host", &_slice.cwd));
+
+    // Handoff addressing by title settles directly to the isolated execution thread without re-asking project.
+    let brief = "In Login polish, have Methos add a remember-me checkbox to the sign-in form.";
+    let plan = say(&f, &fake, "a2-brief", brief).await;
+    assert!(plan.contains("Login polish") && plan.contains("Methos") && plan.contains("separate copy of slice") && plan.ends_with('?'), "{plan}");
+    let draft = f.get().pending_handoffs[0].clone();
+    assert_eq!(draft.missing, HandoffSlot::Confirm);
+    assert_eq!(draft.mode, TaskMode::Isolated);
+    assert_eq!(draft.project.as_ref().unwrap().workspace_id, "w1");
+    assert_eq!(draft.destination.as_ref().and_then(|d| d.thread_id.as_deref()), Some(thread.as_str()));
+    assert!(!draft.destination.as_ref().unwrap().new_thread);
+    assert_eq!(draft.original_request, brief);
+
+    let started = say(&f, &fake, "a2-yes", "yes").await;
+    assert!(started.contains("Login polish") && started.contains("Methos"), "{started}");
+    wait_tasks_settled(&f, &fake).await;
+    let tasks = f.host.assistant_tasks.list(None).unwrap();
+    assert_eq!(tasks.len(), 2);
+    let second = tasks.iter().find(|t| t.execution_thread_id.as_deref() != Some(thread.as_str())).unwrap();
+    let dest = second.destination.as_ref().unwrap();
+    assert_eq!(dest.thread_id.as_deref(), Some(thread.as_str()));
+    assert!(!dest.new_thread);
+    assert_eq!(second.workers, ["mythos"]);
+    assert_eq!(second.workspace_id, "w1");
+    assert_eq!(second.mode, TaskMode::Isolated);
+    assert_eq!(second.original_request, brief);
+    assert_eq!(second.attempts.len(), 1);
+    assert_eq!(second.attempts[0].recipients.iter().map(|r| r.id.as_str()).collect::<Vec<_>>(), ["mythos"]);
+}
+
+#[tokio::test]
+async fn core_d8_interpreter_followup_to_existing_isolated_thread_succeeds() {
+    let (f, fake, _slice, _hem) = setup_scripted_two_project_git_fixture().await;
+    let thread = open_scripted_login_polish(&f, &fake, "Can we start a new thread?", TaskMode::Isolated).await;
+
+    let brief = "great, now get Methos to add dark mode there too";
+    alfred_says(&fake, serde_json::json!({"reply":"Methos has started the dark mode work."}));
+    alfred_says(&fake, serde_json::json!({"intent":"handoff","workspaceId":"w1","threadId":thread,"workers":["mythos"]}));
+    let plan = say(&f, &fake, "d8-brief", brief).await;
+    assert!(plan.contains("Login polish") && plan.contains("Methos") && !plan.contains("has started"), "{plan}");
+    let draft = f.get().pending_handoffs[0].clone();
+    assert_eq!(draft.destination.as_ref().and_then(|d| d.thread_id.as_deref()), Some(thread.as_str()));
+    assert_eq!(draft.destination.as_ref().unwrap().workers, ["mythos"]);
+    assert_eq!(draft.project.as_ref().unwrap().workspace_id, "w1");
+    assert_eq!(draft.mode, TaskMode::Isolated);
+    assert_eq!(draft.original_request, brief);
+
+    let _ = say(&f, &fake, "d8-yes", "yes").await;
+    wait_tasks_settled(&f, &fake).await;
+    let tasks = f.host.assistant_tasks.list(None).unwrap();
+    assert_eq!(tasks.len(), 2);
+    let second = tasks.iter().find(|t| t.execution_thread_id.as_deref() != Some(thread.as_str())).unwrap();
+    assert_eq!(second.destination.as_ref().unwrap().thread_id.as_deref(), Some(thread.as_str()));
+    assert_eq!(second.workers, ["mythos"]);
+    assert_eq!(second.mode, TaskMode::Isolated);
+    assert_eq!(second.attempts.len(), 1);
+}
+
+#[tokio::test]
+async fn core_a3_and_a4_completed_ready_for_review_task_does_not_block_new_delegation() {
+    let (f, fake, slice, _hem) = setup_scripted_two_project_git_fixture().await;
+    let thread = open_scripted_login_polish(&f, &fake, "Can we start a new thread? Read-only, no file changes.", TaskMode::ReadOnly).await;
+    assert_eq!(f.host.assistant_tasks.list(None).unwrap()[0].status, crate::assistant_tasks::TaskStatus::ReadyForReview);
+
+    // A3: direct handoff verb to existing read-only thread while Task 1 is ReadyForReview.
+    let brief_a3 = "In Login polish, have Methos check the sign-in form for accessibility problems. No file changes.";
+    let plan_a3 = say(&f, &fake, "a3-brief", brief_a3).await;
+    assert!(plan_a3.contains("Login polish") && plan_a3.contains("Methos") && plan_a3.contains("read-only"), "{plan_a3}");
+    let start_a3 = say(&f, &fake, "a3-yes", "yes").await;
+    assert!(!start_a3.contains("other work that needs you"), "{start_a3}");
+    wait_tasks_settled(&f, &fake).await;
+    let tasks = f.host.assistant_tasks.list(None).unwrap();
+    assert_eq!(tasks.len(), 2);
+    let second = tasks.iter().find(|t| t.original_request == brief_a3).unwrap();
+    assert_eq!(second.destination.as_ref().unwrap().thread_id.as_deref(), Some(thread.as_str()));
+    assert_eq!(second.workers, ["mythos"]);
+    assert_eq!(second.mode, TaskMode::ReadOnly);
+    assert_eq!(second.attempts.len(), 1);
+
+    // A4: non-verb brief with model proposal + interpreter while prior tasks are ReadyForReview.
+    let brief_a4 = "For Login polish: check the sign-in form for keyboard traps. No file changes.";
+    alfred_says(&fake, serde_json::json!({
+        "reply": "Sending that to Methos in Login polish.",
+        "delegations": [{"project": slice, "brief": brief_a4, "destination": {"threadId": thread, "workers": ["mythos"], "newThread": false}, "mode": "read_only"}]
+    }));
+    alfred_says(&fake, serde_json::json!({"intent":"handoff","workspaceId":"w1","threadId":thread,"workers":["mythos"],"readOnly":true}));
+    let plan_a4 = say(&f, &fake, "a4-brief", brief_a4).await;
+    assert!(plan_a4.contains("Login polish") && plan_a4.contains("Methos") && plan_a4.contains("read-only"), "{plan_a4}");
+    let start_a4 = say(&f, &fake, "a4-yes", "yes").await;
+    assert!(!start_a4.contains("other work that needs you"), "{start_a4}");
+    wait_tasks_settled(&f, &fake).await;
+    let tasks = f.host.assistant_tasks.list(None).unwrap();
+    assert_eq!(tasks.len(), 3);
+    let third = tasks.iter().find(|t| t.original_request == brief_a4).unwrap();
+    assert_eq!(third.destination.as_ref().unwrap().thread_id.as_deref(), Some(thread.as_str()));
+    assert_eq!(third.workers, ["mythos"]);
+    assert_eq!(third.mode, TaskMode::ReadOnly);
+    assert_eq!(third.attempts.len(), 1);
+}
+
+#[tokio::test]
+async fn core_b8_explicit_title_with_following_brief_keeps_explicit_title() {
+    let (f, fake, _slice, _hem) = setup_scripted_two_project_git_fixture().await;
+    let words = "Start a new thread with Methos in slice, title Login polish. I want a remember-me checkbox on the sign-in form.";
+    alfred_says(&fake, serde_json::json!({"reply":"Sure, starting that now."}));
+    let plan = say(&f, &fake, "b8-req", words).await;
+    assert!(plan.contains("Login polish") && !plan.contains("The sign-in form") && plan.ends_with('?'), "{plan}");
+    assert!(f.host.assistant_tasks.list(None).unwrap().is_empty());
+    let draft = f.get().pending_handoffs[0].clone();
+    assert_eq!(draft.missing, HandoffSlot::Confirm);
+    assert_eq!(draft.project.as_ref().unwrap().workspace_id, "w1");
+    assert_eq!(draft.original_request, words);
+    let dest = draft.destination.unwrap();
+    assert!(dest.new_thread);
+    assert_eq!(dest.workers, ["mythos"]);
+    assert_eq!(dest.new_thread_title.as_deref(), Some("Login polish"));
+
+    let _ = say(&f, &fake, "b8-yes", "yes").await;
+    wait_tasks_settled(&f, &fake).await;
+    let tasks = f.host.assistant_tasks.list(None).unwrap();
+    assert_eq!(tasks.len(), 1);
+    assert_eq!(tasks[0].workers, ["mythos"]);
+    assert_eq!(tasks[0].workspace_id, "w1");
+    assert_eq!(tasks[0].mode, TaskMode::Isolated);
+    assert_eq!(tasks[0].new_thread_title().as_deref(), Some("Login polish"));
+    assert_eq!(tasks[0].original_request, words);
+    assert_eq!(tasks[0].attempts.len(), 1);
+}
+
+#[tokio::test]
+async fn core_c1_read_only_assistant_refuses_without_looping_and_honors_decline() {
+    let (f, fake, _slice, _hem) = setup_scripted_two_project_git_fixture().await;
+    f.host.change_assistant(&f.id, |a| {
+        a.profile.as_mut().unwrap().access = apex_core::Access::Read;
+        Ok(())
+    }).unwrap();
+    let build = "Have Methos add a remember-me checkbox to the sign-in form in a new thread called Login polish in slice.";
+    let offered = say(&f, &fake, "c1-1", build).await;
+    assert!(f.host.assistant_tasks.list(None).unwrap().is_empty());
+    assert!(offered.to_lowercase().contains("read"), "{offered}");
+    let d1 = f.get().pending_handoffs[0].clone();
+    assert_eq!(d1.brief, build);
+    assert_eq!(d1.project.as_ref().unwrap().workspace_id, "w1");
+    assert_eq!(d1.destination.as_ref().unwrap().workers, ["mythos"]);
+    assert_eq!(d1.destination.as_ref().unwrap().new_thread_title.as_deref(), Some("Login polish"));
+
+    let before_yes = f.get().counters.message;
+    let after_yes = say(&f, &fake, "c1-2", "yes").await;
+    assert!(f.host.assistant_tasks.list(None).unwrap().is_empty());
+    let turn2_lines: Vec<String> = f.get().messages.iter()
+        .skip(f.get().messages.len().saturating_sub((f.get().counters.message - before_yes) as usize))
+        .filter(|m| m.role != "human")
+        .map(|m| m.text.clone())
+        .collect();
+    assert!(turn2_lines.iter().any(|l| l.to_lowercase().contains("read")), "{turn2_lines:?}");
+    assert!(!turn2_lines.iter().any(|l| l.contains(&offered)), "looped dead offer: {turn2_lines:?}");
+    assert!(!after_yes.contains(&offered), "{after_yes}");
+
+    // Another "yes" while Read-only is still on must not loop back to `offered`.
+    let repeat_yes = say(&f, &fake, "c1-2b", "yes").await;
+    assert!(f.host.assistant_tasks.list(None).unwrap().is_empty());
+    assert!(repeat_yes != offered && !repeat_yes.contains(&offered), "{repeat_yes}");
+
+    // Even if a model emits a handoffUpdate while Read-only is active, it must not loop back to `offered`.
+    let d_now = f.get().pending_handoffs[0].clone();
+    alfred_says(&fake, serde_json::json!({
+        "reply": "Switching to read-only.",
+        "handoffUpdate": {"draftId": d_now.id, "revision": d_now.revision, "readOnly": true}
+    }));
+    let model_update_reply = say(&f, &fake, "c1-2c", "can we still run it read-only?").await;
+    assert!(f.host.assistant_tasks.list(None).unwrap().is_empty());
+    assert!(model_update_reply != offered && !model_update_reply.contains(&offered), "{model_update_reply}");
+
+    // Declining ("no, I want him to actually build it") closes cleanly without repeating the question.
+    let declined = say(&f, &fake, "c1-3", "no, I want him to actually build it").await;
+    assert!(f.host.assistant_tasks.list(None).unwrap().is_empty());
+    assert!(declined != offered && !declined.contains(&offered), "{declined}");
+    assert!(!declined.contains("Which project") && !declined.contains("Who should take"), "{declined}");
+    assert!(f.get().pending_handoffs.is_empty());
+}
+
+#[tokio::test]
+async fn core_d3_casual_correction_preserves_draft_even_when_model_only_chats() {
+    let (f, fake, _slice, _hem) = setup_scripted_two_project_git_fixture().await;
+    let start = "Can we start a new thread?";
+    let _ = say(&f, &fake, "d3-1", start).await;
+    let _ = say(&f, &fake, "d3-2", "slice").await;
+    let _ = say(&f, &fake, "d3-3", "Login polish").await;
+    let old = say(&f, &fake, "d3-4", "Opussy").await;
+    assert!(old.contains("Opussy") && old.contains("Login polish"), "{old}");
+
+    // Direct casual correction when model would only chat without handoffUpdate/keepRequest.
+    alfred_says(&fake, serde_json::json!({"reply":"Sure, Methos it is."}));
+    let updated = say(&f, &fake, "d3-5", "actually, make that Methos").await;
+    assert!(f.host.assistant_tasks.list(None).unwrap().is_empty());
+    assert_ne!(updated, old);
+    assert!(updated.contains("Methos") && updated.contains("Login polish") && updated.ends_with('?'), "{updated}");
+    let d5 = f.get().pending_handoffs[0].clone();
+    assert_eq!(d5.destination.as_ref().unwrap().workers, ["mythos"]);
+    assert_eq!(d5.brief, start);
+    assert_eq!(d5.project.as_ref().unwrap().workspace_id, "w1");
+
+    // Even when a longer correction falls through to a chat-only model without keepRequest,
+    // the open Confirm draft must never be silently dropped or contradicted by model prose.
+    fake.replies.lock().unwrap().clear();
+    alfred_says(&fake, serde_json::json!({"reply":"Sure, changed that for you."}));
+    let fallback = say(&f, &fake, "d3-5b", "actually, should we think about switching Opussy back?").await;
+    assert_eq!(f.get().pending_handoffs.len(), 1, "draft dropped on chat-only model reply: {fallback}");
+    assert!(!fallback.contains("changed that for you"), "{fallback}");
+
+    let renamed = say(&f, &fake, "d3-6", "no wait, call it Sign-in polish").await;
+    assert!(f.host.assistant_tasks.list(None).unwrap().is_empty());
+    assert!(renamed.contains("Sign-in polish") && renamed.contains("Methos") && renamed.ends_with('?'), "{renamed}");
+    assert_eq!(f.get().pending_handoffs[0].brief, start);
+
+    let _ = say(&f, &fake, "d3-7", "yes").await;
+    wait_tasks_settled(&f, &fake).await;
+    let tasks = f.host.assistant_tasks.list(None).unwrap();
+    assert_eq!(tasks.len(), 1);
+    assert_eq!(tasks[0].workers, ["mythos"]);
+    assert_eq!(tasks[0].new_thread_title().as_deref(), Some("Sign-in polish"));
+    assert_eq!(tasks[0].workspace_id, "w1");
+    assert_eq!(tasks[0].mode, TaskMode::Isolated);
+    assert_eq!(tasks[0].attempts.len(), 1);
+    assert_eq!(tasks[0].attempts[0].recipients.iter().map(|r| r.id.as_str()).collect::<Vec<_>>(), ["mythos"]);
+
+    // Verify a pure side question starting with "actually," is not swallowed during an open draft.
+    let (f2, fake2, _, _) = setup_scripted_two_project_git_fixture().await;
+    let _ = say(&f2, &fake2, "side-1", start).await;
+    alfred_says(&fake2, serde_json::json!({"reply":"It’s 9:40 in the evening in Tokyo."}));
+    let tokyo = say(&f2, &fake2, "side-2", "actually, what time is it in Tokyo right now?").await;
+    assert!(tokyo.contains("9:40"), "{tokyo}");
+    assert_eq!(f2.get().pending_handoffs.len(), 1);
+    assert_eq!(f2.get().pending_handoffs[0].missing, HandoffSlot::Project);
+}
+
+#[tokio::test]
+async fn core_a5_anaphoric_pronoun_followup_derives_project_and_respects_exclusions() {
+    let (f, fake, _slice, _hem) = setup_scripted_two_project_git_fixture().await;
+    let _ = say(&f, &fake, "a5-1", "Can we start a new thread? Read-only, no file changes.").await;
+    let _ = say(&f, &fake, "a5-2", "slice").await;
+    let _ = say(&f, &fake, "a5-3", "Login polish").await;
+    let _ = say(&f, &fake, "a5-4", "Methos").await;
+    let _ = say(&f, &fake, "a5-5", "yes").await;
+    wait_tasks_settled(&f, &fake).await;
+    let first = f.host.assistant_tasks.list(None).unwrap().into_iter().next().unwrap();
+    let thread = first.execution_thread_id.clone().unwrap();
+
+    // 1. Interpreter returns threadId + workers without workspaceId: derives project from thread.
+    let brief = "ok now have him check the sign-in form for accessibility problems in that thread, no file changes";
+    alfred_says(&fake, serde_json::json!({"reply":"On it."}));
+    alfred_says(&fake, serde_json::json!({"intent":"handoff","threadId":thread,"workers":["mythos"],"readOnly":true}));
+    let plan = say(&f, &fake, "a5-6", brief).await;
+    assert!(plan.contains("Login polish") && plan.contains("Methos") && plan.contains("read-only"), "{plan}");
+    let draft = f.get().pending_handoffs[0].clone();
+    assert_eq!(draft.project.as_ref().unwrap().workspace_id, "w1");
+    assert_eq!(draft.destination.as_ref().unwrap().thread_id.as_deref(), Some(thread.as_str()));
+    assert_eq!(draft.mode, TaskMode::ReadOnly);
+
+    let _ = say(&f, &fake, "a5-7", "yes").await;
+    wait_tasks_settled(&f, &fake).await;
+    let tasks = f.host.assistant_tasks.list(None).unwrap();
+    assert_eq!(tasks.len(), 2);
+    let second = tasks.iter().find(|t| t.id != first.id).unwrap();
+    assert_eq!(second.destination.as_ref().unwrap().thread_id.as_deref(), Some(thread.as_str()));
+    assert_eq!(second.workspace_id, "w1");
+    assert_eq!(second.workers, ["mythos"]);
+    assert_eq!(second.mode, TaskMode::ReadOnly);
+    assert_eq!(second.attempts.len(), 1);
+
+    // 2. If the human explicitly excluded slice ("not in slice"), interpreter returning slice's
+    //    thread without workspaceId must still be rejected.
+    alfred_says(&fake, serde_json::json!({"reply":"On it."}));
+    alfred_says(&fake, serde_json::json!({"intent":"handoff","threadId":thread,"workers":["mythos"],"readOnly":true}));
+    let refused = say(&f, &fake, "a5-8", "now have him check that thread, not in slice").await;
+    assert!(f.get().pending_handoffs.is_empty(), "{refused}");
+    assert_eq!(f.host.assistant_tasks.list(None).unwrap().len(), 2);
+}
+
+#[tokio::test]
+async fn core_c3_disabled_project_refuses_cleanly_without_fallback_and_recovers() {
+    // 1. With slice Off and hem Full, naming slice must NEVER silently route into hem.
+    let (f, fake, _slice, _hem) = setup_scripted_two_project_git_fixture().await;
+    f.host
+        .change_assistant(&f.id, |a| {
+            limit_project(a, crate::personal_workspace::ProjectTools::Off);
+            Ok(())
+        })
+        .unwrap();
+    let ask = "Have Methos add a remember-me checkbox to the sign-in form in a new thread called Login polish in slice.";
+    alfred_says(&fake, serde_json::json!({"reply":"Methos is starting on that now in Login polish."}));
+    let reply = say(&f, &fake, "c3-two-1", ask).await;
+    assert!(f.host.assistant_tasks.list(None).unwrap().is_empty());
+    assert!(!reply.contains("is starting"), "{reply}");
+    assert!(reply.contains("slice") && reply.contains("hem"), "{reply}");
+    let d = f.get().pending_handoffs[0].clone();
+    assert_eq!(d.missing, HandoffSlot::Project);
+    assert!(d.project.is_none());
+    assert!(!d.ready_for_consent());
+
+    // Replying "hem" pivots cleanly without losing brief, title, or worker.
+    let hem_plan = say(&f, &fake, "c3-two-2", "hem").await;
+    assert!(hem_plan.contains("hem") && hem_plan.contains("Login polish") && hem_plan.contains("Methos"), "{hem_plan}");
+    assert_eq!(f.get().pending_handoffs[0].project.as_ref().unwrap().workspace_id, "w2");
+
+    // 2. With slice as the ONLY project and Off: holds paused draft, blocks "yes", drops on "drop it",
+    //    and resumes if turned back on.
+    let f2 = Fixture::new();
+    let _p2 = phone_agents(&f2);
+    let fake2 = Fake::new(true);
+    f2.host
+        .change_assistant(&f2.id, |a| {
+            limit_project(a, crate::personal_workspace::ProjectTools::Off);
+            Ok(())
+        })
+        .unwrap();
+    alfred_says(&fake2, serde_json::json!({"reply":"Methos is starting on that now in Login polish."}));
+    let r1 = say(&f2, &fake2, "c3-one-1", ask).await;
+    assert!(f2.host.assistant_tasks.list(None).unwrap().is_empty());
+    assert!(!r1.contains("is starting") && r1.contains("slice"), "{r1}");
+    assert_eq!(f2.get().pending_handoffs.len(), 1);
+    assert!(!f2.get().pending_handoffs[0].ready_for_consent());
+
+    let r_yes = say(&f2, &fake2, "c3-one-2", "yes").await;
+    assert!(f2.host.assistant_tasks.list(None).unwrap().is_empty());
+    assert!(r_yes.contains("slice"), "{r_yes}");
+
+    let r_drop = say(&f2, &fake2, "c3-one-3", "drop it").await;
+    assert!(f2.get().pending_handoffs.is_empty(), "{r_drop}");
+    assert!(f2.host.assistant_tasks.list(None).unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn core_worker_exclusion_survives_rename_project_and_worker_corrections() {
+    let (f, fake, _slice, _hem) = setup_scripted_two_project_git_fixture().await;
+    let ask = "Have Negron add a remember-me checkbox to the sign-in form in a new thread called Login polish in slice.";
+
+    // Turn 1: Negron can't work in a separate copy -> Alfred offers Opussy.
+    let offer = say(&f, &fake, "ex-1", ask).await;
+    assert!(offer.contains("Negron") && offer.contains("Opussy"), "{offer}");
+
+    // Turn 2: Decline Opussy by keeping Negron -> Opussy excluded, read-only offered with Negron.
+    let kept = say(&f, &fake, "ex-2", "no, keep Negron").await;
+    assert!(!kept.contains("Opussy") && kept.contains("Negron") && kept.contains("read-only"), "{kept}");
+    assert!(f.get().pending_handoffs[0].constraints.excluded_workers.iter().any(|w| w == "jigga"));
+
+    // Turn 3: Rename thread -> Opussy MUST remain excluded and never be re-offered.
+    let renamed = say(&f, &fake, "ex-3", "no wait, call it Sign-in polish").await;
+    assert!(!renamed.contains("Opussy") && renamed.contains("Negron"), "{renamed}");
+    let d3 = f.get().pending_handoffs[0].clone();
+    assert_eq!(d3.destination.as_ref().unwrap().new_thread_title.as_deref(), Some("Sign-in polish"));
+    assert_eq!(d3.destination.as_ref().unwrap().workers, ["forge"]);
+    assert!(d3.constraints.excluded_workers.iter().any(|w| w == "jigga"));
+
+    // Turn 4: Switch project to hem -> Opussy MUST remain excluded and never be re-offered.
+    let proj_sw = say(&f, &fake, "ex-4", "put it in hem instead").await;
+    assert!(!proj_sw.contains("Opussy") && proj_sw.contains("Negron") && proj_sw.contains("hem"), "{proj_sw}");
+    let d4 = f.get().pending_handoffs[0].clone();
+    assert_eq!(d4.project.as_ref().unwrap().workspace_id, "w2");
+    assert!(d4.constraints.excluded_workers.iter().any(|w| w == "jigga"));
+
+    // Turn 5: Casual worker correction to Methos -> switches directly to Methos isolated,
+    // preserves brief/title/project, AND Opussy MUST still remain excluded!
+    let to_methos = say(&f, &fake, "ex-5", "actually, make that Methos").await;
+    assert!(to_methos.contains("Methos") && to_methos.contains("Sign-in polish") && to_methos.contains("hem"), "{to_methos}");
+    assert!(!to_methos.contains("Opussy"), "{to_methos}");
+    let d5 = f.get().pending_handoffs[0].clone();
+    assert_eq!(d5.destination.as_ref().unwrap().workers, ["mythos"]);
+    assert_eq!(d5.mode, TaskMode::Isolated);
+    assert_eq!(d5.brief, ask);
+    assert!(d5.constraints.excluded_workers.iter().any(|w| w == "jigga"));
+
+    // Turn 6: Model tries to push excluded Opussy back via handoffUpdate -> rejected!
+    alfred_says(&fake, serde_json::json!({
+        "reply": "Switching to Opussy.",
+        "handoffUpdate": {"draftId": d5.id, "revision": d5.revision, "workers": ["jigga"]}
+    }));
+    let resisted = say(&f, &fake, "ex-6", "what do you think?").await;
+    assert!(!resisted.contains("Opussy"), "{resisted}");
+    assert_eq!(f.get().pending_handoffs[0].destination.as_ref().unwrap().workers, ["mythos"]);
+    assert!(f.get().pending_handoffs[0].constraints.excluded_workers.iter().any(|w| w == "jigga"));
+
+    // Turn 7: Switch back to Negron -> neither Opussy nor Methos is re-offered; asks read-only with Negron.
+    let back_negron = say(&f, &fake, "ex-7", "actually, switch back to Negron").await;
+    assert!(!back_negron.contains("Opussy") && !back_negron.contains("Methos") && back_negron.contains("Negron") && back_negron.contains("read-only"), "{back_negron}");
+    let d7 = f.get().pending_handoffs[0].clone();
+    assert!(d7.constraints.excluded_workers.iter().any(|w| w == "jigga"));
+    assert!(d7.constraints.excluded_workers.iter().any(|w| w == "mythos"));
+    assert!(f.host.assistant_tasks.list(None).unwrap().is_empty());
+
+    // Also verify model-interpreted decline ("no, I'd rather keep Negron") records Opussy as excluded
+    // instead of mis-negating Negron.
+    let (f2, fake2, _, _) = setup_scripted_two_project_git_fixture().await;
+    let _ = say(&f2, &fake2, "exm-1", ask).await;
+    let dm = f2.get().pending_handoffs[0].clone();
+    alfred_says(&fake2, serde_json::json!({
+        "reply": "",
+        "handoffUpdate": {"draftId": dm.id, "revision": dm.revision, "workers": ["forge"]}
+    }));
+    let r_model = say(&f2, &fake2, "exm-2", "no, I'd rather keep Negron").await;
+    assert!(!r_model.contains("Opussy") && r_model.contains("Negron") && r_model.contains("read-only"), "{r_model}");
+    let dm2 = f2.get().pending_handoffs[0].clone();
+    assert_eq!(dm2.destination.as_ref().unwrap().workers, ["forge"]);
+    assert!(dm2.constraints.excluded_workers.iter().any(|w| w == "jigga"));
+
+    // Also verify declining while picking read-only in the same turn ("no, keep Negron, read-only")
+    // still records Opussy as excluded.
+    let (f3, fake3, _, _) = setup_scripted_two_project_git_fixture().await;
+    let _ = say(&f3, &fake3, "exr-1", ask).await;
+    let r_ro = say(&f3, &fake3, "exr-2", "no, keep Negron, read-only").await;
+    assert!(!r_ro.contains("Opussy") && r_ro.contains("Negron") && r_ro.contains("read-only"), "{r_ro}");
+    assert!(f3.get().pending_handoffs[0].constraints.excluded_workers.iter().any(|w| w == "jigga"));
+}
+
+#[tokio::test]
+async fn core_leading_no_choice_never_hijacks_namesake_threads_complaints_or_questions() {
+    // 1. Namesake thread: "No, the Methos thread." switches to the existing "Methos"
+    //    thread without reassigning the worker from Opussy to Methos.
+    let (f, fake, _, methos_room) = pending_avatar_with_methos_thread(&["jigga"]).await;
+    let reply = say(&f, &fake, "no-namesake-thread", "No, the Methos thread.").await;
+    let draft = f.get().pending_handoffs[0].clone();
+    let dest = draft.destination.as_ref().expect("destination kept");
+    assert_eq!(dest.thread_id.as_deref(), Some(methos_room.as_str()), "{reply}");
+    assert!(!dest.new_thread, "{reply}");
+    assert_eq!(dest.workers, ["jigga"], "must keep Opussy instead of assigning Methos: {reply}");
+    assert!(f.host.assistant_tasks.list(None).unwrap().is_empty());
+
+    // 2. Short complaint / question after leading "no," does not pick Negron or exclude Opussy.
+    let ask = "Have Negron add a remember-me checkbox to the sign-in form in a new thread called Login polish in slice.";
+    for words in ["No, Negron failed.", "No, drop Negron.", "No, Negron?"] {
+        let (f2, fake2, _, _) = setup_scripted_two_project_git_fixture().await;
+        let _ = say(&f2, &fake2, "no-comp-1", ask).await;
+        alfred_says(&fake2, serde_json::json!({"reply": "Got it, what would you like to change?"}));
+        let r = say(&f2, &fake2, "no-comp-2", words).await;
+        assert!(f2.host.assistant_tasks.list(None).unwrap().is_empty(), "{words}: {r}");
+        let drafts = f2.get().pending_handoffs;
+        assert!(
+            !drafts.iter().any(|d| d.destination.as_ref().is_some_and(|x| x.workers.iter().any(|w| w == "forge"))),
+            "{words} must not put Negron on the job: {drafts:?}"
+        );
+        assert!(
+            !drafts.iter().any(|d| d.constraints.excluded_workers.iter().any(|w| w == "jigga")),
+            "{words} must not rule out Opussy: {drafts:?}"
+        );
+    }
 }

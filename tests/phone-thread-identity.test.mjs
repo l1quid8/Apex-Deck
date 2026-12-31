@@ -200,3 +200,63 @@ test('an offscreen Work queue keeps an untagged follow-up behind its own pending
   await run({id:'shared',hostId:'B',participants:people,policy:'mention'});
   await run({id:'other-room',hostId:'A',participants:people,policy:'mention'});
 });
+
+test('sending to a server worker cannot rename or bump a same-ID Mac thread', async () => {
+  const { machineThreadKey } = await import('../src/phone/chatRoutes.ts');
+  const { threadTitleFromMessage } = await import('../src/phoneRules.ts');
+  const edits = await import('../src/phone/sessionEdits.ts');
+  const source = fs.readFileSync(new URL('../src/phone/PhoneApp.tsx', import.meta.url), 'utf8');
+  const slice = (from, to) => {
+    const start = source.indexOf(from), end = source.indexOf(to, start);
+    assert.ok(start >= 0 && end > start, from);
+    return source.slice(start, end);
+  };
+  // Run the real post-send and serialized save paths with an independently reloaded Mac layout.
+  const body = slice('  function saveSession(change:', '  type ThreadPatch') +
+    'async function finish() {\n' + slice('      if (serverCatalog && (viewingPending || !macOnline))', '    } catch (error) {') +
+    '}\nreturn finish();';
+  const code = transform(body, { transforms: ['typescript'] }).code;
+  const mac = { kind: 'chat', id: 'same', workspaceId: 'home', title: 'Keep this', activeAt: 5 };
+  const server = { ...mac, workspaceId: 'away', title: 'New thread' };
+  const workspaces = [{ id: 'home' }, { id: 'away', hostId: 'vps' }];
+  const draft = { text: 'Test remote task' };
+  const send = async (panes, macOnline = true, hostIds = {}) => {
+    const saves = [], cached = [], seen = {};
+    const context = {
+      ...edits, machineThreadKey, threadTitleFromMessage, draft, talk: null, transcriptLength: 0,
+      serverCatalog: true, viewingPending: false, macOnline, sentPane: { ...server, hostId: 'vps' },
+      host: { machine: { id: 'vps' } }, daemonId: 'remote', sentBox: machineThreadKey('vps', 'same'),
+      macHost: { backend: { sessionLoad: async () => ({ panes, workspaces, hostIds }), sessionSave: async value => saves.push(value) } },
+      sessionEdits: { current: edits.serialEdits() }, phoneSaveTag: { current: 'test' }, phoneSaveSeq: { current: 0 },
+      sessionRef: {}, setSession: value => cached.push(value), macLayout: value => value,
+      cacheLayout() {}, SESSION_KEY: 'layout', localStorage: {}, setSeen: update => Object.assign(seen, update(seen)),
+    };
+    await new Function(...Object.keys(context), code)(...Object.values(context));
+    assert.equal(cached.length, saves.length);
+    return { saves, seen };
+  };
+  assert.equal((await send([mac])).saves.length, 0);
+  const { saves } = await send([mac, server]);
+  assert.equal(saves.length, 1);
+  assert.deepEqual(saves[0].panes[0], { ...mac, title: 'Keep this', activeAt: 5 });
+  assert.equal(saves[0].panes[1].title, draft.text);
+  assert.ok(saves[0].panes[1].activeAt > 5);
+  assert.equal((await send([server], true, { vps: 'replacement' })).saves.length, 0);
+  const offline = await send([mac], false);
+  assert.deepEqual(Object.keys(offline.seen), [machineThreadKey('vps', 'same')]);
+  assert.equal(offline.saves.length, 0);
+});
+
+test('send metadata requires a matching chat owner and keeps a newer timestamp', async () => {
+  const { recordThreadSend } = await import('../src/phone/sessionEdits.ts');
+  const sent = { hostId: 'constructor', roomId: 'same', at: 5, title: 'New thread' };
+  const pane = { kind: 'chat', id: 'same', workspaceId: 'project', title: 'Keep', activeAt: 7 };
+  const session = { hostIds: {}, workspaces: [{ id: 'project', hostId: sent.hostId }], panes: [pane] };
+  assert.deepEqual(recordThreadSend(session, sent).panes, [pane]);
+  for (const other of [{ kind: 'terminal' }, { hostId: 'local' }, { workspaceId: 'gone' }]) {
+    assert.equal(recordThreadSend({ ...session, panes: [{ ...pane, ...other }] }, sent), null);
+  }
+  const local = { ...session, workspaces: [{ id: 'project' }] };
+  const result = recordThreadSend(local, { ...sent, hostId: 'local', title: 'Updated', at: 10 });
+  assert.deepEqual(result.panes, [{ ...pane, title: 'Updated', activeAt: 10 }]);
+});

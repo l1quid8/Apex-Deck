@@ -118,7 +118,7 @@ impl Host {
                     self.open_saved_room(&id)?;
                 }
                 let check = || {
-                    let guard = crate::personal::authority_guard();
+                    let guard = crate::personal::authority_guard(self.store().folder());
                     if self.approved_thread_target(action)? != profile {
                         return Err(THREAD_CHANGED.to_owned());
                     }
@@ -148,7 +148,7 @@ impl Host {
                 }
             }
             TRASH | RESTORE => {
-                let _authority = crate::personal::authority_guard();
+                let _authority = crate::personal::authority_guard(self.store().folder());
                 self.room_set_trashed_checked(
                     id,
                     action.tool == TRASH,

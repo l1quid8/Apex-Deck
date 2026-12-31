@@ -167,7 +167,29 @@ test('phone assistant fits narrow and keyboard viewports with reachable message 
         assert.doesNotMatch(await run(()=>document.querySelector('.ph-live').textContent),/queued|steps|\d+s/);
         assert.ok(await run(()=>!!document.querySelector('.ph-live .thinking-glyph + .lc-phrase[aria-hidden=true]')));
         assert.equal(await run(()=>document.querySelector('.ph-live [role=status]').textContent),'Thinking');
-        assert.ok(await run(()=>!!document.querySelector('.ph-live .identicon.working')));
+        assert.equal(await run(()=>document.querySelectorAll('.ph-live .identicon.working i').length),100);
+        await run(()=>{
+          const f=window.fixture;
+          f.online=true;
+          f.backend.supports=cap=>cap==='assistant_avatar_generation_v1';
+          f.backend.call=async (cmd,input)=>{
+            if(cmd!=='personal_avatar_asset'||input.assistantId!=='a'||input.assetId!=='owl')throw Error('Wrong image request');
+            return {base64:document.createElement('canvas').toDataURL().split(',')[1]};
+          };
+          f.personal.assistant.look={kind:'image',image:{assetId:'owl',sha256:'hash',mime:'image/png',width:300,height:150}};
+          f.render();
+        });
+        await wait(()=>document.querySelector('.ph-live .identicon img')?.naturalWidth===300);
+        assert.equal(await run(()=>document.querySelectorAll('.ph-live .identicon i, .ph-live .identicon.working').length),0);
+        await run(()=>{
+          const f=window.fixture;
+          f.online=false;
+          delete f.backend.supports;
+          delete f.backend.call;
+          delete f.personal.assistant.look;
+          f.render();
+        });
+        await wait(()=>document.querySelectorAll('.ph-live .identicon.working i').length===100);
         for(const [width,height] of [[320,640],[393,852],[430,932],[393,430]]){
           await resize(width,height);
           assert.ok(await run(()=>document.querySelector('.ph-composer').getBoundingClientRect().height<=65));
@@ -297,7 +319,7 @@ test('phone assistant fits narrow and keyboard viewports with reachable message 
               focused:document.activeElement===active,value:active.value,caret:active.selectionStart,
               gap:box.top-last.getBoundingClientRect().bottom,height:box.height,top:panel.scrollTop,
               field:active.offsetHeight,scrollHeight:panel.scrollHeight,
-              status:form.querySelector('[role="status"].alfred-offline')?.innerText});
+              status:document.querySelector('[role="status"].alfred-offline')?.innerText});
           };
           const route=async(online,home=true)=>{
             f.online=online;
@@ -360,6 +382,7 @@ test('phone assistant fits narrow and keyboard viewports with reachable message 
         assert.ok(Math.abs(continued.top-expanded.top)<1,'another keystroke preserves the scroll offset');
         assert.ok([reading,resumed].every(state=>Math.abs(state.top-360)<2),'reading position survives a capability change');
 
+        await resize(740,320);
         const saving=await run(async()=>{
           const f=window.fixture, saved=f.personal.assistant, writes=[];
           const frame=()=>new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve)));
@@ -391,16 +414,28 @@ test('phone assistant fits narrow and keyboard viewports with reachable message 
           await frame();
           const notice=document.querySelector('.al-home-toast .al-toast-box[data-problem]');
           const [model,access]=document.querySelectorAll('.al-pill > span');
-          const status={writes,notice:!!notice,undo:!!notice?.querySelector('.al-toast-undo'),
+          const above=notice?.getBoundingClientRect().bottom<=document.querySelector('textarea').getBoundingClientRect().top;
+          const status={writes,above,notice:!!notice,undo:!!notice?.querySelector('.al-toast-undo'),
             saved:f.personal.assistant.profile.access,shown:access.textContent,
             separated:access.getBoundingClientRect().left-model.getBoundingClientRect().right>=8};
+          // A short sheet must keep Undo reachable after scrolling down to Access.
+          document.querySelector(".al-pill").click();
+          await frame();
+          const body=document.querySelector(".al-sheet .al-quick");
+          body.scrollTop=body.scrollHeight;
+          pick('Ask first');
+          await frame();
+          const undo=document.querySelector(".al-sheet .al-toast-undo");
+          const rect=undo?.getBoundingClientRect();
+          status.reachable=!!rect && body.scrollTop>0 && rect.bottom<=body.getBoundingClientRect().top &&
+            document.elementFromPoint(rect.left+rect.width/2,rect.top+rect.height/2)===undo;
           Object.assign(f.personal,{assistant:saved,home:undefined,configureWorkspace:undefined});
           f.online=false;
           f.flushSync(f.render);
           await frame();
           return status;
         });
-        assert.deepEqual(saving,{writes:['read'],notice:true,undo:false,saved:'read',shown:'Read only',separated:true},'an interrupted setting prompts a check and never replays the queued change');
+        assert.deepEqual(saving,{writes:['read','ask'],reachable:true,above:true,notice:true,undo:false,saved:'read',shown:'Read only',separated:true},'an interrupted setting prompts a check and never replays the queued change');
 
         // Landscape Alfred + menu stays inside the viewport, clear of the header, and does not raise the keyboard on tap.
         await resize(874,402);

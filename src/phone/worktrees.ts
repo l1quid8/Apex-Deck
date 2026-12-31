@@ -82,9 +82,8 @@ export function draftWorktrees(items: Worktree[], project: string, tree: string 
   const choices = items.filter((item) => worktreeActions(item, "").mount);
   const current = tree ?? project;
   const now = choices.find((item) => samePath(item.path, current));
-  // Shown once there is something to choose between. A chosen worktree that has since gone keeps its name,
-  // so it can still be changed for another.
-  const label = tree || (now && choices.length > 1) ? (now ? worktreeName(now) : folderOf(current)) : null;
+  // Even a single checkout can add another. Keep a missing selection visible so it can be changed.
+  const label = now ? worktreeName(now) : tree ? folderOf(current) : null;
   return { choices, current, label };
 }
 

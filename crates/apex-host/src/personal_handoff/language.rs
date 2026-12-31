@@ -77,6 +77,7 @@ fn ends_with_name_or_scope_cue(before: &str) -> bool {
             | "called"
             | "named"
             | "titled"
+            | "title"
     ) {
         return true;
     }
@@ -223,21 +224,53 @@ pub(super) fn ambiguous_agent_or_thread(
     }
     let clean = trimmed.trim_end_matches(['.', '!']).trim();
     let lower = clean.to_ascii_lowercase();
-    let without_lead = ["actually,", "actually ", "wait,", "wait "]
-        .iter()
-        .find_map(|prefix| lower.strip_prefix(*prefix).map(|_| clean[prefix.len()..].trim()))
-        .unwrap_or(clean);
-    let lower_lead = without_lead.to_ascii_lowercase();
+    let without_lead = [
+        "on second thought,",
+        "on second thought ",
+        "no wait,",
+        "no wait ",
+        "actually,",
+        "actually ",
+        "wait,",
+        "wait ",
+    ]
+    .iter()
+    .find_map(|prefix| lower.strip_prefix(*prefix).map(|_| clean[prefix.len()..].trim()))
+    .unwrap_or(clean);
+    let lower_lead = without_lead.to_ascii_lowercase().replace('’', "'");
     let candidate = [
+        "let's go with ",
+        "lets go with ",
+        "let's use ",
+        "lets use ",
+        "switch it to ",
+        "switch that to ",
+        "change it to ",
+        "change that to ",
+        "make that ",
+        "make it ",
         "switch to ",
         "change to ",
+        "go with ",
+        "swap to ",
+        "swap in ",
+        "i meant ",
         "use ",
         "choose ",
         "pick ",
         "try ",
     ]
     .iter()
-    .find_map(|prefix| lower_lead.strip_prefix(*prefix).map(|_| &without_lead[prefix.len()..]))
+    .find_map(|prefix| {
+        lower_lead.starts_with(*prefix).then(|| {
+            let cut = without_lead
+                .char_indices()
+                .nth(prefix.chars().count())
+                .map(|(i, _)| i)
+                .unwrap_or(without_lead.len());
+            &without_lead[cut..]
+        })
+    })
     .unwrap_or(without_lead)
     .trim();
     let lower_cand = candidate.to_ascii_lowercase();
@@ -473,30 +506,5 @@ pub(super) fn literal_title(text: &str) -> Option<&str> {
 }
 
 pub(super) fn clear_assignment(text: &str, agents: &[Named]) -> bool {
-    let text = text.trim().trim_end_matches(['.', '!']).trim();
-    let part = text
-        .split_once(' ')
-        .and_then(|(lead, tail)| {
-            matches!(
-                lead.to_lowercase().as_str(),
-                "use" | "with" | "choose" | "ask"
-            )
-            .then_some(tail)
-        })
-        .unwrap_or(text);
-    let names = part
-        .split([',', '+', '&'])
-        .flat_map(|p| p.split(" and "))
-        .map(|s| s.trim().trim_start_matches('@'));
-    let mut count = 0;
-    for name in names {
-        if name.is_empty() {
-            continue;
-        }
-        if intent::bare_choice(name, agents).is_none() {
-            return false;
-        }
-        count += 1;
-    }
-    count > 0
+    intent::bare_assignment_workers(text, agents).is_some()
 }

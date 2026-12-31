@@ -482,6 +482,29 @@ impl AssistantTasks {
         jobs
     }
 
+    /// True when an active delegated task for `assistant` is waiting on an
+    /// approval, clarification, or answer (`NeedsYou`, `Proposed`, or
+    /// `NeedsClarification`). Completed (`ReadyForReview`), failed, and
+    /// interrupted jobs appear on Home for review, but they do not have an
+    /// open chat question that a plain "yes" could mistakenly answer.
+    pub(crate) fn has_pending_decision(&self, assistant: &crate::personal::PersonalAssistant) -> bool {
+        let document = self.inner.document.lock().unwrap();
+        document.tasks.values().any(|t| {
+            !is_deleted(t)
+                && t.result_data.as_ref().is_none_or(|data| data["archivedAtMs"].is_null())
+                && t.lineage.as_ref().is_some_and(|l| {
+                    l.assistant.assistant_id == assistant.id && l.assistant.host_id == assistant.host_id
+                })
+                && t.announcement_gate
+                    .as_ref()
+                    .is_none_or(|gate| gate.released_at_ms.is_some())
+                && matches!(
+                    t.status,
+                    TaskStatus::NeedsYou | TaskStatus::Proposed | TaskStatus::NeedsClarification
+                )
+        })
+    }
+
     pub fn list(&self, workspace_id: Option<&str>) -> Result<Vec<AssistantTask>, TaskError> {
         let document = self.inner.document.lock().unwrap();
         Ok(document
@@ -1482,6 +1505,47 @@ impl AssistantTasks {
             task.status=TaskStatus::Cancelled;task.control.desired_state=DesiredState::Cancelled;task.control.control_revision+=1;task.revision+=1;task.updated_at_ms=now_ms();task.result=Some("Reply stopped by you before project work started.".into());count+=1;
         }
         save_mutation(&self.inner,&mut document,before)?;Ok(count)
+    }
+
+    /// Cancel one specific unstarted, unannounced task when its source reply
+    /// settles without publishing an announcement for it. Keeps the gate closed
+    /// and never touches a task that was already announced or started.
+    pub(crate) fn cancel_unannounced_delegation(
+        &self,
+        task_id: &str,
+        expected: &AnnouncementGate,
+        reason: &str,
+    ) -> Result<bool, TaskError> {
+        let mut document = self.inner.document.lock().unwrap();
+        let before = document.clone();
+        let Some(task) = document.tasks.get_mut(task_id) else {
+            return Ok(false);
+        };
+        let Some(gate) = task.announcement_gate.as_ref() else {
+            return Ok(false);
+        };
+        if !same_announcement_source(gate, expected) || gate.released_at_ms.is_some() {
+            return Ok(false);
+        }
+        if !task.attempts.is_empty()
+            || matches!(
+                task.status,
+                TaskStatus::Cancelled
+                    | TaskStatus::Done
+                    | TaskStatus::Failed
+                    | TaskStatus::Interrupted
+            )
+        {
+            return Ok(false);
+        }
+        task.status = TaskStatus::Cancelled;
+        task.control.desired_state = DesiredState::Cancelled;
+        task.control.control_revision += 1;
+        task.revision += 1;
+        task.updated_at_ms = now_ms();
+        task.result = Some(format!("Delegation cancelled before launch: {reason}"));
+        save_mutation(&self.inner, &mut document, before)?;
+        Ok(true)
     }
 
 

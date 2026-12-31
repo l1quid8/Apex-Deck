@@ -1,5 +1,6 @@
-import { useEffect, useMemo, useRef } from 'react';
+import { createElement, useEffect, useMemo, useRef } from 'react';
 import type { Backend } from '../backend';
+import { AssistantWorkspaceAvatar } from '../AssistantWorkspaceAvatar';
 import type { PersonalLane, PersonalAssistantRecord } from '../personalAssistant';
 import { createPersonalVoiceBridge } from './personalBridge';
 import { registerVoiceThread, unregisterVoiceThread, scopeKey } from './coordinator';
@@ -20,7 +21,11 @@ export function useAssistantVoice({lane,backend,settings,onSettings,onFocus}:{la
  useEffect(()=>{if(!bridge)return;const key=scopeKey({hostId,roomId});return()=>{unregisterVoiceThread(key);bridge.dispose();};},[bridge,hostId,roomId]);
  useEffect(()=>{if(!bridge)return;registerVoiceThread(scopeKey({hostId,roomId}),{candidates,settings:config,save:s=>live.current.onSettings?.(s),focus:()=>live.current.onFocus?.(),realtimeSession:args=>backend!.call<RealtimeMint>('voice_realtime_session',args),metaSession:args=>backend!.call<MetaMint>('voice_meta_session',args),liveSession:args=>backend!.call<LiveSessionExchangeResult>('voice_live_session',args),bridge:()=>bridge});});
  useEffect(()=>{if(bridge&&record)bridge.update(record);},[bridge,record]);
- const who:VoiceWho=()=>({seed:record?.look?.seed??id,color:record?.look?.color??'#71e6b5'});
+ const who: VoiceWho = (participantId, scope) => ({
+   seed: record?.look?.seed ?? id, color: record?.look?.color ?? '#71e6b5',
+   avatar: scope?.hostId === hostId && scope.roomId === roomId && participantId === id && lane && record?.look?.kind === 'image'
+     ? createElement(AssistantWorkspaceAvatar, { lane, backend }) : undefined,
+ });
  const props={settings:config,candidates,who};
  return {...props,hint:useVoiceHint(props),slot:useVoiceSlot(props)};
 }

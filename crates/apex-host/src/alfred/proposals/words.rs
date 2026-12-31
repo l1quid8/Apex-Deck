@@ -55,6 +55,17 @@ pub(super) fn recognise(text: &str, name: &str, after_reply: bool) -> Option<Cha
     rule(core, standing, text)
 }
 
+/// A plain yes or no to the offer just before it. "Stop" and "cancel" aren't
+/// answers here, because they may be about work that is running.
+pub(super) fn answer(text: &str) -> Option<bool> {
+    let line = text.trim().trim_end_matches(['.', '!']).trim_end().replace(',', "").to_lowercase();
+    match line.strip_prefix("yes ").unwrap_or(&line) {
+        "lock it in" | "lock that in" | "save it" | "save that" => Some(true),
+        "cancel" | "cancel that" | "cancel it" => None,
+        _ => crate::personal::controls::worker_reply(text, None),
+    }
+}
+
 fn leading<'a>(text: &'a str, words: &str) -> Option<&'a str> {
     let rest = text.strip_prefix(words)?;
     (!words.is_empty() && rest.starts_with([' ', ','])).then(|| rest.trim_start_matches([' ', ',']))

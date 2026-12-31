@@ -7,6 +7,10 @@ import type { PersonalAssistantRecord, PersonalLane, PersonalMessage, PersonalRe
 
 export type AssistantConversationMessage = PersonalMessage & { taskProblem?: boolean; taskProgress?: "active" | "stopping" | "resolved" };
 
+/** How to answer something Alfred asked for earlier in the chat. */
+export const reviewAgain = (lane?: Pick<PersonalLane, "canAnswerWork" | "hostName"> | null) => lane?.canAnswerWork === false
+  ? `Update Apex Deck on ${lane.hostName} to answer here.` : 'Ask me “What needs approval?” to review it again.';
+
 export function retainedConversationMessages(
   assistant: PersonalAssistantRecord | null | undefined, clearedAt = 0, delegated: readonly AssistantTask[] = [], taskControls = false,
   lane?: Pick<PersonalLane, "canAnswerWork" | "workQuestion" | "hostName"> | null, canOfferCopy = false,
@@ -38,9 +42,7 @@ export function retainedConversationMessages(
   if (!reminder) return rows;
   const kept = rows.filter(row => row.kind !== 'approval' || row.role !== 'system');
   if (pending && rows.slice(rows.indexOf(pending) + 1).some(row => row.kind === 'chat')) return kept;
-  const text = lane?.canAnswerWork === false ? `Update Apex Deck on ${lane.hostName} to answer here.`
-    : 'Ask me “What needs approval?” to review it again.';
-  kept.push({ id: pending?.id ?? 'permission:refresh', at: reminder.at, role: 'system', kind: 'update', text });
+  kept.push({ id: pending?.id ?? 'permission:refresh', at: reminder.at, role: 'system', kind: 'update', text: reviewAgain(lane) });
   return kept.sort((a, b) => a.at - b.at);
 }
 

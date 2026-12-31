@@ -1092,3 +1092,111 @@ async fn ordinary_short_replies_still_reach_an_ordinary_conversation() {
     assert_eq!(fake.reason_calls.load(Ordering::SeqCst), 3);
     assert_eq!(fake.runs(), 0);
 }
+
+fn is_brief(message: &crate::personal::PersonalMessage) -> bool {
+    message.card == Some(crate::alfred::home::Card::Brief)
+}
+
+/// Send an ordinary message and say whether the brief answers it without the model.
+fn opens_brief(f: &Fixture, request: &str, text: &str) -> bool {
+    f.host.personal_send(&f.id, request, text).unwrap();
+    let event = f
+        .host
+        .change_assistant(&f.id, |a| {
+            let event = a.events.last_mut().unwrap();
+            event.state = EventState::Processing;
+            Ok(event.clone())
+        })
+        .unwrap();
+    f.host.home_human(&f.get(), &event, text).unwrap()
+}
+
+#[tokio::test]
+async fn asking_what_is_running_shows_the_briefing_once() {
+    let f = Fixture::new();
+    let ask = input(&f, "phone:running", "What’s running?", ChatReplyTarget::Review);
+    f.host.personal_chat_reply_checked(ask.clone()).unwrap();
+    assert!(f.host.personal_chat_reply_checked(ask).unwrap().duplicate);
+    let a = f.get();
+    let [asked, brief] = a.messages.as_slice() else {
+        panic!("one question and one briefing: {:?}", a.messages);
+    };
+    assert_eq!((asked.role.as_str(), asked.text.as_str()), ("human", "What’s running?"));
+    assert!(is_brief(brief));
+    assert_eq!(brief.text, "Nothing needs you right now. Nothing is running.");
+    assert_eq!(brief.event_id, asked.event_id);
+}
+
+#[tokio::test]
+async fn the_briefing_never_denies_work_that_can_be_stopped() {
+    let f = Fixture::new();
+    let fake = Fake::new(true);
+    ask(&f, &fake, "phone:req", "Check free space.").await;
+    f.host
+        .personal_chat_reply_checked(answer(&f, "phone:yes", "Yes."))
+        .unwrap();
+    // Nothing else to report, so only the work and how to stop it.
+    let view = review(&f, "phone:running", "What’s running?");
+    assert!(view.chat_cancel_target.is_some());
+    let a = f.get();
+    assert!(!a.messages.iter().any(is_brief));
+    // The same question with an extra word reaches the model, which knows about the work.
+    fake.say(r#"{"reply":"I’m checking free space."}"#);
+    assert!(!opens_brief(&f, "phone:now", "What’s running right now?"));
+}
+
+#[tokio::test]
+async fn the_briefing_comes_before_work_that_can_still_be_stopped() {
+    let f = Fixture::new();
+    let fake = Fake::new(true);
+    ask(&f, &fake, "phone:one", "Check free space.").await;
+    f.host
+        .personal_chat_reply_checked(answer(&f, "phone:yes", "Yes."))
+        .unwrap();
+    ask(&f, &fake, "phone:two", "Check free space again.").await;
+    review(&f, "phone:running", "What’s running?");
+    let a = f.get();
+    let [.., brief, menu] = a.messages.as_slice() else { panic!() };
+    assert!(is_brief(brief), "{:?}", a.messages);
+    assert!(brief.text.starts_with("One thing needs you"), "{}", brief.text);
+    assert!(menu.card.is_none() && menu.text.contains("Say “stop”"), "{}", menu.text);
+    let cancel = input(&f, "phone:stop", "stop", current(&f).chat_cancel_target.unwrap());
+    f.host.personal_chat_reply_checked(cancel).unwrap();
+    assert!(f.get().tasks.iter().any(|t| t.status == TaskStatus::Cancelled));
+}
+
+#[tokio::test]
+async fn asking_what_he_is_running_reaches_the_model_when_he_has_work() {
+    let f = Fixture::new();
+    let fake = Fake::new(true);
+    ask(&f, &fake, "phone:one", "Check free space.").await;
+    f.host
+        .personal_chat_reply_checked(answer(&f, "phone:yes", "Yes."))
+        .unwrap();
+    // A second request waits, so the brief has something to say but not about the first.
+    ask(&f, &fake, "phone:two", "Check free space again.").await;
+    assert!(!opens_brief(&f, "phone:you", "What are you running?"));
+    assert!(!opens_brief(&f, "phone:now", "What’s running right now?"));
+    assert!(opens_brief(&f, "phone:status", "Status update"));
+}
+
+#[tokio::test]
+async fn a_short_answer_to_his_question_is_not_a_request_for_the_brief() {
+    let f = Fixture::new();
+    let say = |text: &str| {
+        f.host
+            .change_assistant(&f.id, |a| {
+                a.post("assistant", "chat", text.into(), None, None, crate::personal::now());
+                Ok(())
+            })
+            .unwrap()
+    };
+    for (i, text) in ["brief", "an update", "a status report", "the briefing"].into_iter().enumerate() {
+        say("Should it be long or **brief?**");
+        assert!(!opens_brief(&f, &format!("phone:answer-{i}"), text), "{text}");
+    }
+    // A clear request still opens it, and so does a short one when he asked nothing.
+    assert!(opens_brief(&f, "phone:clear", "Show my briefing"));
+    say("Done.");
+    assert!(opens_brief(&f, "phone:short", "brief"));
+}

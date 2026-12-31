@@ -308,6 +308,13 @@ struct ListedRoom {
     meta: Option<crate::storage::ChatRoomMeta>,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CatalogScope {
+    Manage,
+    Handoff,
+    Visible,
+}
+
 impl Host {
     /// Action, handoff and bulk-delete callers only receive project-bound targets.
     pub(crate) fn personal_rooms(&self, assistant: &PersonalAssistant) -> Result<Vec<Target>, String> {
@@ -315,7 +322,7 @@ impl Host {
     }
 
     pub(crate) fn personal_rooms_and_skipped(&self, assistant: &PersonalAssistant) -> Result<(Vec<Target>, bool), String> {
-        let (rooms, skipped) = self.room_catalog(assistant, false, true)?;
+        let (rooms, skipped) = self.room_catalog(assistant, CatalogScope::Manage, true)?;
         Ok((rooms.into_iter().map(|room| room.target).collect(), skipped))
     }
 
@@ -323,7 +330,7 @@ impl Host {
         &self,
         assistant: &PersonalAssistant,
     ) -> Result<(Vec<(Target, Vec<apex_core::ParticipantConfig>)>, bool), String> {
-        let (rooms, skipped) = self.room_catalog(assistant, false, false)?;
+        let (rooms, skipped) = self.room_catalog(assistant, CatalogScope::Handoff, false)?;
         Ok((
             rooms
                 .into_iter()
@@ -336,7 +343,7 @@ impl Host {
     /// Active local chats for read-only discovery. A newly listed standalone
     /// thread grants no authority to work in it or in a folder.
     pub(crate) fn personal_visible_rooms(&self, assistant: &PersonalAssistant) -> Result<Vec<Target>, String> {
-        let (rooms, _) = self.room_catalog(assistant, true, false)?;
+        let (rooms, _) = self.room_catalog(assistant, CatalogScope::Visible, false)?;
         Ok(rooms.into_iter().map(|room| room.target).collect())
     }
 
@@ -372,9 +379,40 @@ impl Host {
         ))
     }
 
+    /// Verified isolated-copy execution threads owned by one of the assistant's
+    /// bound non-Off projects can be addressed as handoff destinations without
+    /// granting direct room-file/manage tool access.
+    fn isolated_task_handoff_binding(
+        &self,
+        assistant: &PersonalAssistant,
+        bindings: &[AssistantProjectBinding],
+        thread: &str,
+        cwd: Option<&str>,
+        meta: Option<&crate::storage::ChatRoomMeta>,
+    ) -> Option<(AssistantProjectBinding, Option<String>)> {
+        let (owner, chosen) = self.assistant_tasks.for_execution_room(thread, cwd, |task| {
+            if crate::assistant_tasks::is_deleted(task)
+                || task.result_data.as_ref().is_some_and(|d| !d["archivedAtMs"].is_null())
+            {
+                return None;
+            }
+            Some((task.owner.clone(), task.new_thread_title()))
+        })??;
+        let matched = bindings.iter().find(|b| {
+            b.tools != ProjectTools::Off
+                && b.project.host_id == assistant.host_id
+                && (owner.host_id == "local" || owner.host_id == assistant.host_id)
+                && b.project.workspace_id == owner.workspace_id
+                && crate::assistant_delegation::same_project_path(&b.project.cwd, &owner.cwd)
+        })?;
+        let title = chosen.filter(|_| meta.is_none_or(|m| m.can_name_task_thread()));
+        Some((matched.clone(), title))
+    }
+
     /// One manifest and one set of live bindings per listing. Check each saved
     /// thread once, including closed panes, even when there are no workspaces.
-    fn room_catalog(&self, assistant: &PersonalAssistant, include_standalone: bool, include_trash: bool) -> Result<(Vec<ListedRoom>, bool), String> {
+    fn room_catalog(&self, assistant: &PersonalAssistant, scope: CatalogScope, include_trash: bool) -> Result<(Vec<ListedRoom>, bool), String> {
+        let include_standalone = scope == CatalogScope::Visible;
         if assistant.archived_at.is_some() || !self.local_host_id().is_ok_and(|host| host == assistant.host_id) {
             return Ok((Vec::new(), false));
         }
@@ -409,8 +447,12 @@ impl Host {
             let location = RoomLocation::from_room(&reader, &thread, &saved)?;
             let (binding, task_title) = match location.resolve(&assistant.host_id, &bindings, include_standalone) {
                 Some(binding) => (binding, None),
-                None if include_standalone => {
+                None if scope == CatalogScope::Visible => {
                     let Some(resolved) = self.isolated_task_read_binding(assistant, &bindings, &thread, saved.cwd.as_deref(), meta) else { continue };
+                    resolved
+                }
+                None if scope == CatalogScope::Handoff => {
+                    let Some(resolved) = self.isolated_task_handoff_binding(assistant, &bindings, &thread, saved.cwd.as_deref(), meta) else { continue };
                     resolved
                 }
                 None => continue,
@@ -442,7 +484,7 @@ impl Host {
         let terms: Vec<String> = query.to_lowercase().split(|c: char| !c.is_alphanumeric())
             .filter(|w| w.len() > 3 && !["thread", "threads", "project", "currently", "which", "their", "please", "could", "would", "what", "that", "this", "with", "from", "have", "them", "read", "only"].contains(w)).map(str::to_owned).collect();
         let include_trash = query.to_lowercase().split_whitespace().any(|w| matches!(w, "restore" | "delete" | "purge"));
-        let (listed, _) = self.room_catalog(assistant, true, include_trash)?;
+        let (listed, _) = self.room_catalog(assistant, CatalogScope::Visible, include_trash)?;
         let rooms: Vec<_> = listed.iter().map(|entry| &entry.target).collect();
         let view = view.filter(|v| v.host_id == assistant.host_id);
         let focused = view.and_then(|v| v.focused_thread_id.as_ref()).and_then(|id| rooms.iter().find(|r| &r.thread == id));
@@ -909,8 +951,8 @@ impl Host {
         }
     }
 
-    fn personal_room_authority(&self,assistant_id:&str,task_id:&str,op:&OperationSpec)->Result<Option<std::sync::MutexGuard<'static,()>>,String> {
-        let guard=crate::personal::authority_guard();
+    fn personal_room_authority(&self,assistant_id:&str,task_id:&str,op:&OperationSpec)->Result<Option<crate::personal::PersonalAuthorityGuard>,String> {
+        let guard=crate::personal::authority_guard(self.store().folder());
         self.personal_room_delivery_check(assistant_id,task_id,op)?;
         Ok(Some(guard))
     }

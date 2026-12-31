@@ -26,9 +26,9 @@ export const ACCESS = { read: "Read only", ask: "Ask first", full: "Full access"
 /** What a host sends before its first save of the new policy. */
 export const DEFAULT_POLICY: AlfredPolicy = { alwaysAsk: ["send", "delete"], preferences: [], attention: "needed", urgentThroughQuiet: false, brief: { on: true, at: "08:00" }, lastBriefDay: 0 };
 
-export type PageId = "main" | "photo" | "exceptions" | "interruptions" | "connections" | "github" | "google" | "imessage" | "mac" | "advanced";
-export const PARENT: Record<PageId, PageId | null> = { main: null, photo: "main", exceptions: "main", interruptions: "main", connections: "main", github: "connections", google: "connections", imessage: "connections", mac: "connections", advanced: "main" };
-export const TITLE: Record<PageId, string> = { main: "Settings", photo: "Photo", exceptions: "Exceptions", interruptions: "Quiet hours and daily brief", connections: "Connections", github: "GitHub", google: "Google", imessage: "iMessage", mac: "This Mac", advanced: "Advanced" };
+export type PageId = "main" | "photo" | "exceptions" | "interruptions" | "connections" | "github" | "google" | "imessage" | "mac" | "actions" | "advanced";
+export const PARENT: Record<PageId, PageId | null> = { main: null, photo: "main", exceptions: "main", interruptions: "main", connections: "main", github: "connections", google: "connections", imessage: "connections", mac: "connections", actions: "main", advanced: "main" };
+export const TITLE: Record<PageId, string> = { main: "Settings", photo: "Photo", exceptions: "Exceptions", interruptions: "Quiet hours and daily brief", connections: "Connections", github: "GitHub", google: "Google", imessage: "iMessage", mac: "This Mac", actions: "Recent actions", advanced: "Advanced" };
 /** Where the chat home's own links go. "calls" is the app's shared voice settings. */
 export type Place = "settings" | "memory" | "watches" | "actions" | "notices" | "calls";
 /** The small message after a change. `undo` puts back exactly what that change replaced. */
@@ -43,7 +43,6 @@ export type AlfredEnv = {
   open(place: Place): void;
   openScheduled?(): void;
   openThread(threadId: string): void;
-  openJob?(workspace: string, id: string): void;
   /** The assistant was removed; leave its screens. */
   onRemoved?(): void;
 };
@@ -255,7 +254,7 @@ export function AlfredProvider({ children, ...props }: (AlfredEnv | { disabled: 
     toast, say, hold: () => clearTimeout(timer.current), release: () => later(6_000), dismiss: () => { clearTimeout(timer.current); setToast(null); }, run,
     // Bound to the record this render shows, which is what the person's choice was made from.
     save: (change, text, undoable = true) => commit({ owner, change, base: record, undo: false }, text, undoable),
-  }), [owner, env?.lane, record?.revision, waiting, page, toast, env?.phone, machineName, env?.open, env?.openScheduled, env?.openThread, env?.openJob, env?.onRemoved, env?.backend, commit, run]);
+  }), [owner, env?.lane, record?.revision, waiting, page, toast, env?.phone, machineName, env?.open, env?.openScheduled, env?.openThread, env?.onRemoved, env?.backend, commit, run]);
   return <Context.Provider value={value}>{children}</Context.Provider>;
 }
 /** "10:00 PM" from "22:00". */
