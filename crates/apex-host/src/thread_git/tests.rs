@@ -96,6 +96,91 @@ impl Fixture {
             .unwrap();
     }
 }
+/// The task branch has no PR. The agent may have pushed this commit under
+/// another branch name while resolving conflicts on an existing PR.
+struct PullSearch<'a> {
+    head: &'a str,
+    matches: serde_json::Value,
+}
+impl Shell for PullSearch<'_> {
+    async fn run(&self, _: &Path, _: &Path, program: &str, args: &[&str]) -> Result<String, String> {
+        assert_eq!(program, "gh");
+        assert_eq!(&args[..2], ["pr", "list"]);
+        assert!(args.windows(2).any(|a| a == ["--repo", "github.com/test/repo"]));
+        assert!(args.windows(2).any(|a| a == ["--base", "main"]));
+        if args.contains(&"--search") {
+            assert!(args.windows(2).any(|a| a == ["--search", self.head]));
+            assert!(args.windows(2).any(|a| a == ["--state", "all"]));
+            return Ok(self.matches.to_string());
+        }
+        assert!(args.windows(2).any(|a| a == ["--head", "task"]));
+        Ok("[]".into())
+    }
+}
+
+#[tokio::test]
+async fn empty_conflict_resolution_does_not_offer_another_pull_request() {
+    let f = Fixture::new();
+    // The original work already landed on main. The merge commit is new,
+    // but its tree matches main even as main advances and local edits appear.
+    std::fs::write(f.checkout.path().join("fix.txt"), "landed").unwrap();
+    f.git(&["add", "fix.txt"]);
+    f.git(&["commit", "-qm", "task fix"]);
+    f.git(&["switch", "-q", "main"]);
+    std::fs::write(f.checkout.path().join("fix.txt"), "landed").unwrap();
+    f.git(&["add", "fix.txt"]);
+    f.git(&["commit", "-qm", "landed"]);
+    f.git(&["switch", "-q", "task"]);
+    f.git(&["merge", "-q", "--no-edit", "main"]);
+    f.git(&["switch", "-q", "main"]);
+    std::fs::write(f.checkout.path().join("later.txt"), "unrelated").unwrap();
+    f.git(&["add", "later.txt"]);
+    f.git(&["commit", "-qm", "advance main"]);
+    f.git(&["update-ref", "refs/remotes/origin/main", "main"]);
+    f.git(&["switch", "-q", "task"]);
+    std::fs::write(f.checkout.path().join("fix.txt"), "unsaved").unwrap();
+    f.mark("builder", "", true);
+    let w = f.store.get("r").unwrap().unwrap();
+    let lookup = PullSearch { head: &w.head, matches: serde_json::json!([]) };
+    let ready = github::preflight::read(&lookup, &github::ProjectShell, &w, f.data.path())
+        .await.unwrap_or_else(Readiness::unknown);
+    assert_eq!(crate::reply_suggestions::ship_card("r", 1, &w, &ready), None);
+    assert!(ready.blocker.as_deref().is_some_and(|s| s.contains("no changes")), "{ready:?}");
+}
+
+#[tokio::test]
+async fn a_receipt_pushed_on_another_branch_cannot_offer_or_adopt_its_pull_request() {
+    let f = Fixture::new();
+    f.git(&["update-ref", "refs/remotes/origin/main", "main"]);
+    std::fs::write(f.checkout.path().join("fix.txt"), "fix").unwrap();
+    f.git(&["add", "fix.txt"]);
+    f.git(&["commit", "-qm", "real fix"]);
+    f.mark("builder", "", true);
+    let w = f.store.get("r").unwrap().unwrap();
+    let read = async |matches| {
+        let lookup = PullSearch { head: &w.head, matches };
+        github::preflight::read(&lookup, &github::ProjectShell, &w, f.data.path())
+            .await.unwrap_or_else(Readiness::unknown)
+    };
+    let mut pr = serde_json::json!({"number":478,"state":"OPEN","headRefName":"other","baseRefName":"main",
+        "headRefOid":w.head,"isCrossRepository":false});
+    for state in ["OPEN", "MERGED", "CLOSED"] {
+        pr["state"] = state.into();
+        let ready = read(serde_json::json!([pr])).await;
+        assert_eq!(crate::reply_suggestions::ship_card("r", 1, &w, &ready), None);
+        assert!(ready.blocker.as_deref().is_some_and(|s| s.contains("#478")), "{ready:?}");
+    }
+    pr["state"] = "OPEN".into();
+    for (key, value) in [("headRefOid", serde_json::json!("b".repeat(40))),
+        ("isCrossRepository", true.into()), ("baseRefName", "release".into())] {
+        let mut unrelated = pr.clone();
+        unrelated[key] = value;
+        assert!(read(serde_json::json!([unrelated])).await.no_pr);
+    }
+    assert!(read(serde_json::json!([])).await.no_pr);
+    assert!(!read(serde_json::json!({"error": "lookup failed"})).await.no_pr);
+}
+
 #[derive(Default)]
 struct Github {
     merged: AtomicBool,
