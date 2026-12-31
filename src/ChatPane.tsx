@@ -48,7 +48,7 @@ import { pinSource, pinText, pinsBefore, pinsAfterClear } from "./messagePins";
 import { CURATE_WORKING, curateNotice, failedNotice, isCurating, isSealed, noteLines, noteTitle, undoNotice, withCurationNotes } from "./curationNotes";
 import { REPLY_POLICIES } from "./ReplyPolicyPicker";
 import { BotSettings } from "./BotSettings";
-import type { AllowedRule, Curation, NextStep, PlanRun, PlanWindow, RevertPlan, Speaker, ThreadStatus, ToolInventorySource, ToolServer } from "./types";
+import type { AllowedRule, BackgroundCommand, Curation, NextStep, PlanRun, PlanWindow, RevertPlan, Speaker, ThreadStatus, ToolInventorySource, ToolServer } from "./types";
 import { resolveMessage, type MessageTarget } from "./globalSearch.ts";
 import { QuickResets } from "./PlanResets";
 import { ArtifactButton, type CodeChoice } from "./ArtifactButton";
@@ -70,7 +70,7 @@ import { findServerUrls, isLocalHost, normalizeAddress } from "./previewAddress"
 import { applyHistoryChange, historyConfirmation, planHistoryChange, retryBot } from "./threadHistoryActions";
 import { failedLine, goBackTitle, saveGoBackAlways, type GoBack, type RevertScope } from "./revertConfirm";
 import { saveThreadSteer, steerAnswer, steerAsks, threadSteer, type SteerAnswer, type ThreadSteer } from "./steerConfirm";
-import { composerCopy, doingNow, elapsed, headLine, heardFrom, isCommandLine, quietLine, threadStatusOf, type BotProgress } from "./composerStatus";
+import { backgroundCommandLabel, composerCopy, doingNow, elapsed, headLine, heardFrom, isCommandLine, quietLine, threadStatusOf, type BotProgress } from "./composerStatus";
 import { botIdentity, mentionable, mentionFor, slug } from "./slug";
 import { copyRenamer, savedToAgents, type CopyOutcome, type CopyRename } from "./agentRenames";
 import { nameForModel, uniqueName } from "./quickAdd";
@@ -747,6 +747,22 @@ export function ChatPane({ onRunner, onRunnerStarted, tagThreads, onTagThread, m
   useEffect(()=>{runnerClear.current=null;},[pane.id,runner?.id]);
   useEffect(()=>{onRunner?.(pane.id,runner);},[onRunner,pane.id,runner]);
   useEffect(()=>()=>onRunner?.(pane.id,null),[onRunner,pane.id]);
+  const [bgCommands, setBgCommands] = useState<BackgroundCommand[]>([]);
+  const [bgHostOffset, setBgHostOffset] = useState(0);
+  const bgCommandsRef = useRef(bgCommands);
+  bgCommandsRef.current = bgCommands;
+  useEffect(() => {
+    setBgCommands([]);
+    if (profileMode || !backend.onRoomBackgroundCommandsChanged) return;
+    let alive = true;
+    let off: (() => void) | undefined;
+    void backend.onRoomBackgroundCommandsChanged((room, commands, hostNow) => {
+      if (!alive || room !== pane.id) return;
+      setBgCommands(commands);
+      if (typeof hostNow === "number") setBgHostOffset(hostNow - Date.now());
+    }).then((stop) => { if (alive) off = stop; else stop(); }).catch(() => {});
+    return () => { alive = false; off?.(); };
+  }, [backend, pane.id, profileMode]);
   const runnerUnfinished=!!runner&&!['completed','ended'].includes(runner.phase);
   const armRunner=(kind:RunnerKind)=>{
     if(runnerUnfinished){notify(oneAtATime(runner!.kind));return;}
@@ -1605,7 +1621,7 @@ export function ChatPane({ onRunner, onRunnerStarted, tagThreads, onTagThread, m
           if (showChangesRef.current) refreshDiff.current();
           // A round the person stopped themselves needs no flag.
           const wants = round.current.stopped ? null : afterRound(round.current.failed, round.current.lastReply);
-          if (wants && !(wants.kind==='done'&&runnerRef.current&&!['completed','ended'].includes(runnerRef.current.phase))) signal.current?.(pane.id, wants.kind, wants.note);
+          if (wants && !(wants.kind==='done'&&((runnerRef.current&&!['completed','ended'].includes(runnerRef.current.phase))||bgCommandsRef.current.length>0))) signal.current?.(pane.id, wants.kind, wants.note);
           round.current = { failed: [], lastReply: null, stopped: false };
           setBusy(turnQueue.active);
           setDrafts({});
@@ -1645,6 +1661,8 @@ export function ChatPane({ onRunner, onRunnerStarted, tagThreads, onTagThread, m
         setHoldBackend(enabled ? backend : null);
         setLegacy(state.legacy);
         setRunner(state.runner ?? null);
+        setBgCommands(state.backgroundCommands ?? []);
+        if (typeof state.hostNow === "number") setBgHostOffset(state.hostNow - Date.now());
         setMountHistory(state.mounts ?? []);
         if (state.cwd && state.cwd !== cwd) folderChanged.current?.(state.cwd);
         closeGitCard();
@@ -1757,7 +1775,7 @@ export function ChatPane({ onRunner, onRunnerStarted, tagThreads, onTagThread, m
   }, [pane.id, profileMode, backend, cwd, attach]);
 
   // Keep the elapsed times moving while anything is running.
-  const running = Object.keys(working).length > 0;
+  const running = Object.keys(working).length > 0 || bgCommands.length > 0;
   useEffect(() => {
     if (!running && !quickSettings) return;
     const timer = setInterval(() => setNow(Date.now()), running ? 1000 : 30_000);
@@ -3656,16 +3674,28 @@ export function ChatPane({ onRunner, onRunnerStarted, tagThreads, onTagThread, m
   const placedSubThreads = useMemo(() => roomReady && subThreads?.length ? placeSubThreads(messagesOf(entries), subThreads) : null, [entries, subThreads, roomReady]);
   const subThreadLinks = (key: string, targets: readonly SubThreadTarget[] | undefined) => targets?.length && onOpenThreadCitation
     ? [<SubThreadLinks key={key} targets={targets} onOpen={(roomId) => onOpenThreadCitation({ roomId, messageRef: null })} />] : [];
-  // The pane head's words (see headLine), and who is replying or stopped on a card, for App.
-  const headBots: BotProgress[] = participants
-    .filter((p) => working[p.id] && !asks[p.id]?.length)
-    .map((p) => ({
-      name: p.display_name,
-      doing: doingNow(working[p.id]),
-      startedAt: working[p.id].startedAt,
-      heardAt: isCommandLine(p.backend) ? heard.current.get(p.id) ?? working[p.id].startedAt : null,
-    }));
-  const status: ThreadStatus = { busy: busy || turnQueue.active, ...threadStatusOf(participants, Object.keys(working), Object.keys(asks).filter((id) => asks[id].length > 0)), text: headLine(participants.length, headBots, now), hasReply: transcriptFacts.hasReply, lastAt: transcriptFacts.lastAt, started };
+  // The pane head's words (see headLine), and who is replying, watching a background command, or stopped on a card, for App.
+  const bgByBot = new Map(bgCommands.map((cmd) => [cmd.bot, cmd]));
+  const headBots: BotProgress[] = [
+    ...participants
+      .filter((p) => working[p.id] && !asks[p.id]?.length)
+      .map((p) => ({
+        name: p.display_name,
+        doing: doingNow(working[p.id]),
+        startedAt: working[p.id].startedAt,
+        heardAt: isCommandLine(p.backend) ? heard.current.get(p.id) ?? working[p.id].startedAt : null,
+      })),
+    ...bgCommands
+      .filter((cmd) => !working[cmd.bot] && !asks[cmd.bot]?.length)
+      .map((cmd) => ({
+        name: agentName(cmd.bot),
+        doing: backgroundCommandLabel(cmd),
+        startedAt: cmd.startedMs - bgHostOffset,
+        heardAt: null,
+        watching: true,
+      })),
+  ];
+  const status: ThreadStatus = { busy: busy || turnQueue.active, ...threadStatusOf(participants, Object.keys(working), Object.keys(asks).filter((id) => asks[id].length > 0), bgCommands.map((cmd) => cmd.bot)), text: headLine(participants.length, headBots, now), hasReply: transcriptFacts.hasReply, lastAt: transcriptFacts.lastAt, started };
   const statusKey = JSON.stringify(status);
   useEffect(() => { if (!profileMode) onStatus?.(pane.id, status); }, [statusKey]);
   // The title bar's + New agent opens the form here.
@@ -3749,6 +3779,9 @@ export function ChatPane({ onRunner, onRunnerStarted, tagThreads, onTagThread, m
     else if (id && !talkOnly && !profileMode) void turnQueue.haltParticipant(id, worker);
     else void turnQueue.halt(id);
     if (warning) notify(`Stopped. ${warning}`, "info");
+  };
+  const stopBackgroundCommand = (bot: string) => {
+    void backend.roomStop(pane.id, bot).catch((error) => notify(String(error), "error"));
   };
   /** The plan a bot shows: its own model's group when the provider reads one
    *  apart (Gemini's Argon), otherwise the account's figure. */
@@ -4471,19 +4504,20 @@ export function ChatPane({ onRunner, onRunnerStarted, tagThreads, onTagThread, m
     const levels = levelsFor(p.id);
     // A copy sits under its original with one ✕: it has no settings of its own to edit or save.
     const copyOf = copyOriginalId(p.id);
+    const watchingBg = !working[p.id] && bgByBot.has(p.id);
     if (!worker && copyOf && participants.some(o => o.id === copyOf)) return <article className="details-bot details-bot-child" key={p.id}>
       <div className="details-bot-row">
-        <Avatar seed={appearance(p.id).seed} color={color(p.id)} levels={levels} refills={refillsFor(p.id)} working={Boolean(working[p.id]) && !asks[p.id]?.length} />
+        <Avatar seed={appearance(p.id).seed} color={color(p.id)} levels={levels} refills={refillsFor(p.id)} working={(Boolean(working[p.id]) || watchingBg) && !asks[p.id]?.length} />
         <div className="details-bot-copy">
           <strong style={{ "--agent-color": color(p.id) } as CSSProperties}>{p.display_name}</strong>
-          <span className="muted">{working[p.id] ? "working" : "idle"} · copy of {agentName(copyOf)}</span>
+          <span className="muted">{working[p.id] ? "working" : watchingBg ? "watching" : "idle"} · copy of {agentName(copyOf)}</span>
         </div>
-        <button className="icon small" disabled={dismissing === p.id || chatReadOnly} aria-label={`Dismiss ${p.display_name}`} title={working[p.id] ? `Stop ${p.display_name} and dismiss it. Its branch and folder stay.` : `Dismiss ${p.display_name}. Its branch and folder stay.`} onClick={() => void dismissCopy(p)}>✕</button>
+        <button className="icon small" disabled={dismissing === p.id || chatReadOnly} aria-label={`Dismiss ${p.display_name}`} title={working[p.id] || watchingBg ? `Stop ${p.display_name} and dismiss it. Its branch and folder stay.` : `Dismiss ${p.display_name}. Its branch and folder stay.`} onClick={() => void dismissCopy(p)}>✕</button>
       </div>
     </article>;
     return <article className="details-bot" key={p.id}>
       <div className="details-bot-row">
-        <Avatar seed={appearance(p.id).seed} color={color(p.id)} levels={levels} refills={refillsFor(p.id)} working={Boolean(working[p.id]) && !asks[p.id]?.length} />
+        <Avatar seed={appearance(p.id).seed} color={color(p.id)} levels={levels} refills={refillsFor(p.id)} working={(Boolean(working[p.id]) || watchingBg) && !asks[p.id]?.length} />
         <div className="details-bot-copy">
           <strong style={{ "--agent-color": color(p.id) } as CSSProperties}>{p.display_name}</strong>
           <span className="muted">{chipDescription(p, ALL_PARTS).replace(" · asks first", "")} · {accessLabel(p.access)}</span>
@@ -4548,8 +4582,10 @@ export function ChatPane({ onRunner, onRunnerStarted, tagThreads, onTagThread, m
         const accessSummary = hasAccess ? ` · Access: ${chipAccess}${pendingSettings[p.id] ? ' · after this reply' : ''}` : '';
         const paused = !!hold || turnQueue.isParticipantHalted(p.id);
         const turn = working[p.id];
-        const phase = paused ? "paused" : turn ? turn.phase : "idle";
-        const stateLabel = `${p.display_name}: ${phase}${isLow(levels.context) ? ", context low" : ""}${isLow(levels.plan) ? ", plan low" : ""}${queueCount ? `, ${queueCount} queued` : ""}${editor === p.id ? ", editing" : ""}${lit.has(p.id) ? ", gets your message" : ""}`;
+        const watchingBg = !turn && bgByBot.has(p.id);
+        const phase = paused ? "paused" : turn ? turn.phase : watchingBg ? "tool" : "idle";
+        const phaseWord = paused ? "paused" : turn ? turn.phase : watchingBg ? "watching" : "idle";
+        const stateLabel = `${p.display_name}: ${phaseWord}${isLow(levels.context) ? ", context low" : ""}${isLow(levels.plan) ? ", plan low" : ""}${queueCount ? `, ${queueCount} queued` : ""}${editor === p.id ? ", editing" : ""}${lit.has(p.id) ? ", gets your message" : ""}`;
         return (
         <span
           className="chip-wrap"
@@ -4567,13 +4603,13 @@ export function ChatPane({ onRunner, onRunnerStarted, tagThreads, onTagThread, m
                   setQuickSettings(quickSettings?.id === p.id ? null : { id: p.id, anchor: event.currentTarget });
                 } else mention(p);
               }} title={`${stateLabel}${accessSummary} · ${chipDescription(p, chipParts)}`}>
-                <Avatar seed={appearance(p.id).seed} color={color(p.id)} size="sm" working={!paused && Boolean(working[p.id]) && !asks[p.id]?.length} levels={levels} refills={refillsFor(p.id)} />
+                <Avatar seed={appearance(p.id).seed} color={color(p.id)} size="sm" working={!paused && (Boolean(working[p.id]) || watchingBg) && !asks[p.id]?.length} levels={levels} refills={refillsFor(p.id)} />
                 <span className={`participant-status ${phase}`} aria-hidden="true" />
                 {(chipParts.style === "stack" || chipParts.style === "tiles") && (isLow(levels.context) || isLow(levels.plan)) && <span className="chip-low" title="Usage running low">low</span>}
                 <span className="chip-copy">
                 <span className="chip-label">{p.display_name}</span>
                 <span className="chip-details">
-                {!paused && (chipParts.style === "ledger" || chipParts.style === "two-line") && <span className="chip-phase">{phase === "idle" ? "Idle" : "Working"}</span>}
+                {!paused && (chipParts.style === "ledger" || chipParts.style === "two-line") && <span className="chip-phase">{phase === "idle" ? "Idle" : watchingBg ? "Watching" : "Working"}</span>}
                 {pendingSettings[p.id] && <span className="settings-pending" role="status" aria-label="Settings pending for next reply" title="Settings apply to the next reply" />}
                 {queueCount > 0 && <span className="chip-meta chip-queued" title="Messages waiting for this agent">{queueCount}<span className="chip-queued-word"> queued</span></span>}
                 {editor === p.id && <span className="editor-badge">editing</span>}
@@ -4680,7 +4716,7 @@ export function ChatPane({ onRunner, onRunnerStarted, tagThreads, onTagThread, m
       {!profileMode && legacy && <div className="legacy-room-marker"><LegacyBadge scope="room" /></div>}
       {!profileMode && !talkOnly && headSlot && createPortal(threadCounts, headSlot)}
 
-      {quickSettings && participants.find(p => p.id === quickSettings.id) && <BotSettings textOnly={talkOnly} talkOnly={talkOnly} disabledReason={chatReadOnly ? "This chat moved to a Work thread." : undefined} accessPending={Boolean(pendingSettings[quickSettings.id])} key={quickSettings.id} roomId={pane.id} config={participants.find(p => p.id === quickSettings.id)!} anchor={quickSettings.anchor} backend={backend} close={closeQuickSettings} resets={resetsFor(configOf(quickSettings.id))} avatar={<Avatar seed={appearance(quickSettings.id).seed} color={color(quickSettings.id)} working={Boolean(working[quickSettings.id]) && !asks[quickSettings.id]?.length} levels={levelsFor(quickSettings.id)} refills={refillsFor(quickSettings.id)} />} meters={(() => { const levels = levelsFor(quickSettings.id); const now = Date.now() / 1000; const row = (name: string, level: number | null, title: string, resetsAt?: number | null, used = false) => { const shown = level === null ? null : used ? 1 - level : level; return <span key={title} className="bot-meter" title={shown === null ? `${title}: Not reported` : resetsAt != null ? `${title} · ${resetTooltip(resetsAt, now)}` : title}>{name}<span className="bot-meter-track" aria-hidden="true">{shown !== null && <span style={{ width: `${percent(shown)}%` }} className={isLow(level!) ? "low" : undefined} />}</span>{shown === null ? "—" : `${percent(shown)}%`}<span className="bot-meter-when">{resetsAt != null && <><span>in <b>{countdown(resetsAt, now)}</b></span><span>· {resetLabel(resetsAt, new Date(now * 1000))}</span></>}</span></span>; }; const windows = liveWindows(planStateOf(configOf(quickSettings.id))?.windows ?? [], now)
+      {quickSettings && participants.find(p => p.id === quickSettings.id) && <BotSettings textOnly={talkOnly} talkOnly={talkOnly} disabledReason={chatReadOnly ? "This chat moved to a Work thread." : undefined} accessPending={Boolean(pendingSettings[quickSettings.id])} key={quickSettings.id} roomId={pane.id} config={participants.find(p => p.id === quickSettings.id)!} anchor={quickSettings.anchor} backend={backend} close={closeQuickSettings} resets={resetsFor(configOf(quickSettings.id))} avatar={<Avatar seed={appearance(quickSettings.id).seed} color={color(quickSettings.id)} working={(Boolean(working[quickSettings.id]) || bgByBot.has(quickSettings.id)) && !asks[quickSettings.id]?.length} levels={levelsFor(quickSettings.id)} refills={refillsFor(quickSettings.id)} />} meters={(() => { const levels = levelsFor(quickSettings.id); const now = Date.now() / 1000; const row = (name: string, level: number | null, title: string, resetsAt?: number | null, used = false) => { const shown = level === null ? null : used ? 1 - level : level; return <span key={title} className="bot-meter" title={shown === null ? `${title}: Not reported` : resetsAt != null ? `${title} · ${resetTooltip(resetsAt, now)}` : title}>{name}<span className="bot-meter-track" aria-hidden="true">{shown !== null && <span style={{ width: `${percent(shown)}%` }} className={isLow(level!) ? "low" : undefined} />}</span>{shown === null ? "—" : `${percent(shown)}%`}<span className="bot-meter-when">{resetsAt != null && <><span>in <b>{countdown(resetsAt, now)}</b></span><span>· {resetLabel(resetsAt, new Date(now * 1000))}</span></>}</span></span>; }; const windows = liveWindows(planStateOf(configOf(quickSettings.id))?.windows ?? [], now)
           .sort((a, b) => (a.window_minutes ?? Infinity) - (b.window_minutes ?? Infinity)); return <span className={windows.length ? "bot-meters bot-meters-rows" : "bot-meters"}>{!makesMedia(configOf(quickSettings.id)) && row("ctx", levels.context, "Context used", null, true)}{windows.length ? windows.map(w => row(w.window_minutes === 10_080 ? "wk" : w.window_minutes === 300 ? "5h" : windowLabel(w), 1 - Math.min(100, w.used_percent) / 100, `${windowLabel(w)} limit left`, w.resets_at)) : moneyRow(configOf(quickSettings.id)) ?? (accountOf(configOf(quickSettings.id)) ? null : row("plan", levels.plan, "Plan left"))}</span>; })()} save={async (config, base) => {
         const saved = await backend.roomUpdateParticipant(pane.id, config, base, cwd);
         // Attach mode never creates the room: a popped view edits only while the owner has it open.
@@ -4948,6 +4984,29 @@ export function ChatPane({ onRunner, onRunnerStarted, tagThreads, onTagThread, m
                   <WorkingReplyActions name={agentName(id)} time={turn && !quiet ? elapsed(now - turn.startedAt) : undefined}
                     title={turn && chargeWarning([id]) ? `Stop ${agentName(id)}. ${chargeWarning([id])}` : undefined}
                     onStop={turn && !controlsBlocked ? () => stopBots(id) : undefined} />
+                </div>
+              </div>
+            </div>
+          );
+        })}
+        {transcriptMounted.current && bgCommands.filter((cmd) => !working[cmd.bot] && !asks[cmd.bot]?.length).map((cmd) => {
+          const config = configOf(cmd.bot);
+          const label = backgroundCommandLabel(cmd);
+          const elapsedMs = Math.max(0, now + bgHostOffset - cmd.startedMs);
+          return (
+            <div key={`bg-${cmd.id}`} className="bot-row">
+              <Avatar seed={appearance(cmd.bot).seed} color={color(cmd.bot)} working levels={levelsFor(cmd.bot)} refills={refillsFor(cmd.bot)} />
+              <div className="bubble bot writing" aria-busy="true" data-activity="working" style={{ "--agent-color": color(cmd.bot) } as CSSProperties}>
+                {speakerLine(cmd.bot, modelSetting(config))}
+                <div className="working-line" role="status">
+                  <span className="working-dots" aria-hidden="true"><i /><i /><i /></span>
+                  <span className="working-status" title={cmd.command}>{label}</span>
+                  <WorkingReplyActions
+                    name={agentName(cmd.bot)}
+                    time={cmd.status === "delivering" ? undefined : elapsed(elapsedMs)}
+                    title={`Stop ${agentName(cmd.bot)}'s background command`}
+                    onStop={ready && !chatReadOnly ? () => stopBackgroundCommand(cmd.bot) : undefined}
+                  />
                 </div>
               </div>
             </div>

@@ -7,7 +7,7 @@
 //! log. A record stays until its result has been delivered, so a daemon
 //! restart can still tell the agent what happened.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -59,6 +59,23 @@ pub struct Finished {
     pub silenced: bool,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum BackgroundCommandStatus {
+    Running,
+    Delivering,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct BackgroundCommandView {
+    pub id: String,
+    pub bot: String,
+    pub command: String,
+    pub started_ms: u64,
+    pub status: BackgroundCommandStatus,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Record {
     pub id: String,
@@ -97,8 +114,40 @@ pub struct CommandWake {
     delivering: Mutex<HashSet<String>>,
 }
 
-fn now_ms() -> u64 {
+pub(crate) fn now_ms() -> u64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0)
+}
+
+fn view_of(record: &Record, running: &HashMap<String, Running>) -> Option<BackgroundCommandView> {
+    if let Some(run) = running.get(&record.id) {
+        if run.stop.load(Ordering::SeqCst) {
+            return None;
+        }
+        return Some(BackgroundCommandView {
+            id: record.id.clone(),
+            bot: record.bot.clone(),
+            command: record.command.clone(),
+            started_ms: record.started_ms,
+            status: BackgroundCommandStatus::Running,
+        });
+    }
+    match &record.finished {
+        Some(finished) if finished.outcome == Outcome::Stopped || finished.silenced => None,
+        Some(_) => Some(BackgroundCommandView {
+            id: record.id.clone(),
+            bot: record.bot.clone(),
+            command: record.command.clone(),
+            started_ms: record.started_ms,
+            status: BackgroundCommandStatus::Delivering,
+        }),
+        None => Some(BackgroundCommandView {
+            id: record.id.clone(),
+            bot: record.bot.clone(),
+            command: record.command.clone(),
+            started_ms: record.started_ms,
+            status: BackgroundCommandStatus::Running,
+        }),
+    }
 }
 
 /// Shell-style display of `argv` for notes and logs.
@@ -220,6 +269,36 @@ impl CommandWake {
         self.records.lock().unwrap().values().any(|r| r.room == room && r.bot == bot)
     }
 
+    /// Active background commands for one thread, oldest first. Cancelled or
+    /// silenced commands are omitted immediately so Stop clears UI state at once.
+    pub fn views_for_room(&self, room: &str) -> Vec<BackgroundCommandView> {
+        let running = self.running.lock().unwrap();
+        let records = self.records.lock().unwrap();
+        let mut views: Vec<BackgroundCommandView> = records
+            .values()
+            .filter(|r| r.room == room)
+            .filter_map(|r| view_of(r, &running))
+            .collect();
+        views.sort_by(|a, b| a.started_ms.cmp(&b.started_ms).then_with(|| a.id.cmp(&b.id)));
+        views
+    }
+
+    /// Every thread's active background commands, keyed by room id.
+    pub fn views_all(&self) -> BTreeMap<String, Vec<BackgroundCommandView>> {
+        let running = self.running.lock().unwrap();
+        let records = self.records.lock().unwrap();
+        let mut by_room: BTreeMap<String, Vec<BackgroundCommandView>> = BTreeMap::new();
+        for record in records.values() {
+            if let Some(view) = view_of(record, &running) {
+                by_room.entry(record.room.clone()).or_default().push(view);
+            }
+        }
+        for views in by_room.values_mut() {
+            views.sort_by(|a, b| a.started_ms.cmp(&b.started_ms).then_with(|| a.id.cmp(&b.id)));
+        }
+        by_room
+    }
+
     /// Only one delivery attempt per result at a time.
     pub fn claim(&self, id: &str) -> Option<Claim<'_>> {
         self.delivering.lock().unwrap().insert(id.to_owned()).then(|| Claim { owner: self, id: id.to_owned() })
@@ -272,8 +351,9 @@ impl CommandWake {
     }
 
     /// The thread is gone: stop its commands and drop every record for it,
-    /// running or finished, so nothing is posted there afterwards.
-    pub fn forget_room(&self, room: &str) {
+    /// running or finished, so nothing is posted there afterwards. Returns how
+    /// many records were dropped.
+    pub fn forget_room(&self, room: &str) -> usize {
         // Both locks at once, in `start`'s order, so a command starting right
         // now is either stopped and dropped here or refused afterwards.
         let running = self.running.lock().unwrap();
@@ -283,6 +363,7 @@ impl CommandWake {
             run.wake.notify_one();
         }
         let ids: Vec<String> = records.values().filter(|r| r.room == room).map(|r| r.id.clone()).collect();
+        let count = ids.len();
         for id in &ids {
             records.remove(id);
         }
@@ -291,6 +372,7 @@ impl CommandWake {
         for id in ids {
             let _ = std::fs::remove_file(self.dir.join(format!("{id}.json")));
         }
+        count
     }
 
     /// Validate and start one command. `done` runs once with the record's id
@@ -566,6 +648,37 @@ mod tests {
         assert_eq!(reloaded.pending().len(), 1, "the lost result is kept until delivered");
         reloaded.forget_room("r");
         assert!(CommandWake::load(&data).pending().is_empty());
+        let _ = std::fs::remove_dir_all(data);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn views_track_running_delivering_and_immediate_cancel() {
+        let data = temp();
+        let wake = Arc::new(CommandWake::load(&data));
+        let (record, done) = run(&wake, "r1", sh("echo hi"), vec![]).await;
+        assert_eq!(done.await.unwrap(), record.id);
+        let delivering = wake.views_for_room("r1");
+        assert_eq!(delivering.len(), 1);
+        assert_eq!(delivering[0].id, record.id);
+        assert_eq!(delivering[0].bot, "jig");
+        assert_eq!(delivering[0].status, BackgroundCommandStatus::Delivering);
+        assert_eq!(wake.views_all().get("r1"), Some(&delivering));
+        wake.delivered(&record.id);
+        assert!(wake.views_for_room("r1").is_empty());
+        assert!(wake.views_all().is_empty());
+
+        let (long, done) = run(&wake, "r2", sh("sleep 30"), vec![]).await;
+        let running = wake.views_for_room("r2");
+        assert_eq!(running.len(), 1);
+        assert_eq!(running[0].id, long.id);
+        assert_eq!(running[0].status, BackgroundCommandStatus::Running);
+        assert_eq!(wake.cancel("r2", Some("jig")), 1);
+        // Cancelled commands disappear immediately, even before the child exits.
+        assert!(wake.views_for_room("r2").is_empty());
+        assert!(wake.views_all().is_empty());
+        tokio::time::timeout(Duration::from_secs(10), done).await.unwrap().unwrap();
+        assert!(wake.views_for_room("r2").is_empty());
         let _ = std::fs::remove_dir_all(data);
     }
 }

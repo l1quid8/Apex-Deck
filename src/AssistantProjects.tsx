@@ -133,6 +133,8 @@ export function AssistantProjects({lane,backend,projects,availableProjects=proje
     return projectTasks(snapshot,scope.owner,project,{hostId:record.hostId,assistantId:record.id});
   };
   const allTasks=projects.flatMap(item=>tasksFor(item.project)).filter(task=>task.resultData?.deletedAtMs == null);
+  const watchChecking=Object.values(watches).some(monitor=>Boolean(monitor&&!monitor.checksOff&&!monitor.paused&&monitor.activeCheck));
+  useEffect(()=>{if(!watchChecking)return;const timer=setInterval(()=>{void refreshWatches();},15000);return()=>clearInterval(timer);},[watchChecking,ownerKey,backend,lane.offline]);
   const task=!accessOnly&&selected?tasksFor(selected.project).find(item=>item.id===selected.taskId):undefined;
   const responseKey=task?JSON.stringify([task.owner,task.id,task.revision]):'';
   const responseText=taskResponse.key===responseKey?taskResponse.text:'';
@@ -246,7 +248,7 @@ export function AssistantProjects({lane,backend,projects,availableProjects=proje
   const startupReason=startupWorkerReasons.length?startupWorkerReasons.join(' '):(task?.workers??[]).reduce((reason,id)=>reason.replaceAll(`${id}: `,`${workerName(id)}: `),startup?.message??'The owning machine could not start the selected worker.');
   function openTask(project:ProjectRef, task:AssistantTask) {setRevisedWorker('');onDetailChange?.(true);setReviewChangesRevision(null);setReviewChecksRevision(null);setSelected({project,taskId:task.id});setReviewRevision(null);setReviewChecks([]);setReviewOpen(false);setReviewed(false);setExcerpt(task.result??'');setPromotion(false);setNotice('');promotionId.current=id();}
   const taskRow=(project:ProjectRef,item:AssistantTask)=><button className="assistant-project-task" key={item.id} onClick={()=>openTask(project,item)}><span><strong>{item.brief}</strong><small>{lane.name} → {item.workers.map(workerName).join(', ')||'Worker not selected'}</small></span><span className="assistant-project-status">{taskDisplayStatus(item)}</span></button>;
-  const watchLine=(item:AssistantProjectItem)=>{const key=projectIdentityKey(item.project);if(!(key in watches))return null;const monitor=watches[key];if(!monitor||monitor.checksOff)return 'Not watching';return `${monitor.paused?'Paused':'Watching'} · ${profiles.find(profile=>profile.id===monitor.profileId)?.display_name??'Saved profile'}`;};
+  const watchLine=(item:AssistantProjectItem)=>{const key=projectIdentityKey(item.project);if(!(key in watches))return null;const monitor=watches[key];if(!monitor||monitor.checksOff)return 'Not watching';const state=monitor.paused?'Paused':monitor.activeCheck?'Checking…':'Watching';return `${state} · ${profiles.find(profile=>profile.id===monitor.profileId)?.display_name??'Saved profile'}`;};
   const revisedSavedWorkers=(selected?snapshots[projectIdentityKey(selected.project)]?.routingThreads??[]:[]).flatMap(thread=>thread.workers.filter(profile=>!profile.media).map(profile=>({key:JSON.stringify([thread.id,profile.id]),threadId:thread.id,profile})));
   const revisedChoices=onCreateWorkerThread?profiles.filter(profile=>!profile.media).map(profile=>({key:profile.id,threadId:revisedSavedWorkers.find(saved=>sameWorkerConfiguration(saved.profile,profile))?.threadId??'',profile})):revisedSavedWorkers;
   async function checkRevisedStartup() {

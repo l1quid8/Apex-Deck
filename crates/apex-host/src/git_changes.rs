@@ -27,6 +27,8 @@ pub struct State {
     pub origin_repo: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub workflow_error: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pr_watch: Option<crate::pr_watch::PrWatchSummary>,
 }
 #[derive(schemars::JsonSchema, Clone, Debug, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -338,6 +340,7 @@ pub fn status(project_data: &Path, cwd: &Path) -> Result<State, String> {
         clean,
         workflow: None,
         workflow_error: None,
+        pr_watch: None,
         origin_repo: git(project_data,&root,None,&["remote","get-url","--push","origin"]).ok().and_then(|url|crate::thread_git::repository(url.trim()).ok()),
     })
 }

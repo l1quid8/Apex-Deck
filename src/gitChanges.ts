@@ -8,8 +8,27 @@ export interface ThreadWorkflow {
   /** The reply whose receipt Deck accepted for this commit. */
   receipt_seq?: number | null;
 }
+export type PrWatchState = 'watching' | 'passed' | 'failed' | 'conflict' | 'gave_up';
+export interface PrWatchSummary {
+  pr: number;
+  state: PrWatchState;
+  wakesUsed: number;
+  maxWakes: number;
+  detail?: string | null;
+}
+export function prWatchStatus(watch: PrWatchSummary): string {
+  const wakes = watch.wakesUsed > 0 ? ` · ${watch.wakesUsed}/${watch.maxWakes} wakes used` : '';
+  switch (watch.state) {
+    case 'passed': return `Watching PR #${watch.pr} · Checks passed${wakes}`;
+    case 'failed': return `Watching PR #${watch.pr} · Check failed${watch.detail ? ` (${watch.detail})` : ''}${wakes}`;
+    case 'conflict': return `Watching PR #${watch.pr} · Conflicts with main${wakes}`;
+    case 'gave_up': return `PR #${watch.pr} · Auto-fix paused (${watch.wakesUsed}/${watch.maxWakes} wakes used)`;
+    default: return `Watching PR #${watch.pr}${wakes}`;
+  }
+}
 export interface GitState {
   workflowError?: string | null; originRepo?: string | null; workflow?: ThreadWorkflow;
+  prWatch?: PrWatchSummary | null;
   root: string; head: string; tree: string; branch: string | null; target: string | null; targetHead: string | null;
   ahead: number; behind: number; files: GitFile[]; checksPassed: boolean; clean: boolean;
 }

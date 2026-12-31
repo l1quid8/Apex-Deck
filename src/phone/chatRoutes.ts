@@ -4,6 +4,7 @@
 
 import type { ChatCatalog, ChatEntry, ChatProfile } from "../chatCatalog.ts";
 import { chatDeliveryStatus, type CachedChat, type ChatDeliveryState, type ChatDeliveryStatus, type ChatOutboxMessage } from "../chatDelivery.ts";
+import { hostOfRoomKey, hostRoomKey } from "../composerStatus.ts";
 
 /** The delivery id for a chat the phone hasn't kept yet. Machine and room together, so two machines
  *  that both have a room called `shared` never share one outbox. */
@@ -148,7 +149,10 @@ export function startingBots(list: readonly ChatProfile[], saved: readonly strin
 
 /** The key a thread's live state (working bots, queued rows, approvals) is kept under on the phone:
  *  the machine and the room, since two machines can each have a room with the same id. */
-export const machineThreadKey = (hostId: string, id: string): string => JSON.stringify([hostId, id]);
+export const machineThreadKey = hostRoomKey;
+
+/** The machine id encoded in a `machineThreadKey`, or `null` if malformed. */
+export const machineThreadHost = hostOfRoomKey;
 
 /** The key a thread's on-phone state (draft, quotes, TL;DR, working bots) is kept under. A thread belongs to
  *  its machine, and two machines can each have a room with the same id, so every thread's key names both: a
