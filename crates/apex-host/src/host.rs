@@ -13626,6 +13626,7 @@ pub(crate) fn names_of(
 #[cfg(test)]
 mod host_tests {
     use super::*;
+    use crate::thread_git::COMPUTER;
     use apex_core::Participant;
 
     #[test]
@@ -19078,7 +19079,7 @@ done
         t.runtime
             .block_on(t.host.advance_thread_merge("r".into(), job.clone()));
         let at = job.result_oid.clone().unwrap()[..8].to_owned();
-        t.until(|| t.notes() == vec![format!("**PR #42 is merged.**\n\nThe project folder on your Mac is up to date. It's ready for you to test.\n\nMerge commit {at}")]);
+        t.until(|| t.notes() == vec![format!("**PR #42 is merged.**\n\nThe project folder on your {COMPUTER} is up to date. It's ready for you to test.\n\nMerge commit {at}")]);
         assert_eq!(
             git(t.repo.root(), &["rev-parse", "HEAD"]),
             job.result_oid.clone().unwrap(),
@@ -19125,7 +19126,7 @@ done
             .display()
             .to_string();
         let at = job.result_oid.clone().unwrap()[..8].to_owned();
-        t.until(|| t.notes() == vec![format!("**PR #42 is merged.**\n\nI didn't update the project folder on your Mac: its main has commits that aren't on GitHub. Your files there are as you left them.\n\nI kept the task folder {shown}: it has changes the pull request doesn't contain.\n\nMerge commit {at}")]);
+        t.until(|| t.notes() == vec![format!("**PR #42 is merged.**\n\nI didn't update the project folder on your {COMPUTER}: its main has commits that aren't on GitHub. Your files there are as you left them.\n\nI kept the task folder {shown}: it has changes the pull request doesn't contain.\n\nMerge commit {at}")]);
         assert!(Path::new(&job.root).is_dir());
         assert_eq!(
             t.workflow().unwrap().phase,
@@ -19158,7 +19159,7 @@ done
             .display()
             .to_string();
         let at = job.result_oid.clone().unwrap()[..8].to_owned();
-        t.until(|| t.notes() == vec![format!("**PR #42 is merged.**\n\nThe project folder on your Mac is up to date. It's ready for you to test.\n\nI kept the task folder {shown}: its agent was still working in it.\n\nMerge commit {at}")]);
+        t.until(|| t.notes() == vec![format!("**PR #42 is merged.**\n\nThe project folder on your {COMPUTER} is up to date. It's ready for you to test.\n\nI kept the task folder {shown}: its agent was still working in it.\n\nMerge commit {at}")]);
         assert!(
             Path::new(&job.root).is_dir(),
             "never deleted under a running turn"
@@ -19254,7 +19255,7 @@ done
         // worker finishes saving the note. Poll the durable transcript (not a
         // reopened room) for the same exact note, as the other merge tests do.
         let deck = apex_core::Speaker::Bot(ParticipantId::new("deck"));
-        let expected = format!("**PR #42 is merged.**\n\nThe project folder on your Mac is up to date. It's ready for you to test.\n\nMerge commit {at}");
+        let expected = format!("**PR #42 is merged.**\n\nThe project folder on your {COMPUTER} is up to date. It's ready for you to test.\n\nMerge commit {at}");
         t.until(|| {
             let saved = t.host.store.room("r").unwrap().unwrap();
             saved.snapshot.transcript.iter().any(|m| m.speaker == deck && m.text == expected)

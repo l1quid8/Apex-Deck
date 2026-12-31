@@ -567,7 +567,7 @@ impl ThreadGit {
                     .any(|f| f == "branch refs/heads/main")
                     .then(|| PathBuf::from(path))
             })
-            .ok_or("main isn't checked out on this Mac")?;
+            .ok_or_else(|| format!("main isn't checked out on this {}", super::COMPUTER))?;
         if main == root && !w.adopted {
             return Err("the task folder itself is on main".into());
         }

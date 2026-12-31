@@ -4051,9 +4051,27 @@ mod tests {
     fn linux_local_cli_admission_saves_real_changes_only_after_the_probe() {
         use crate::assistant_tasks::{HumanRequest, TaskMode, TaskOwner};
         use apex_adapters::linux_jail::{self, JailState};
-        let _lock = linux_jail::TEST_LOCK
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
+        // Project commands in other tests can publish a real probe verdict
+        // while this test is simulating an unfinished startup check.
+        const CHILD: &str = "APEX_TEST_LINUX_CLI_ADMISSION_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "command::tests::linux_local_cli_admission_saves_real_changes_only_after_the_probe",
+                    "--nocapture",
+                ])
+                .env(CHILD, "1")
+                .output()
+                .unwrap();
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            assert!(
+                output.status.success() && stdout.contains("1 passed"),
+                "{stdout}\n{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return;
+        }
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .enable_all()
             .build()
