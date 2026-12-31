@@ -5,12 +5,20 @@ use std::sync::{Arc, Mutex};
 struct Bot {
     config: ParticipantConfig,
     requests: Mutex<Vec<TurnRequest>>,
+    first_checklist: Vec<TodoItem>,
 }
 impl Bot {
     fn new() -> Arc<Self> {
+        Self::with_checklist(vec![TodoItem {
+            text: "Distinctive original wording".into(),
+            status: TodoStatus::InProgress,
+        }])
+    }
+    fn with_checklist(first_checklist: Vec<TodoItem>) -> Arc<Self> {
         Arc::new(Self {
             config: ScriptedParticipant::new("bot", &[]).config().clone(),
             requests: Mutex::new(vec![]),
+            first_checklist,
         })
     }
 }
@@ -30,14 +38,74 @@ impl Participant for Bot {
         let mut requests = self.requests.lock().unwrap();
         requests.push(request);
         if requests.len() == 1 {
-            sink(Progress::Todo(&[TodoItem {
-                text: "Distinctive original wording".into(),
-                status: TodoStatus::InProgress,
-            }]));
+            sink(Progress::Todo(&self.first_checklist));
         }
         Ok(Reply::text("Ready"))
     }
 }
+
+#[test]
+fn finished_checklist_stays_in_history_but_out_of_new_requests() {
+    futures::executor::block_on(async {
+        let items: Vec<_> = (1..=41)
+            .map(|n| TodoItem {
+                text: format!("Previous project step {n}"),
+                status: TodoStatus::Completed,
+            })
+            .collect();
+        let bot = Bot::with_checklist(items.clone());
+        let mut room = Room::new(vec![bot.clone()], RoomOptions::default());
+        room.post_human("finish the project", &|_| {}).await;
+        room.post_human("start another project", &|_| {}).await;
+        let saved = room.snapshot();
+        assert_eq!(saved.checklists[&bot.config.id].items, items);
+        let runtime = ConcurrentRoom::new(Room::restore(vec![bot.clone()], saved));
+        let batch = runtime.begin_post("new work", None, &|_| {}).await.unwrap();
+        runtime.run(batch, &|_| {}).await;
+        let requests = bot.requests.lock().unwrap();
+        assert_eq!(requests.len(), 3);
+        for request in &requests[1..] {
+            assert!(!request.system.contains("Previous project step"));
+        }
+    });
+}
+
+#[test]
+fn only_lists_with_open_steps_get_continuation_guidance() {
+    futures::executor::block_on(async {
+        for (status, open) in [
+            (TodoStatus::Pending, true),
+            (TodoStatus::InProgress, true),
+            (TodoStatus::Cancelled, false),
+            (TodoStatus::Failed, false),
+        ] {
+            let items = vec![
+                TodoItem {
+                    text: "Inspect".into(),
+                    status: TodoStatus::Completed,
+                },
+                TodoItem {
+                    text: "Verify the previous project".into(),
+                    status,
+                },
+            ];
+            let bot = Bot::with_checklist(items.clone());
+            let mut room = Room::new(vec![bot.clone()], RoomOptions::default());
+            room.post_human("start", &|_| {}).await;
+            room.post_human("follow up", &|_| {}).await;
+            let requests = bot.requests.lock().unwrap();
+            let system = &requests[1].system;
+            if open {
+                assert!(system.contains(&serde_json::to_string(&items).unwrap()));
+                assert!(system.contains("same task"));
+                assert!(system.contains("fresh checklist"));
+            } else {
+                assert!(!system.contains("Verify the previous project"));
+            }
+        }
+    });
+}
+
 #[test]
 fn checklist_context_survives_turns_and_restart_but_clear_removes_it() {
     futures::executor::block_on(async {
