@@ -131,7 +131,7 @@ export function sshControlLink({ openSsh, handlers, current, ...deps }) {
       if (!session?.connected) {
         if (cmd === 'search' || cmd === 'search_cancel') throw new Error('Reopen search on this machine.');
         const interactive = actions.has(cmd);
-        if (interactive && opening) {
+        while (interactive && opening) {
           if (interactiveSetup) throw new Error('Control setup is in progress. Wait for it to finish before starting another action.');
           // A background read may have discovered that enrollment is needed.
           await opening.catch(() => {});

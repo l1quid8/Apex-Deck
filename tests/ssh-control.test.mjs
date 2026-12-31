@@ -190,3 +190,15 @@ test('a Git click cannot enroll for a different command, a revoked Mac or after 
     assert.deepEqual(f.writes, []);
   }
 });
+
+test('two actions waiting on a background read cannot share the first click', async () => {
+  const f = fixture({ late: true, confirm: () => false });
+  const [read, gitReply, other] = await Promise.all([
+    f.send('project_triage_queue', 2), f.send(git, 42, true), f.send('room_fork', 43),
+  ]);
+  assert.match(read.err, /enable Control/);
+  assert.equal(gitReply.ok, 'accepted');
+  assert.match(other.err, /in progress/);
+  assert.deepEqual(f.writes, [{ cmd: git, args }]);
+  assert.equal(f.prompts, 0);
+});
