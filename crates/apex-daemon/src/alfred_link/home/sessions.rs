@@ -157,15 +157,28 @@ impl<F: FnMut(&mut Journal) -> Result<(), String>> Joined<'_, F> {
             roots: self.roots,
         };
         let mut service = service::Home::open(chat, self.assistant, endpoint.secret_key(), first)?;
-        let (publish, sessions) = watch::channel(Vec::new());
+        let (queues, queue_feed) = watch::channel(Vec::new());
+        let (workers, worker_feed) = watch::channel(Vec::new());
+        let (readers, reader_feed) = watch::channel(Vec::new());
+        let sessions = service::Sessions {
+            queues: queue_feed,
+            workers: Some(worker_feed),
+            readers: Some(reader_feed),
+        };
+        let publish = [
+            (service::ALPN, queues),
+            (status::ALPN, workers),
+            (reads::ALPN, readers),
+        ];
         let mut links = Links::default();
         let lease = updates.clone();
-        let live = |links: &[Connection]| {
-            membership.synchronized(links)
-                && lease.has_changed().is_ok()
-                && self.check(&endpoint).is_ok()
+        let live = || {
+            lease.has_changed().map_err(|_| ENDED)?;
+            self.check(&endpoint)
         };
-        let mut runner = Box::pin(service.run_with(sessions, provider, report, live));
+        let mut runner = Box::pin(service.run_with(sessions, provider, report, live, |links| {
+            membership.synchronized(links)
+        }));
         let result = tokio::select! {
             biased;
             ended = self.listen(&endpoint, &membership, &mut registration, &mut links,
@@ -190,7 +203,7 @@ impl<F: FnMut(&mut Journal) -> Result<(), String>> Joined<'_, F> {
         links: &mut Links,
         revoked: &mut broadcast::Receiver<String>,
         updates: &mut watch::Receiver<()>,
-        publish: &watch::Sender<Vec<Connection>>,
+        publish: &[(&[u8], watch::Sender<Vec<Connection>>)],
     ) -> Result<(), String> {
         let phone = self.roots.phone_endpoint;
         let phone_id = phone.iter().map(|b| format!("{b:02x}")).collect::<String>();
@@ -208,17 +221,17 @@ impl<F: FnMut(&mut Journal) -> Result<(), String>> Joined<'_, F> {
                 },
                 changed = updates.changed() => {
                     if changed.is_err() { return Ok(()); }
-                    true
+                    Some(service::ALPN)
                 },
-                _ = audit.tick() => false,
+                _ = audit.tick() => None,
                 Some(change) = changes.next(), if !changes.is_empty() => {
                     self.check(endpoint)?;
                     self.apply_change(change, folder)?;
-                    false
+                    None
                 },
                 Some(event) = links.events.next(), if !links.events.is_empty() => {
-                    if !links.handle(event) { continue; }
-                    true
+                    let Some(protocol) = links.handle(event) else { continue; };
+                    Some(protocol)
                 },
                 incoming = registration.pending.recv() => {
                     let link = incoming.ok_or(ENDED)?;
@@ -235,18 +248,37 @@ impl<F: FnMut(&mut Journal) -> Result<(), String>> Joined<'_, F> {
                         link.close(close::NOT_PAIRED.into(), b"");
                         continue;
                     }
+                    let protocol = protocol(&link);
                     links.insert(link);
-                    true
+                    Some(protocol)
                 },
             };
             self.check(endpoint)?;
             if self.membership(folder)? != *membership {
                 return Err(ENDED.into());
             }
-            if wake {
-                publish.send_replace(links.active.clone());
+            if let Some(protocol) = wake {
+                if let Some((_, sender)) = publish.iter().find(|(p, _)| *p == protocol) {
+                    sender.send_replace(
+                        links
+                            .active
+                            .iter()
+                            .filter(|l| l.alpn() == protocol)
+                            .cloned()
+                            .collect(),
+                    );
+                }
             }
         }
+    }
+}
+
+// Called only for links admitted by Membership::allows.
+fn protocol(link: &Connection) -> &'static [u8] {
+    match link.alpn() {
+        status::ALPN => status::ALPN,
+        reads::ALPN => reads::ALPN,
+        _ => service::ALPN,
     }
 }
 
@@ -287,16 +319,15 @@ impl Links {
         self.active.push(link);
     }
 
-    fn handle(&mut self, (id, wake): (usize, bool)) -> bool {
-        let Some(index) = self.active.iter().position(|link| link.stable_id() == id) else {
-            return false;
-        };
+    fn handle(&mut self, (id, wake): (usize, bool)) -> Option<&'static [u8]> {
+        let index = self.active.iter().position(|link| link.stable_id() == id)?;
+        let protocol = protocol(&self.active[index]);
         if wake && self.active[index].close_reason().is_none() {
             self.watch(self.active[index].clone());
         } else {
             self.active.remove(index).close(close::BYE.into(), b"");
         }
-        true
+        Some(protocol)
     }
 }
 

@@ -121,9 +121,43 @@ struct Ready {
     version: watch::Receiver<Vec<Connection>>,
 }
 
+type Feed = watch::Receiver<Vec<Connection>>;
+
+/// Only a source queue or policy change invalidates a completed pull.
+/// A native listener can refresh the other two protocols independently.
+pub(in crate::alfred_link) struct Sessions {
+    pub queues: Feed,
+    pub workers: Option<Feed>,
+    pub readers: Option<Feed>,
+}
+
+impl From<Feed> for Sessions {
+    fn from(queues: Feed) -> Self {
+        Self {
+            queues,
+            workers: None,
+            readers: None,
+        }
+    }
+}
+
+async fn refresh(feed: &mut Option<Feed>) -> Result<(), watch::error::RecvError> {
+    match feed {
+        Some(feed) => feed.changed().await,
+        None => std::future::pending().await,
+    }
+}
+
 impl Ready {
     fn current(&self) -> bool {
         !self.version.has_changed().unwrap_or(true)
+    }
+
+    fn latest(&self, feed: &mut Option<Feed>) -> Vec<Connection> {
+        match feed {
+            Some(feed) => feed.borrow_and_update().clone(),
+            None => self.links.clone(),
+        }
     }
 }
 
@@ -183,8 +217,14 @@ impl<'a, F: FnMut(&mut Journal) -> Result<(), String>> Home<'a, F> {
         sessions: watch::Receiver<Vec<Connection>>,
         report: impl Fn(Event),
     ) -> Result<(), String> {
-        self.run_with(sessions, ReplyProvider::Direct, report, |_| true)
-            .await
+        self.run_with(
+            sessions.into(),
+            ReplyProvider::Direct,
+            report,
+            || Ok(()),
+            |_| true,
+        )
+        .await
     }
 
     #[cfg(test)]
@@ -194,17 +234,29 @@ impl<'a, F: FnMut(&mut Journal) -> Result<(), String>> Home<'a, F> {
         tools: &apex_host::personal_worker::WorkerTools,
         report: impl Fn(Event),
     ) -> Result<(), String> {
-        self.run_with(sessions, ReplyProvider::fixture(tools), report, |_| true)
-            .await
+        self.run_with(
+            sessions.into(),
+            ReplyProvider::fixture(tools),
+            report,
+            || Ok(()),
+            |_| true,
+        )
+        .await
     }
 
     pub(in crate::alfred_link) async fn run_with(
         &mut self,
-        mut sessions: watch::Receiver<Vec<Connection>>,
+        feeds: Sessions,
         provider: ReplyProvider,
         report: impl Fn(Event),
-        live: impl Fn(&[Connection]) -> bool,
+        live: impl Fn() -> Result<(), String>,
+        synchronized: impl Fn(&[Connection]) -> bool,
     ) -> Result<(), String> {
+        let Sessions {
+            queues: mut sessions,
+            mut workers,
+            mut readers,
+        } = feeds;
         let owner = &self.owner;
         let id = self.id;
         let key = self.key;
@@ -221,9 +273,10 @@ impl<'a, F: FnMut(&mut Journal) -> Result<(), String>> Home<'a, F> {
         // A later wake invalidates admission immediately, even if a slow
         // peer is still completing its previous exchange.
         let mut stop = sessions.clone();
-        {
+        let result = {
             let ingress = async {
                 loop {
+                    live()?;
                     let links = sessions.borrow_and_update().clone();
                     let admit = match pull(owner, id, key, &links).await {
                         Ok(count) => {
@@ -235,8 +288,11 @@ impl<'a, F: FnMut(&mut Journal) -> Result<(), String>> Home<'a, F> {
                             false
                         }
                     };
+                    // Loss of the local grant stops all services. Missing
+                    // queues only block the release of model context.
+                    live()?;
                     if !sessions.has_changed().unwrap_or(true) {
-                        let admit = admit && live(&links);
+                        let admit = admit && synchronized(&links);
                         received.send_replace(Some(Ready {
                             links,
                             admit,
@@ -247,25 +303,29 @@ impl<'a, F: FnMut(&mut Journal) -> Result<(), String>> Home<'a, F> {
                         dirty.send_replace(());
                     }
                     if sessions.changed().await.is_err() {
-                        return;
+                        return Ok(());
                     }
                 }
             };
             let routing = async {
                 loop {
                     tokio::select! {
-                        result = incoming.changed() => if result.is_err() { return; },
+                        result = incoming.changed() => if result.is_err() { return Ok(()); },
+                        result = refresh(&mut workers) => if result.is_err() { return Ok(()); },
                         _ = stopped.notified() => (),
                     }
                     let Some(ready) = incoming.borrow_and_update().clone() else {
                         continue;
                     };
                     while ready.current() {
+                        live()?;
                         let Ok(_maintenance) = owner.home.maintenance.enter() else {
                             report(Event::RoutingFailed);
                             break;
                         };
-                        let result = queue.run_ready(id, &ready.links).await;
+                        let links = ready.latest(&mut workers);
+                        let result = queue.run_ready(id, &links).await;
+                        live()?;
                         let more = matches!(result, Ok(status::Progress::Yielded));
                         report(result.map(Event::Routing).unwrap_or(Event::RoutingFailed));
                         // A partial pass can already have committed answers.
@@ -289,13 +349,18 @@ impl<'a, F: FnMut(&mut Journal) -> Result<(), String>> Home<'a, F> {
                             if !ready.current() {
                                 break;
                             }
-                            let synchronized = || {
-                                settled
-                                    .borrow()
-                                    .as_ref()
-                                    .is_some_and(|r| r.admit && r.current() && live(&r.links))
+                            live()?;
+                            let may_reply = || {
+                                settled.borrow().as_ref().is_some_and(|r| {
+                                    r.admit
+                                        && r.current()
+                                        && synchronized(&r.links)
+                                        && live().is_ok()
+                                })
                             };
-                            match owner.advance(id, &provider, synchronized).await {
+                            let step = owner.advance(id, &provider, may_reply).await;
+                            live()?;
+                            match step {
                                 Ok(ReplyStep::Published(_)) => report(Event::Answered),
                                 Ok(ReplyStep::Unconfirmed) => report(Event::Unconfirmed),
                                 Ok(ReplyStep::ProviderFailed) => {
@@ -316,27 +381,37 @@ impl<'a, F: FnMut(&mut Journal) -> Result<(), String>> Home<'a, F> {
                         }
                     }
                 }
+                Ok(())
             };
             // One publisher per home. A slow model must never delay the
             // initial catch-up or a durable result from another computer.
             let delivery = async {
-                while updates.changed().await.is_ok() {
+                loop {
+                    tokio::select! {
+                        result = updates.changed() => if result.is_err() { return Ok(()); },
+                        result = refresh(&mut readers) => if result.is_err() { return Ok(()); },
+                    }
+                    updates.borrow_and_update();
                     let ready = settled.borrow().clone();
                     if let Some(ready) = ready.filter(Ready::current) {
-                        publish(owner, id, &ready.links, &report).await;
+                        live()?;
+                        let links = ready.latest(&mut readers);
+                        publish(owner, id, &links, &report).await;
+                        live()?;
                     }
                 }
             };
             tokio::select! {
                 biased;
-                _ = async { while stop.changed().await.is_ok() {} } => (),
-                _ = ingress => (),
-                _ = routing => (),
-                _ = answering => (),
-                _ = delivery => (),
+                _ = async { while stop.changed().await.is_ok() {} } => Ok(()),
+                result = ingress => result,
+                result = routing => result,
+                result = answering => result,
+                result = delivery => result,
             }
-        }
-        owner.recover_interrupted(id)
+        };
+        owner.recover_interrupted(id)?;
+        result
     }
 }
 

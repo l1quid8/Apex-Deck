@@ -30,9 +30,11 @@ const QUESTION: &str = "Which color?";
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum End {
     Stop,
+    Reconnect,
     Revoke,
     Removed,
     ChangedTrust,
+    TrustAfterPull,
     Budget,
     BudgetAfterPull,
 }
@@ -40,6 +42,22 @@ enum End {
 #[tokio::test]
 async fn adopted_home_accepts_only_joined_peers_and_routes_wakes_without_a_second_accept_loop() {
     timeout(WAIT * 6, trial(End::Stop)).await.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn reconnecting_a_reader_and_worker_preserves_the_paid_reply_with_an_idle_queue() {
+    timeout(WAIT * 6, trial(End::Reconnect))
+        .await
+        .unwrap()
+        .unwrap();
+}
+
+#[tokio::test]
+async fn losing_trust_at_the_queue_receipt_stops_delivery_and_routing_before_the_next_audit() {
+    timeout(WAIT * 6, trial(End::TrustAfterPull))
+        .await
+        .unwrap()
+        .unwrap();
 }
 
 #[tokio::test]
@@ -245,18 +263,26 @@ async fn trial(end: End) -> Result<(), String> {
 
     let calls = Arc::new(AtomicUsize::new(0));
     let started = Arc::new(Notify::new());
+    let release = Arc::new(Notify::new());
     let tools = WorkerTools {
         reason: Arc::new({
             let calls = calls.clone();
             let started = started.clone();
+            let release = release.clone();
             move |_, request, _| {
-                assert!(!matches!(end, End::Budget | End::BudgetAfterPull));
+                assert!(!matches!(
+                    end,
+                    End::Budget | End::BudgetAfterPull | End::TrustAfterPull
+                ));
                 assert_eq!(calls.fetch_add(1, Ordering::SeqCst), 0);
                 assert!(request.system.contains(MEMORY));
                 assert_eq!(request.turns[0].content, QUESTION);
                 started.notify_one();
+                let release = release.clone();
                 Box::pin(async move {
-                    if end != End::Stop {
+                    if end == End::Reconnect {
+                        release.notified().await;
+                    } else if end != End::Stop {
                         std::future::pending::<()>().await;
                     }
                     Ok(ReasonOut {
@@ -285,6 +311,9 @@ async fn trial(end: End) -> Result<(), String> {
                 |e| {
                     if end == End::BudgetAfterPull && e == service::Event::Received(1) {
                         zero_budget().unwrap();
+                    }
+                    if end == End::TrustAfterPull && e == service::Event::Received(1) {
+                        trust("changed-at-receipt").unwrap();
                     }
                     let _ = tx.send(e);
                 },
@@ -315,8 +344,19 @@ async fn trial(end: End) -> Result<(), String> {
         if let Some(stale) = stale {
             stale.closed().await;
         }
+        let pause = Notify::new();
+        let paused = Notify::new();
         let drive = async {
-            if matches!(end, End::Budget | End::BudgetAfterPull) {
+            if end == End::TrustAfterPull {
+                while events.recv().await.unwrap() != service::Event::Received(1) {}
+                stopped.changed().await.unwrap();
+                assert_eq!(
+                    events.try_recv().ok(),
+                    None,
+                    "work continued after trust failed"
+                );
+                return Ok(());
+            } else if matches!(end, End::Budget | End::BudgetAfterPull) {
                 let expected = if end == End::Budget {
                     service::Event::TransferFailed
                 } else {
@@ -328,6 +368,36 @@ async fn trial(end: End) -> Result<(), String> {
                 started.notified().await;
             }
             match end {
+                End::TrustAfterPull => unreachable!(),
+                End::Reconnect => {
+                    // Leave the authenticated queue up, but do not answer any
+                    // extra pull. Replacing a display or status link cannot
+                    // indicate a pending memory withdrawal.
+                    pause.notify_one();
+                    paused.notified().await;
+                    let replacement = connect(&mobile, reads::ALPN).await;
+                    screen.closed().await;
+                    let worker = connect(&pc, status::ALPN).await;
+                    work.closed().await;
+                    release.notify_one();
+                    loop {
+                        match events.recv().await.unwrap() {
+                            service::Event::Answered => break,
+                            service::Event::Unconfirmed => panic!("lost a paid reply on reconnect"),
+                            _ => (),
+                        }
+                    }
+                    let mut displayed = false;
+                    while !displayed {
+                        reader.receive_catchup(replacement.clone(), &target, |rows| {
+                            assert!(matches!(&rows[1], History::Quote { text, .. } if text == ANSWER));
+                            displayed = true;
+                            Ok(())
+                        }).await?;
+                    }
+                    drop(control);
+                    tokio::join!(replacement.closed(), worker.closed());
+                }
                 End::Stop => {
                     let rows: Vec<History> = seen.recv().await.unwrap();
                     assert!(matches!(&rows[1], History::Quote { text, .. } if text == ANSWER));
@@ -375,7 +445,16 @@ async fn trial(end: End) -> Result<(), String> {
         // Remote closure can reach the clients before the owner reports it.
         let clients = async {
             tokio::join!(
-                sender.serve_queue(queue.clone(), author, key),
+                async {
+                    tokio::select! {
+                        result = sender.serve_queue(queue.clone(), author, key) => result,
+                        _ = pause.notified() => {
+                            paused.notify_one();
+                            queue.closed().await;
+                            Err("idle queue closed".into())
+                        }
+                    }
+                },
                 agent.serve_connection(work.clone()),
                 reader.follow_catchup(screen.clone(), &target, |rows| {
                     display.send(rows.to_vec()).unwrap();
@@ -396,10 +475,16 @@ async fn trial(end: End) -> Result<(), String> {
     acted?;
     assert_eq!(
         result.is_ok(),
-        matches!(end, End::Stop | End::Budget | End::BudgetAfterPull),
+        matches!(
+            end,
+            End::Stop | End::Reconnect | End::Budget | End::BudgetAfterPull
+        ),
         "{result:?}"
     );
-    let paid = usize::from(!matches!(end, End::Budget | End::BudgetAfterPull));
+    let paid = usize::from(!matches!(
+        end,
+        End::Budget | End::BudgetAfterPull | End::TrustAfterPull
+    ));
     assert_eq!(calls.load(Ordering::SeqCst), paid);
     assert_eq!(agent.status_reads(), usize::from(end == End::Stop));
     let assistant = hub.personal_get(&target)?;
@@ -407,9 +492,9 @@ async fn trial(end: End) -> Result<(), String> {
     if end == End::Budget {
         assert!(!assistant.extra.contains_key("alfredChatV1"));
         assert!(src.personal_get(&id)?.extra["alfredOutgoingV1"][0]["pending"].is_object());
-    } else if end == End::BudgetAfterPull {
+    } else if matches!(end, End::BudgetAfterPull | End::TrustAfterPull) {
         assert_eq!(assistant.extra["alfredChatV1"][0]["reply"], "Waiting");
-    } else if end != End::Stop {
+    } else if !matches!(end, End::Stop | End::Reconnect) {
         assert!(assistant.extra["alfredChatV1"][0]["reply"]
             .get("Unknown")
             .is_some());
