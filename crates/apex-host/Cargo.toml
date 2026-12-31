@@ -44,7 +44,7 @@ async-trait.workspace = true
 # Local, signed macOS Preview only. Off by default.
 apexdriver-preview = ["apex-provenance/apexdriver-preview"]
 # Explicit in-process fixtures only; no environment or CLI switch enables this.
-test-support = []
+test-support = ["apex-adapters/test-support"]
 # Local Dev-HMR only; never enabled in release or packaged builds.
 dev-computer-use = []
 # Debug-only local Dev HMR backend for the dedicated unprivileged Dev-HMR store.

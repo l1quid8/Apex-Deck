@@ -270,7 +270,13 @@ fn standing_worker_hash(profiles: &[apex_core::ParticipantConfig], mode: TaskMod
 }
 
 /// A model call whose cost isn't in the ledger yet.
-fn personal_cost_inflight(assistant: &PersonalAssistant, settled: &[&str]) -> bool {
+pub(crate) fn personal_cost_inflight(assistant: &PersonalAssistant, settled: &[&str]) -> bool {
+    crate::one_alfred::handoff::answering(assistant)
+        || local_cost_inflight(assistant, settled)
+}
+
+/// The shared worker already holds its own claim during the final spend check.
+pub(crate) fn local_cost_inflight(assistant: &PersonalAssistant, settled: &[&str]) -> bool {
     assistant.events.iter().any(|event|event.state==crate::personal::EventState::Processing && !settled.contains(&event.id.as_str()))
         || assistant.tasks.iter().any(|task|task.kind==crate::personal::TaskKind::Helper&&task.status==crate::personal::TaskStatus::Running)
 }

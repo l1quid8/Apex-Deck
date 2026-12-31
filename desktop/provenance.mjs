@@ -77,29 +77,40 @@ export function protectedPublicKey({platform=process.platform,files=fs}={}){
   if(bytes.length!==32)throw new Error('Invalid protected provenance public key.');
   return bytes;
 }
-function verifyEnvelope(signed, key) {
+export function verifyEnvelope(signed, key) {
   if(typeof signed?.payload!=='string' || Buffer.byteLength(signed.payload)>LIMIT || typeof signed.signature!=='string')throw new Error('Invalid provenance response.');
   const spki=Buffer.concat([Buffer.from('302a300506032b6570032100','hex'),key]);
   if(!verify(null,Buffer.from(signed.payload),createPublicKey({key:spki,type:'spki',format:'der'}),Buffer.from(signed.signature,'base64')))throw new Error('Invalid provenance signature.');
   return JSON.parse(signed.payload);
 }
+
+// A successful request write followed by a transport failure with no reply.
+// Neither a Windows hello nor a broker-supplied error can signal receipt loss.
+export class ReceiptLostError extends Error {}
+
 export function issue(request,{publicKey:key,platform=process.platform,endpoint=authorityPaths(platform).socket}={}) {
   return new Promise((resolve,reject)=>{
-    let client, bytes=Buffer.alloc(0), done=false, timer;
+    let client, bytes=Buffer.alloc(0), done=false, timer, sent=false;
     const nonce=randomUUID(); let authenticated=platform!=='win32';
     const deadline=Date.now()+30000;
     const finish=(error,value)=>{if(done)return;done=true;clearTimeout(timer);client?.destroy();error?reject(error):resolve(value);};
-    const write=value=>{const line=JSON.stringify(value)+'\n';if(Buffer.byteLength(line)>LIMIT)return finish(new Error('Submission exceeds provenance limit.'));client.write(line);};
+    const transportFailure=message=>finish(sent && bytes.length===0 ? new ReceiptLostError(message) : new Error(message));
+    const write=value=>{
+      const line=JSON.stringify(value)+'\n';
+      if(Buffer.byteLength(line)>LIMIT)return finish(new Error('Submission exceeds provenance limit.'));
+      client.write(line,error=>{if(!error && value===request)sent=true;});
+    };
     const connect=()=>{
       if(done)return;
+      let connected=false;
       client=net.createConnection(endpoint);
-      client.setTimeout(Math.max(1,deadline-Date.now()),()=>finish(new Error('Protected provenance service timed out.')));
+      client.setTimeout(Math.max(1,deadline-Date.now()),()=>transportFailure('Protected provenance service timed out.'));
       client.on('error',error=>{
-        if(platform==='win32' && error.code==='EBUSY' && Date.now()<deadline){client.removeAllListeners();client.destroy();timer=setTimeout(connect,10);return;}
-        finish(new Error('Protected provenance service unavailable. Submission was not sent.'));
+        if(!connected && platform==='win32' && error.code==='EBUSY' && Date.now()<deadline){client.removeAllListeners();client.destroy();timer=setTimeout(connect,10);return;}
+        transportFailure(sent ? 'Protected provenance service disconnected before a receipt.' : 'Protected provenance service unavailable. Submission was not sent.');
       });
-      client.on('close',()=>{if(!done)finish(new Error('Protected provenance service closed without a receipt.'));});
-      client.on('connect',()=>write(authenticated?request:{op:'hello',nonce}));
+      client.on('close',()=>{if(!done)transportFailure('Protected provenance service closed without a receipt.');});
+      client.on('connect',()=>{connected=true;write(authenticated?request:{op:'hello',nonce});});
       client.on('data',chunk=>{
         bytes=Buffer.concat([bytes,chunk]);if(bytes.length>LIMIT)return finish(new Error('Oversized provenance response.'));
         if(!bytes.includes(10))return;

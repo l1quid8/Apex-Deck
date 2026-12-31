@@ -108,13 +108,21 @@ pub async fn bind(key: SecretKey, relay: Option<&str>, port: u16) -> Result<Endp
 
 /// Accept connections until the endpoint closes.
 pub async fn accept(daemon: Arc<Daemon>, endpoint: Endpoint) {
+    accept_routed(daemon, endpoint, Default::default()).await
+}
+
+pub(crate) async fn accept_routed(daemon: Arc<Daemon>, endpoint: Endpoint, alfred: crate::alfred_link::home::Router) {
     let host = endpoint.id();
     while let Some(incoming) = endpoint.accept().await {
         let daemon = Arc::clone(&daemon);
+        // Scope the handshake to the registration at arrival. A later
+        // registration must never inherit an unfinished connection.
+        let route = alfred.current();
         tokio::spawn(async move {
             match tokio::time::timeout(HELLO_WAIT, incoming).await {
                 Ok(Ok(connection)) if connection.alpn() == PAIR_ALPN => pair_serve(daemon, connection, host).await,
-                Ok(Ok(connection)) => serve(daemon, connection).await,
+                Ok(Ok(connection)) if connection.alpn() == ALPN => serve(daemon, connection).await,
+                Ok(Ok(connection)) => crate::alfred_link::home::route(route, connection),
                 Ok(Err(e)) => tracing::warn!("a remote connection failed to set up: {e}"),
                 Err(_) => tracing::warn!("a remote connection took too long to set up"),
             }
@@ -124,6 +132,10 @@ pub async fn accept(daemon: Arc<Daemon>, endpoint: Endpoint) {
 
 /// Serve one authenticated connection.
 pub async fn serve(daemon: Arc<Daemon>, connection: Connection) {
+    if connection.alpn() != ALPN {
+        connection.close(close::NOT_PAIRED.into(), b"wrong protocol");
+        return;
+    }
     let id = connection.remote_id().to_string();
     // Hear of revokes before the check, so one in between isn't missed.
     let mut revokes = daemon.devices.subscribe();

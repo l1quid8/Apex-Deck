@@ -96,6 +96,10 @@ pub struct Devices {
     /// and nothing is written, rather than forget a revoke.
     state: Mutex<Result<Registry, String>>,
     revoked: broadcast::Sender<String>,
+    // One private SSH prompt per running registry. Never hold the registry
+    // state lock while waiting for the person to make a decision.
+    #[cfg(all(unix, feature = "remote"))]
+    pub(crate) home_sign_in: tokio::sync::Mutex<()>,
     /// Tests: make the folder sync after the rename fail.
     #[cfg(test)]
     pub fail_sync: std::sync::atomic::AtomicBool,
@@ -166,6 +170,8 @@ impl Devices {
             path,
             state: Mutex::new(state),
             revoked: broadcast::channel(REVOKE_CAPACITY).0,
+            #[cfg(all(unix, feature = "remote"))]
+            home_sign_in: Default::default(),
             #[cfg(test)]
             fail_sync: Default::default(),
         }
@@ -181,6 +187,32 @@ impl Devices {
             return None;
         }
         registry.devices.iter().find(|d| d.endpoint_id == id).cloned()
+    }
+
+    /// Keep a VPS enrollment check and its durable decision within the same
+    /// device revision. The callback must not re-enter this registry.
+    #[cfg(feature = "remote")]
+    pub(crate) fn with_trusted_pairing<T>(
+        &self,
+        id: &str,
+        use_current: impl FnOnce(&Path, &str, u64) -> Result<T, String>,
+    ) -> Result<T, String> {
+        let state = self.state.lock().map_err(|_| "Device list unavailable")?;
+        let registry = state.as_ref().map_err(Clone::clone)?;
+        let device = registry.devices.iter().find(|d| d.endpoint_id == id)
+            .filter(|_| !registry.is_revoked(id)).ok_or("Expected a current paired device")?;
+        // The daemon owns the data lock and is the sole registry writer.
+        // Refuse a stale handle after a restore or a second registry's revoke.
+        let saved = read(&self.path)?;
+        if saved.is_revoked(id) || saved.revision(id) != registry.revision(id)
+            || saved.devices.iter().find(|d| d.endpoint_id == id) != Some(device)
+        {
+            return Err("The saved device pairing changed".into());
+        }
+        let data = self.path.parent().ok_or("Missing host directory")?;
+        crate::trust_host::check_device_epoch(data, device)?;
+        let epoch = device.confined_epoch.as_deref().ok_or("Missing pairing epoch")?;
+        use_current(data, epoch, registry.revision(id))
     }
 
     /// Everything, for `devices_list`.

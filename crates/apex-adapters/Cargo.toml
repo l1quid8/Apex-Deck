@@ -5,6 +5,10 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 
+[features]
+# Disposable credential-free HTTP peers in the shared Host integration tests.
+test-support = []
+
 [dependencies]
 cap-std = "4"
 cap-fs-ext = "4"

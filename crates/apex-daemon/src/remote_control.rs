@@ -14,9 +14,11 @@ use tokio::time::Instant;
 use crate::remote_config;
 use crate::remote_settings;
 use crate::protocol::Daemon;
+use crate::alfred_link::home::Router;
 
 struct Running {
     endpoint: Endpoint,
+    alfred: Router,
     accept: JoinHandle<()>,
     port: u16,
     active_relay: Option<String>,
@@ -137,11 +139,26 @@ impl RemoteController {
 
     /// A test, or a caller that already bound, stores that endpoint and accepts on it.
     pub async fn attach(&self, daemon: Arc<Daemon>, endpoint: Endpoint) {
-        let port = bound_port(&endpoint);
-        let accept = spawn_accept(Arc::clone(&daemon), endpoint.clone());
         let mut state = self.inner.lock().await;
+        // Reattaching a clone must not close the endpoint or start a second
+        // accept loop. A new endpoint can legitimately have the same ID.
+        if state.running.as_ref().is_some_and(|r| std::ptr::eq(r.endpoint.secret_key(), endpoint.secret_key())) {
+            return;
+        }
+        let port = bound_port(&endpoint);
+        let (accept, alfred) = spawn_accept(Arc::clone(&daemon), endpoint.clone());
         let active_relay = self.resolve_relay(&daemon.data, state.boot_relay.as_deref());
-        state.running = Some(Running { endpoint, accept, port, active_relay, started_at: Instant::now() });
+        if let Some(previous) = state.running.replace(Running { endpoint, alfred, accept, port, active_relay, started_at: Instant::now() }) {
+            previous.accept.abort();
+            previous.endpoint.close().await;
+        }
+    }
+
+    #[cfg(unix)]
+    pub(crate) async fn with_alfred<T>(&self, body: impl FnOnce(&Endpoint, &Router) -> T) -> Option<T> {
+        let state = self.inner.lock().await;
+        state.running.as_ref().filter(|r| !r.endpoint.is_closed() && !r.accept.is_finished())
+            .map(|r| body(&r.endpoint, &r.alfred))
     }
 
     /// Run `body` while the endpoint is on, under the controller lock.
@@ -193,8 +210,8 @@ impl RemoteController {
         if let Err(error) = remote_config::save_port(&daemon.data, port) {
             tracing::warn!(port, "could not remember UDP port {port}: {error}");
         }
-        let accept = spawn_accept(Arc::clone(daemon), endpoint.clone());
-        let running = Running { endpoint, accept, port, active_relay: relay, started_at: Instant::now() };
+        let (accept, alfred) = spawn_accept(Arc::clone(daemon), endpoint.clone());
+        let running = Running { endpoint, alfred, accept, port, active_relay: relay, started_at: Instant::now() };
         let value = state_value(Some(&running), &daemon.data);
         *guard = Some(running);
         Ok(value)
@@ -313,9 +330,10 @@ fn state_value(running: Option<&Running>, data: &Path) -> Value {
 
 /// The accept loop serves phones, whose commands can reach `remote_set`, which
 /// spawns this loop. A boxed future breaks that type cycle.
-fn spawn_accept(daemon: Arc<Daemon>, endpoint: Endpoint) -> JoinHandle<()> {
-    let accept: std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>> = Box::pin(crate::remote::accept(daemon, endpoint));
-    tokio::spawn(accept)
+fn spawn_accept(daemon: Arc<Daemon>, endpoint: Endpoint) -> (JoinHandle<()>, Router) {
+    let alfred = Router::default();
+    let accept: std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>> = Box::pin(crate::remote::accept_routed(daemon, endpoint, alfred.clone()));
+    (tokio::spawn(accept), alfred)
 }
 
 fn bound_port(endpoint: &Endpoint) -> u16 {

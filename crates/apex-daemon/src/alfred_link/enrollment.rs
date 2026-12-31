@@ -9,7 +9,9 @@ use futures::{SinkExt, StreamExt};
 use iroh::endpoint::{Connection, RecvStream, SendStream};
 use std::time::Duration;
 use tokio::time::timeout;
-use tokio_util::codec::{FramedRead, FramedWrite, LinesCodec};
+use tokio_util::codec::{FramedRead, FramedWrite, LinesCodec, LinesCodecError};
+
+pub mod driver;
 
 /// ALPN reserved for direct phone/computer enrollment.
 pub const ALPN: &[u8] = b"apex-deck/alfred-enrollment/1";
@@ -105,7 +107,12 @@ impl Channel {
         self.ensure_open()?;
         let line = timeout(WAIT, self.input.next())
             .await
-            .map_err(|_| "Alfred enrollment read timed out")?
+            .map_err(|_| "Alfred enrollment read timed out")?;
+        self.decode(line)
+    }
+
+    fn decode(&self, line: Option<Result<String, LinesCodecError>>) -> Result<Frame, String> {
+        let line = line
             .ok_or("Alfred enrollment connection ended")?
             .map_err(|_| "Invalid Alfred enrollment frame")?;
         self.ensure_open()?;

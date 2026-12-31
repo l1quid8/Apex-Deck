@@ -1,11 +1,12 @@
 //! Computer side of the One Alfred device check. A match records agreement,
 //! never a Deck device grant, a remote session, or permission to run a job.
-//! There is deliberately no broker command until independent pin provisioning,
-//! trusted button presses and the read/worker gates exist on both platforms.
+//! The broker can establish this service's public identity and turn it off.
+//! Neither operation authorizes joining, reading or running work.
 //!
 //! As with claim_device_command the broker must serialize the transition and
 //! commit the journal before acknowledging it. Times come from its local clock.
 pub mod challenge;
+pub mod installed;
 pub mod roster;
 
 use crate::{document_key, verify, Journal, Signed, DOMAIN};
@@ -16,7 +17,9 @@ use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeSet;
 
+pub(super) const INSTALLATION: &str = "alfred-installation-v1.json";
 pub(super) const LEDGER: &str = "alfred-membership-v1.json";
+pub(super) const CHECKPOINTS: &str = "alfred-checkpoints-v1.json";
 pub(super) const ROSTER: &str = "alfred-roster-v1.json";
 const CHECK_MS: u64 = 10 * 60 * 1000;
 const FRESH_MS: u64 = 24 * 60 * 60 * 1000;
@@ -217,6 +220,8 @@ pub struct Membership<'a> {
     key: String,
     revision: u64,
     record: Record,
+    checkpoints: String,
+    installation: Option<installed::Installed>,
 }
 
 impl Journal {
@@ -230,7 +235,10 @@ impl Journal {
                 (doc.revision, record)
             }
         };
+        let installation = installed::registration(self, uid, folder)?;
         Ok(Membership {
+            installation,
+            checkpoints: document_key(uid, folder, CHECKPOINTS)?,
             journal: self,
             key,
             revision,
@@ -241,6 +249,12 @@ impl Journal {
 
 impl Membership<'_> {
     fn save(&mut self, next: Record) -> Result<(), String> {
+        if let (Some(installation), Record::Removed { attempt, .. }) = (&mut self.installation, &next) {
+            installation.retire(self.journal, attempt.id)?;
+        }
+        if matches!(&next, Record::Removed { .. } | Record::Cancelled { .. }) {
+            self.clear_checkpoints()?;
+        }
         let value = serde_json::to_value(&next).map_err(|e| e.to_string())?;
         let doc = self
             .journal
@@ -266,6 +280,9 @@ impl Membership<'_> {
 
     /// Only an explicit start from the native client may begin another check.
     pub fn begin(&mut self, pins: &Pins, now: u64) -> Result<Attempt, String> {
+        if let Some(installed) = &self.installation {
+            installed.allow_start(pins)?;
+        }
         match &self.record {
             Record::Cancelled { min_revision } if pins.list_revision >= *min_revision => {}
             Record::Pending { attempt }
@@ -429,7 +446,7 @@ impl Membership<'_> {
                 link: *link,
                 decisions: decisions.clone(),
             }),
-            Record::Removed { .. } | Record::Cancelled { .. } => Ok(()),
+            Record::Removed { .. } | Record::Cancelled { .. } => self.clear_checkpoints(),
         }
     }
 

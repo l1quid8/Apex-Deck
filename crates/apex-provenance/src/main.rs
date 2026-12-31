@@ -1,3 +1,5 @@
+#[cfg(any(unix, windows))]
+mod alfred_keys;
 #[cfg(unix)]
 include!("main_unix.rs");
 #[cfg(target_os = "macos")]

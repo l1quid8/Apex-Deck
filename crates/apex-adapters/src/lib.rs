@@ -69,6 +69,7 @@ pub use codex_hook::{codex_hook_main, hook_command as codex_hook_command, HOOK_A
 pub use api_info::{balance as api_balance, models_now, cached_kind as cached_model_kind, check_review_model, model as api_model, ApiModel, MediaSpec, ModelKind};
 pub use cli::CliParticipant;
 pub use openai::{cost_micros as api_cost_micros, list_models, OpenAiCompatParticipant};
+pub use openai::shared as shared_response;
 pub use phone_env::{DeckEnv, DAEMON_SOCKET, PHONE_HINT};
 pub use presets::{agent_command, allow_reading, resolve_gemini_program};
 pub use owned_process::{OwnedChild as OwnedProcessChild, Registry as OwnedProcessRegistry};

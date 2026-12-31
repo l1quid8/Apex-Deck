@@ -1152,6 +1152,7 @@ impl PersonalAssistant {
         let mut referenced: std::collections::BTreeSet<_> = self.tasks.iter().map(|task|task.from_event.clone()).collect();
         referenced.extend(self.responsibilities.iter().filter(|r| r.live()).map(|r| r.source_event_id.clone()));
         if let Some(draft) = &self.responsibility_draft { referenced.insert(draft.source_event_id.clone()); }
+        referenced.extend(crate::one_alfred::handoff::pending_event(self));
         // The task ledger can still contain an unreleased gate after source
         // publication. Keep its source/control proof until explicit purge.
         referenced.extend(self.events.iter().filter(|event|event.saved_reply.as_ref().is_some_and(|saved|!saved.delegations.is_empty())).map(|event|event.id.clone()));
@@ -1182,7 +1183,11 @@ impl PersonalAssistant {
     pub(crate) fn recover(&mut self) -> bool {
         let mut changed = false;
         let mut interrupted = Vec::new();
+        let quiet = crate::one_alfred::handoff::quiet(self);
         for event in &mut self.events {
+            // The handoff owns interrupted replies, including finished drafts.
+            // Keep local controls and scheduled operations recoverable.
+            if quiet && matches!(event.source, EventSource::Human { .. } | EventSource::Internal { .. }) { continue; }
             if event.state == EventState::Processing {
                 // A finished private reply is recovery truth even when its
                 // computer turn performed side effects. Publish it, never rerun.
@@ -1384,7 +1389,7 @@ impl From<&PersonalAssistant> for PersonalAssistantView {
             profile: a.profile.clone(),
             projects: a.projects.clone(),
             workspace_config_version: a.workspace_config_version,
-            extra: a.extra.clone(),
+            extra: crate::one_alfred::handoff::client_extra(a),
             allowed_folders: a.allowed_folders.clone(),
             paused: a.paused,
             revision: a.revision,
@@ -1530,6 +1535,7 @@ impl crate::Host {
             for assistant in &mut document.assistants {
                 let previous = before.iter().find(|a| a.id == assistant.id);
                 if previous != Some(assistant) && assistant.archived_at.is_none() {
+                    crate::one_alfred::handoff::check_privacy(assistant)?;
                     crate::personal_worker::long_work::reconcile(assistant, now());
                 }
             }

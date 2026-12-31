@@ -6,6 +6,7 @@
 //! ambiguous (the bytes may already have reached disk), so this adapter will
 //! refuse further transactions until its caller reopens it from durable state.
 
+use super::{Replica, Roots, Site};
 use crate::{Change, Journal};
 
 /// Owns a journal and serializes edits with their durable save.
@@ -35,12 +36,29 @@ where
         })
     }
 
+    /// Run a membership check under the same lock as enrollment. A refusal
+    /// can retire a renewal or record a conflict, so save even on refusal.
+    /// Only opening the replica or failing to persist rolls back the edit.
+    pub fn with_replica<T>(
+        &mut self,
+        uid: u32,
+        folder: &str,
+        roots: Roots,
+        site: Site,
+        check: impl FnOnce(&mut Replica<'_>) -> Result<T, String>,
+    ) -> Result<T, String> {
+        self.transaction(|journal| {
+            let mut replica = journal.alfred_replica(uid, folder, roots, site)?;
+            Ok(check(&mut replica))
+        })?
+    }
+
     /// Applies one in-memory edit and publishes its result only after saving.
     ///
     /// The journal's rollback record is used on validation errors, so this
     /// path does not clone the full journal. A failed save poisons the store:
     /// persistence may have succeeded before the callback reported an error.
-    pub(super) fn transaction<T>(
+    pub(in crate::alfred_membership) fn transaction<T>(
         &mut self,
         edit: impl FnOnce(&mut Journal) -> Result<T, String>,
     ) -> Result<T, String> {
@@ -97,6 +115,53 @@ mod tests {
             .read_document(7, "/synthetic", name, true)
             .unwrap()
             .value
+    }
+
+    #[test]
+    fn denied_read_retires_expired_renewal_even_across_restart() {
+        use crate::alfred_membership::roster::{signing_identity, Renewal};
+        let key = crate::new_key().unwrap();
+        let roots = Roots {
+            alfred: [1; 16],
+            home: [2; 32],
+            phone: signing_identity(&key),
+            phone_endpoint: [3; 32],
+        };
+        let mut phone = Journal::new();
+        let mut signer = phone
+            .alfred_replica(7, "/phone", roots, Site::Phone)
+            .unwrap();
+        assert!(signer.read_home().is_err());
+        let issued = 10;
+        let renewal = Renewal {
+            issued,
+            signatures: vec![signer.attest(issued, &key, issued).unwrap()],
+        };
+        let mut disk = Vec::new();
+        {
+            let mut store = Store::new(Journal::new(), |journal| {
+                disk = serde_json::to_vec(journal).unwrap();
+                Ok(())
+            })
+            .unwrap();
+            store
+                .with_replica(7, "/home", roots, Site::Home, |home| {
+                    assert_eq!(home.read_home()?, (roots.alfred, roots.home));
+                    home.renew(renewal, issued)
+                })
+                .unwrap();
+            assert!(store
+                .with_replica(7, "/home", roots, Site::Home, |home| {
+                    home.current_until(issued + 86_400_000)?
+                        .ok_or("stale".into())
+                })
+                .is_err());
+        }
+        let mut reopened = Journal::open(&disk, &[]).unwrap();
+        let mut home = reopened
+            .alfred_replica(7, "/home", roots, Site::Home)
+            .unwrap();
+        assert_eq!(home.current_until(issued + 1).unwrap(), None);
     }
 
     #[test]

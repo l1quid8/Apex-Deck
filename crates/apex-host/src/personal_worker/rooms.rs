@@ -601,31 +601,42 @@ impl Host {
     }
 
     fn lookup_room(&self, assistant: &PersonalAssistant, thread: &str, allow_archived: bool, reading: bool) -> Result<(Target, apex_core::RoomSnapshot), String> {
+        self.lookup_room_candidate(assistant, thread, allow_archived, reading)?
+            .ok_or_else(|| "That chat isn't in a project this assistant can reach.".to_owned())
+    }
+
+    /// A missing or out-of-scope thread is not a routing candidate.
+    /// An unreadable store must instead abort the whole search.
+    pub(crate) fn personal_status_candidate(&self, assistant: &PersonalAssistant, thread: &str) -> Result<Option<Target>, String> {
+        Ok(self.lookup_room_candidate(assistant, thread, false, true)?.map(|(target, _)| target))
+    }
+
+    fn lookup_room_candidate(&self, assistant: &PersonalAssistant, thread: &str, allow_archived: bool, reading: bool) -> Result<Option<(Target, apex_core::RoomSnapshot)>, String> {
         if thread.trim().is_empty() { return Err("The chat wasn't named.".into()); }
-        let unavailable = || "That chat isn't in a project this assistant can reach.".to_owned();
         if assistant.archived_at.is_some() || self.local_host_id()? != assistant.host_id || self.store().room_deleted(thread)? {
-            return Err(unavailable());
+            return Ok(None);
         }
         let session = self.store().session()?;
         let panes = session.as_ref().and_then(|s| s["panes"].as_array());
         if !allow_archived && panes.into_iter().flatten().any(|pane| pane["id"].as_str() == Some(thread) && pane["archived"] == true) {
-            return Err(unavailable());
+            return Ok(None);
         }
         let bindings = self.live_project_bindings(assistant)?;
         let store = self.store();
         let reader = store.room_reader()?;
         let meta = reader.meta(thread).cloned();
-        if meta.as_ref().is_some_and(|m| (!allow_archived && m.archived) || (reading && m.trashed_at.is_some())) { return Err(unavailable()); }
+        if meta.as_ref().is_some_and(|m| (!allow_archived && m.archived) || (reading && m.trashed_at.is_some())) { return Ok(None); }
         // Exact actions need the selected room's fresh protected authority,
         // not every transcript and authority manifest in the discovery catalog.
-        let saved = reader.room(thread)?.ok_or_else(unavailable)?;
+        let Some(saved) = reader.room(thread)? else { return Ok(None) };
         let location = RoomLocation::from_room(&reader, thread, &saved)?;
         let (binding, task_title) = match location.resolve(&assistant.host_id, &bindings, reading) {
             Some(binding) => (binding, None),
-            None if reading => self
-                .isolated_task_read_binding(assistant, &bindings, thread, saved.cwd.as_deref(), meta.as_ref())
-                .ok_or_else(unavailable)?,
-            None => return Err(unavailable()),
+            None if reading => {
+                let Some(found) = self.isolated_task_read_binding(assistant, &bindings, thread, saved.cwd.as_deref(), meta.as_ref()) else { return Ok(None) };
+                found
+            }
+            None => return Ok(None),
         };
         let mut title = meta.map(|meta| meta.title).filter(|title| !title.trim().is_empty()).or_else(|| {
             panes.into_iter().flatten().filter(|pane| pane["kind"] == "chat" && pane["archived"] != true && pane["id"].as_str() == Some(thread))
@@ -634,7 +645,7 @@ impl Host {
         if let Some(chosen) = task_title { title = chosen; }
         let workers = saved.snapshot.participants.iter().filter(|profile| crate::assistant_service::task_worker_eligible(profile))
             .map(|profile| (profile.id.to_string(), profile.display_name.clone())).collect();
-        Ok((Target { project: binding.project, thread: thread.to_owned(), title, workers, tools: binding.tools },saved.snapshot))
+        Ok(Some((Target { project: binding.project, thread: thread.to_owned(), title, workers, tools: binding.tools },saved.snapshot)))
     }
 
     /// Ask mode does not reconfirm a routine change the user just requested.

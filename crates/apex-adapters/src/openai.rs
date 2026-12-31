@@ -13,6 +13,8 @@ use std::time::{Duration, Instant};
 use crate::api_tools::{self, ToolBox, ToolCall};
 use crate::Utf8Chunks;
 
+pub mod shared;
+
 /// Most times one reply may go back to its tools before it is stopped. This
 /// is the backstop for a reply that keeps doing new things without finishing;
 /// a reply that repeats itself is caught much sooner by `StuckRounds`. At 100

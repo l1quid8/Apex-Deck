@@ -61,7 +61,7 @@ async fn call(host: &Arc<Host>, mut value: Value) -> Result<Value, String> {
 const REPLY_DEADLINE: Duration = Duration::from_secs(90);
 
 fn stuck_reply(host: &Host, room: &str, message: &str) -> ! {
-    let saved = host.store.room(room).unwrap().unwrap().snapshot;
+    let saved = host.store.after_room_write(room).unwrap().expect("missing saved chat after write").snapshot;
     let record = saved.client_messages.get(message);
     panic!(
         "chat message {message} in {room} did not finish within {REPLY_DEADLINE:?}: state {:?}, replies {:?}, {} transcript entries",
@@ -74,7 +74,7 @@ fn stuck_reply(host: &Host, room: &str, message: &str) -> ! {
 async fn wait_for_chat_reply(host: &Host, room: &str, message: &str) {
     tokio::time::timeout(REPLY_DEADLINE, async {
         loop {
-            let saved = host.store.room(room).unwrap().unwrap().snapshot;
+            let saved = host.store.after_room_write(room).unwrap().expect("missing saved chat after write").snapshot;
             if saved.client_messages[message].state == apex_core::ClientMessageState::Done {
                 return;
             }
