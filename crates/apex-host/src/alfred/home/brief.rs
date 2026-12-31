@@ -77,6 +77,34 @@ pub(super) fn words(home: &Home, name: &str, spoken: bool) -> (String, bool) {
     (out, !home.needs.is_empty() || !home.jobs.is_empty())
 }
 
+/// Lower case words with single spaces and no punctuation.
+fn plain(text: &str) -> String {
+    text.to_lowercase().replace('’', "'")
+        .split(|c: char| !c.is_alphanumeric() && c != '\'').filter(|w| !w.is_empty()).collect::<Vec<_>>().join(" ")
+}
+
+/// "Brief" or "a status report" asks for the brief, unless it answers a question.
+pub(super) fn could_be_an_answer(text: &str, name: &str) -> bool {
+    const COURTESY: &[&str] = &["please", "pls", "thanks", "thank you", "hey", "hi", "hello", "ok", "okay", "so", "alright"];
+    let (mut said, name) = (plain(text), plain(name));
+    while let Some(shorter) = COURTESY.iter().copied().chain([name.as_str()]).find_map(|word| {
+        said.strip_prefix(word).and_then(|s| s.strip_prefix(' ')).or_else(|| said.strip_suffix(word)?.strip_suffix(' '))
+    }) {
+        said = shorter.to_owned();
+    }
+    matches!(said.as_str(), "brief" | "briefing") || matches!(said.split(' ').next(), Some("a" | "an" | "the"))
+}
+
+/// His last words before this message were a question.
+fn just_asked(assistant: &PersonalAssistant, event_id: &str) -> bool {
+    let before = assistant.messages.iter().position(|m| m.event_id.as_deref() == Some(event_id)).unwrap_or(assistant.messages.len());
+    assistant.messages[..before].iter().rev()
+        .take_while(|m| m.at > assistant.conversation_from)
+        .find(|m| m.role == "assistant")
+        // Closing marks or an emoji can follow the question mark.
+        .is_some_and(|m| m.text.trim_end_matches(|c: char| !c.is_alphanumeric() && c != '?').ends_with('?'))
+}
+
 /// The whole message only asks what is going on. Naming a thread or asking for
 /// anything else goes to the model.
 pub(super) fn asks_to_catch_up(text: &str, name: &str) -> bool {
@@ -93,8 +121,6 @@ pub(super) fn asks_to_catch_up(text: &str, name: &str) -> bool {
     if text.chars().count() > 100 || text.contains(['"', '“', '`', '>']) {
         return false;
     }
-    let plain = |text: &str| text.to_lowercase().replace('’', "'")
-        .split(|c: char| !c.is_alphanumeric() && c != '\'').filter(|w| !w.is_empty()).collect::<Vec<_>>().join(" ");
     let (mut said, name) = (plain(text), plain(name));
     loop {
         if ASKS.contains(&said.as_str()) {
@@ -214,6 +240,7 @@ impl crate::Host {
         if event.saved_reply.is_some()
             || !matches!(&event.source, EventSource::Human { text: source, .. } if source == text)
             || !asks_to_catch_up(text, &assistant.name)
+            || (could_be_an_answer(text, &assistant.name) && just_asked(assistant, &event.id))
             // "Status update" can also be the title Alfred just asked for.
             || assistant.pending_handoffs.iter().any(|draft| {
                 draft.missing == crate::personal_handoff::HandoffSlot::Thread
@@ -224,8 +251,9 @@ impl crate::Host {
         }
         // A board that can't be read leaves the question to the model.
         let Ok(home) = self.current_home(assistant, now()) else { return Ok(false) };
-        // An empty brief says nothing is running, which his own work would make untrue.
-        if home.is_empty() && has_work(assistant) {
+        // The brief leaves out his own work. That matters when it would say nothing
+        // is running, or when what is running is the question.
+        if has_work(assistant) && (home.is_empty() || plain(text).split(' ').any(|word| word == "running")) {
             return Ok(false);
         }
         let spoken = is_voice_request(&event.request_id);
