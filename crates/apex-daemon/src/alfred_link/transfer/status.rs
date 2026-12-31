@@ -1,4 +1,4 @@
-//! Native read-only routing. A status exchange uses a separate
+//! Native signed work routing. A status exchange uses a separate
 //! protocol and exporter, never the ordinary pairing or transfer listener.
 use super::*;
 #[cfg(test)]
@@ -15,6 +15,7 @@ use std::sync::Arc;
 pub enum Progress {
     Idle,
     Deferred,
+    Running,
     WaitingForComputer,
     Searched(Resolution),
     Advanced,
@@ -259,11 +260,7 @@ impl<'a, F: FnMut(&mut Journal) -> Result<(), String>> Home<'a, F> {
                 return Ok(Progress::Searched(result));
             }
         }
-        Ok(if self.advance(assistant, waiting, connections).await? {
-            Progress::Advanced
-        } else {
-            Progress::WaitingForComputer
-        })
+        self.advance(assistant, waiting, connections).await
     }
 
     async fn advance(
@@ -271,7 +268,7 @@ impl<'a, F: FnMut(&mut Journal) -> Result<(), String>> Home<'a, F> {
         assistant: &str,
         mut waiting: Vec<(Ticket, Key)>,
         connections: &[Connection],
-    ) -> Result<bool, String> {
+    ) -> Result<Progress, String> {
         let (ticket, connection) = {
             let cursor = self.rotation.entry(assistant.to_owned()).or_default();
             if let Some(index) = waiting
@@ -284,13 +281,16 @@ impl<'a, F: FnMut(&mut Journal) -> Result<(), String>> Home<'a, F> {
                 .iter()
                 .find_map(|(ticket, peer)| connected(connections, peer).map(|c| (*ticket, c)))
             else {
-                return Ok(false);
+                return Ok(Progress::WaitingForComputer);
             };
             cursor.last_ticket = Some(next.0);
             cursor.prefer_work = false;
             next
         };
         let step = self.round_trip(connection, Some(ticket), None).await;
+        if matches!(step, Ok(ResultStep::Running)) {
+            return Ok(Progress::Running);
+        }
         if !matches!(step, Ok(ResultStep::Pending)) {
             self.local.access(|roster| {
                 self.queue
@@ -299,7 +299,7 @@ impl<'a, F: FnMut(&mut Journal) -> Result<(), String>> Home<'a, F> {
             })?;
         }
         step?;
-        Ok(true)
+        Ok(Progress::Advanced)
     }
 
     #[cfg(test)]
@@ -351,7 +351,7 @@ impl<'a, F: FnMut(&mut Journal) -> Result<(), String>> Home<'a, F> {
 
 pub struct Computer<'a, F> {
     local: Local<'a, F>,
-    host: &'a Host,
+    host: &'a Arc<Host>,
     assistant: &'a str,
     service: Installation<'a>,
     key: Installation<'a>,
@@ -364,7 +364,7 @@ impl<'a, F: FnMut(&mut Journal) -> Result<(), String>> Computer<'a, F> {
     /// Only the local installation can select first-join initialization.
     /// The worker and its boot identity survive every stream and reconnect.
     pub fn new(
-        host: &'a Host,
+        host: &'a Arc<Host>,
         store: &'a Mutex<Store<F>>,
         assistant: &'a str,
         service: Installation<'a>,

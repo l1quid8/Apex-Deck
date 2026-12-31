@@ -5,7 +5,6 @@ use apex_provenance::{
     alfred_membership::roster::{work::Scope, Head, Replica},
     verify, Signed, DOMAIN,
 };
-#[cfg(any(test, feature = "test-support"))]
 use serde_json::Value;
 
 mod catchup;
@@ -44,6 +43,8 @@ struct Message {
     issued: u64,
     expires: u64,
     thread: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    start: Option<status_request::ThreadTarget>,
     text: String,
 }
 
@@ -56,8 +57,8 @@ impl Message {
         let note: Self =
             serde_json::from_str(&proof.payload).map_err(|_| "Malformed Alfred message")?;
         if note.domain != DOMAIN
-            || !((note.kind == SEND && note.button == "Send")
-                || (note.is_status() && proof.payload.len() <= 4096))
+            || !((note.kind == SEND && note.button == "Send" && note.start.is_none())
+                || (note.is_work() && proof.payload.len() <= 4096))
             || note.route.source != *sender
             || note.id == [0; 16]
             || note.issued == 0
@@ -400,10 +401,14 @@ impl Handoff {
     /// trusted display and gesture. No transfer code can create this note.
     #[cfg(any(test, feature = "test-support"))]
     pub fn fixture_message(&self, source: &Host, head: Head, text: &str) -> Result<Value, String> {
+        self.unsigned_message(source, head, text)
+    }
+
+    fn unsigned_message(&self, source: &Host, head: Head, text: &str) -> Result<Value, String> {
         use ring::rand::{SecureRandom, SystemRandom};
         let a = source.personal_get(&self.pins.source_id)?;
         let Some(State::Joined { manifest, .. }) = state(&a)? else {
-            return Err("Unjoined Alfred fixture".into());
+            return Err("Alfred has not joined this home".into());
         };
         let mut id = [0; 16];
         SystemRandom::new()
@@ -421,6 +426,7 @@ impl Handoff {
             issued,
             expires: issued + WEEK,
             thread: None,
+            start: None,
             text: text.into(),
         })
         .map_err(|e| e.to_string())
@@ -567,6 +573,7 @@ mod tests {
                 issued,
                 expires: issued + WEEK,
                 thread: None,
+                start: None,
                 text: format!("queued-{n}"),
             };
             let proof = sign(&service, &serde_json::to_value(&message).unwrap()).unwrap();

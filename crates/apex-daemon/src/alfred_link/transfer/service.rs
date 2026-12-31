@@ -325,12 +325,15 @@ impl<'a, F: FnMut(&mut Journal) -> Result<(), String>> Home<'a, F> {
                 }
             };
             let routing = async {
+                let mut running = false;
                 loop {
                     tokio::select! {
                         result = incoming.changed() => if result.is_err() { return Ok(()); },
                         result = refresh(&mut workers) => if result.is_err() { return Ok(()); },
                         _ = stopped.notified() => (),
+                        _ = tokio::time::sleep(std::time::Duration::from_secs(1)), if running => (),
                     }
+                    running = false;
                     let Some(ready) = incoming.borrow_and_update().clone() else {
                         continue;
                     };
@@ -342,6 +345,10 @@ impl<'a, F: FnMut(&mut Journal) -> Result<(), String>> Home<'a, F> {
                         let links = ready.latest(&mut workers);
                         let result = guarded(&live, queue.run_ready(id, &links)).await?;
                         live()?;
+                        drop(_maintenance);
+                        // Poll live turns again after one second. A new session
+                        // or a local Stop can wake the same loop immediately.
+                        running = matches!(result, Ok(status::Progress::Running));
                         let more = matches!(result, Ok(status::Progress::Yielded));
                         report(result.map(Event::Routing).unwrap_or(Event::RoutingFailed));
                         // A partial pass can already have committed answers.

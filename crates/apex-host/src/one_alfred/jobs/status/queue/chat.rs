@@ -4,6 +4,7 @@
 use super::*;
 use status_request::Resolution;
 
+const START_EXPIRED: &str = "That thread request expired. Ask again to start it.";
 const EXPIRED: &str = "That status check expired. Ask again to check the thread.";
 
 impl Home<'_> {
@@ -49,16 +50,30 @@ impl Home<'_> {
                     None => {
                         let at = now();
                         if at.saturating_sub(note.issued) >= DAY {
-                            return Ok(Some(Resolution::Answer(EXPIRED)));
+                            return Ok(Some(Resolution::Answer(if note.start.is_some() { START_EXPIRED } else { EXPIRED })));
                         }
                         if at < note.issued || ledger.entries.len() >= MAX_JOBS {
                             deferred = true;
                             // Do not block reconciliation of older completions.
                             return Ok(None);
                         }
-                        let mut status = match choose(home, &note, at, sources)? {
-                            Plan::Ask => return Ok(None),
-                            Plan::Wait(s) | Plan::Send(s) => s,
+                        // A start already names the selected computer and join. Never
+                        // search other peers or send them the task text.
+                        let mut status = if let Some((start, _)) = &note.start {
+                            if !sources.contains(&start.scope)
+                                || members.get(&start.scope.machine) != Some(&start.scope) {
+                                return Ok(Some(Resolution::Unknown));
+                            }
+                            Status {
+                                thread: note.thread.clone(),
+                                job: Job::new(start.scope, note.issued, start.selection, random_id()?)?,
+                                request: None,
+                            }
+                        } else {
+                            match choose(home, &note, at, sources)? {
+                                Plan::Ask => return Ok(None),
+                                Plan::Wait(s) | Plan::Send(s) => s,
+                            }
                         };
                         status.job.id = request;
                         status.job.authorization.copy_from_slice(&note.digest[16..]);
@@ -103,6 +118,12 @@ impl Home<'_> {
                 {
                     // load() verified this exact ticket, signer and result.
                     let answer = match &report.result {
+                        Outcome::Done(s) if s == "finished" && note.start.is_some() => {
+                            Resolution::Thread(format!("The workers finished their turn in thread {}.", note.thread))
+                        }
+                        Outcome::Failed(_) if note.start.is_some() => Resolution::Answer("I couldn't run that thread. Check its project and workers before trying again."),
+                        Outcome::Stopped if note.start.is_some() && *expired => Resolution::Answer(START_EXPIRED),
+                        Outcome::Stopped if note.start.is_some() => Resolution::Answer("The thread request was stopped."),
                         Outcome::Done(s) if s == "working" => {
                             Resolution::Answer("The thread is working.")
                         }

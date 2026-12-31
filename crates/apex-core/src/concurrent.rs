@@ -31,6 +31,8 @@ type Ready = Shared<BoxFuture<'static, ()>>;
 static NEXT_WRITE_OWNER: AtomicU64 = AtomicU64::new(1);
 struct Slot {
     tail: Mutex<Ready>,
+    // Ordinary room Stop must also reach a turn with its own cancellation flag.
+    active_stop: Mutex<std::sync::Weak<PostState>>,
     stop: Arc<AtomicBool>,
     generation: AtomicU64,
     /// Workers replaced by an access change while a turn was reserved. Each
@@ -43,6 +45,7 @@ struct Slot {
 impl Default for Slot {
     fn default() -> Self {
         Self {
+            active_stop: Mutex::default(),
             tail: Mutex::new(futures::future::ready(()).boxed().shared()),
             stop: Arc::default(),
             generation: AtomicU64::default(),
@@ -78,7 +81,48 @@ impl Drop for ReservedEditor {
     }
 }
 
+/// A one-way stop for the original recipients of a single post. Never
+/// touches the participant slot or later posts, even in the same room.
+#[derive(Clone)]
+pub struct PostStop(Arc<PostState>);
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PostOutcome {
+    Succeeded,
+    Failed,
+    Stopped,
+    CleanupIncomplete,
+}
+struct PostState {
+    expected: crate::ParticipantConfig,
+    stop: Arc<AtomicBool>,
+    // A successful turn can also be a deliberate pass with no message.
+    result: Mutex<Option<PostOutcome>>,
+}
+impl PostStop {
+    pub fn cancel(&self) {
+        let result = self.0.result.lock().unwrap();
+        if result.is_none() { self.0.stop.store(true, Ordering::SeqCst); }
+    }
+
+    pub fn outcome(&self) -> Option<PostOutcome> { *self.0.result.lock().unwrap() }
+
+    fn finish(&self, succeeded: bool, cleanup_incomplete: bool) {
+        let mut result = self.0.result.lock().unwrap();
+        if result.is_some() { return; }
+        *result = Some(if cleanup_incomplete {
+            PostOutcome::CleanupIncomplete
+        } else if self.0.stop.load(Ordering::SeqCst) {
+            PostOutcome::Stopped
+        } else if succeeded {
+            PostOutcome::Succeeded
+        } else {
+            PostOutcome::Failed
+        });
+    }
+}
+
 struct Ticket {
+    post_stop: Option<PostStop>,
     review_profile: Option<crate::ParticipantConfig>,
     grant: Option<GrantedPrint>,
     reserved_editor: Option<ReservedEditor>,
@@ -92,6 +136,17 @@ struct Ticket {
     copy_preflight: Option<Result<PathBuf, String>>,
 }
 impl Ticket {
+    fn scoped_stop(&self) -> Option<&Arc<AtomicBool>> {
+        self.post_stop.as_ref().map(|token| &token.0.stop).or_else(|| self.origin.as_ref().map(|(_, stop, _)| stop))
+    }
+    // Caller holds the slots lock. A scoped cancellation can never be
+    // cleared by a later start on the same participant.
+    fn activate(&self) {
+        *self.slot.active_stop.lock().unwrap() = self.post_stop.as_ref()
+            .map(|token| Arc::downgrade(&token.0)).unwrap_or_default();
+        self.slot.stop.store(false, Ordering::SeqCst);
+    }
+
     /// Copy creation and the room's device grants belong to ordinary room turns.
     fn uses_room_capabilities(&self) -> bool {
         self.review_profile.is_none() && self.grant.is_none()
@@ -99,6 +154,9 @@ impl Ticket {
 }
 impl Drop for Ticket {
     fn drop(&mut self) {
+        if let Some(token) = &self.post_stop {
+            token.finish(false, false);
+        }
         if let Some(release) = self.release.take() {
             let _ = release.send(());
         }
@@ -146,6 +204,25 @@ pub struct TurnBatch {
     hop_seqs: Vec<usize>,
 }
 impl TurnBatch {
+    /// Reserve a cancellation handle for each named worker. Do not let
+    /// an unattended request grow a second set of recipients via hops.
+    pub fn bind_post_stops(&mut self, profiles: &[crate::ParticipantConfig]) -> Result<Vec<PostStop>, String> {
+        if self.tickets.len() != profiles.len() || self.tickets.iter().zip(profiles)
+            .any(|(ticket, profile)| ticket.id != profile.id || ticket.origin.is_some() || ticket.post_stop.is_some()) {
+            return Err("Changed recipients for this post".into());
+        }
+        self.limit = Some(0);
+        Ok(self.tickets.iter_mut().zip(profiles).map(|(ticket, profile)| {
+            let token = PostStop(Arc::new(PostState {
+                expected: profile.clone(),
+                stop: Arc::default(),
+                result: Mutex::new(None),
+            }));
+            ticket.post_stop = Some(token.clone());
+            token
+        }).collect())
+    }
+
     pub fn input_cutoff(&self) -> Option<usize> { self.input_cutoff }
 
     pub fn limit_hops_to_recipients(mut self) -> Self {
@@ -479,6 +556,7 @@ impl ConcurrentRoom {
             previous
         };
         Ticket {
+            post_stop: None,
             id,
             slot,
             generation,
@@ -955,6 +1033,9 @@ impl ConcurrentRoom {
             if id.is_none() || id == Some(by) {
                 slot.generation.fetch_add(1, Ordering::SeqCst);
                 slot.stop.store(true, Ordering::SeqCst);
+                if let Some(stop) = slot.active_stop.lock().unwrap().upgrade() {
+                    PostStop(stop).cancel();
+                }
             }
         }
     }
@@ -1165,8 +1246,8 @@ impl ConcurrentRoom {
         ticket.previous.clone().await;
         {
             let _slots = self.slots.lock().unwrap();
-            if ticket.generation != ticket.slot.generation.load(Ordering::SeqCst) || ticket.origin.as_ref().is_some_and(|(_, stop, _)| stop.load(Ordering::SeqCst)) { return prepared; }
-            ticket.slot.stop.store(false, Ordering::SeqCst);
+            if ticket.generation != ticket.slot.generation.load(Ordering::SeqCst) || ticket.scoped_stop().is_some_and(|stop| stop.load(Ordering::SeqCst)) { return prepared; }
+            ticket.activate();
         }
         // Admission uses this snapshot. `run_one` rechecks it after the gate
         // wait: an access change made meanwhile applies to this turn.
@@ -1195,7 +1276,7 @@ impl ConcurrentRoom {
         if ticket.review_profile.is_some() || batch.checkout.lock().unwrap().is_some() || !should_admit { return false; }
         let _admission = batch.write_admission.lock().await;
         if batch.checkout.lock().unwrap().is_some() { return true; }
-        let stop = ticket.origin.as_ref().map(|(_, stop, _)| stop.clone()).unwrap_or_else(|| ticket.slot.stop.clone());
+        let stop = ticket.scoped_stop().cloned().unwrap_or_else(|| ticket.slot.stop.clone());
         // Cancellation while queued removes the waiter; never reduce access to Read.
         let acquired = if batch.retained_owner {
             gate.acquire_retained(batch.write_owner.clone(), stop).await
@@ -1220,7 +1301,7 @@ impl ConcurrentRoom {
         let generated_ui = batch.generated_ui;
         let runner_context = batch.runner_context.as_ref();
         let access_override = batch.access_override;
-        let request_stop = ticket.origin.as_ref().map(|(_, stop, _)| stop.clone()).unwrap_or_else(|| ticket.slot.stop.clone());
+        let request_stop = ticket.scoped_stop().cloned().unwrap_or_else(|| ticket.slot.stop.clone());
         let tagged = |event: RoomEvent| {
             sink(event.clone());
             if let Some((request_id, _, _)) = &ticket.origin {
@@ -1271,10 +1352,10 @@ impl ConcurrentRoom {
                 // Start and stop share this short critical section; a start cannot
                 // accidentally clear cancellation arriving between its checks.
                 let _slots = self.slots.lock().unwrap();
-                if ticket.generation != ticket.slot.generation.load(Ordering::SeqCst) || (ticket.origin.is_some() && request_stop.load(Ordering::SeqCst)) {
+                if ticket.generation != ticket.slot.generation.load(Ordering::SeqCst) || (ticket.scoped_stop().is_some() && request_stop.load(Ordering::SeqCst)) {
                     true
                 } else {
-                    ticket.slot.stop.store(false, Ordering::SeqCst);
+                    ticket.activate();
                     false
                 }
             };
@@ -1328,6 +1409,11 @@ impl ConcurrentRoom {
             }
             break current;
         };
+        if ticket.post_stop.as_ref().is_some_and(|token| &token.0.expected != participant.config()) {
+            sink(RoomEvent::Failed { id: ticket.id.clone(), error: "The selected worker changed before starting.".into() });
+            sink(RoomEvent::ParticipantIdle { id: ticket.id.clone() });
+            return (Vec::new(), Vec::new());
+        }
         if access_override == Some(Access::Read)
             && !participant.config().backend.enforces_print_read()
         {
@@ -1526,7 +1612,7 @@ impl ConcurrentRoom {
             hook.before_turn(&ticket.id).await;
             // Stopped while the host worked: the turn never starts.
             if ticket.generation != ticket.slot.generation.load(Ordering::SeqCst)
-                || (ticket.origin.is_some() && request_stop.load(Ordering::SeqCst))
+                || (ticket.scoped_stop().is_some() && request_stop.load(Ordering::SeqCst))
             {
                 drop(editor);
                 sink(RoomEvent::ParticipantIdle { id: ticket.id.clone() });
@@ -1546,7 +1632,7 @@ impl ConcurrentRoom {
             hook.start(&ticket.id, &mut request, effective_access).await
         } else { None };
         if ticket.generation != ticket.slot.generation.load(Ordering::SeqCst)
-            || (ticket.origin.is_some() && request_stop.load(Ordering::SeqCst))
+            || (ticket.scoped_stop().is_some() && request_stop.load(Ordering::SeqCst))
         {
             sink(RoomEvent::ParticipantIdle { id: ticket.id.clone() });
             return (Vec::new(), Vec::new());
@@ -1765,6 +1851,7 @@ impl ConcurrentRoom {
         room.set_reply_model(Some((ticket.id.clone(), participant.config().backend.model_setting())));
         let before_len = room.transcript().len();
         let approval = unattended.action.into_inner().unwrap();
+        let succeeded = approval.is_none() && outcome.is_ok();
         let next = if let Some(action) = approval {
             if ticket.review_profile.is_some() {
                 sink(RoomEvent::Failed { id: ticket.id.clone(), error: format!("Read-only review stopped when the provider requested approval: {}", action.title) });
@@ -1795,6 +1882,9 @@ impl ConcurrentRoom {
             if let Some(copies) = &self.copies {
                 copies.turn_finished(&ticket.id, cancelled, request_stop.clone()).await;
             }
+        }
+        if let Some(token) = &ticket.post_stop {
+            token.finish(succeeded, cleanup_error.is_some());
         }
         sink(RoomEvent::ParticipantIdle {
             id: ticket.id.clone(),
@@ -1858,6 +1948,28 @@ impl Drop for EditorGuard<'_> {
 mod tests {
     use super::*;
     use crate::RoomOptions;
+
+    #[test]
+    fn post_stop_cancels_only_the_original_turn() {
+        futures::executor::block_on(async {
+            let bot = Arc::new(crate::testing::ScriptedParticipant::new("coder", &["Done"]));
+            let runtime = ConcurrentRoom::new(Room::new(vec![bot.clone()], RoomOptions::default()));
+            let next = || runtime.begin_turn(vec![bot.config().id.clone()], Some(0));
+            let mut first = next().await.unwrap();
+            let stops = first.bind_post_stops(std::slice::from_ref(bot.config())).unwrap();
+            stops[0].cancel();
+            runtime.run(first, &|_| {}).await;
+            assert_eq!(stops[0].outcome(), Some(PostOutcome::Stopped));
+            assert!(bot.requests().is_empty());
+            let mut second = next().await.unwrap();
+            let later = second.bind_post_stops(std::slice::from_ref(bot.config())).unwrap();
+            stops[0].cancel();
+            runtime.run(second, &|_| {}).await;
+            assert_eq!(bot.requests().len(), 1);
+            later[0].cancel();
+            assert_eq!(later[0].outcome(), Some(PostOutcome::Succeeded), "a late Stop cannot rewrite a finished turn");
+        });
+    }
 
     #[test]
     fn review_turn_keeps_read_access_and_rejects_a_replaced_reviewer() {

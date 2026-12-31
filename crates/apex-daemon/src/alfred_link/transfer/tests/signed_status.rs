@@ -13,6 +13,11 @@ const THREAD: &str = "target-only";
 
 #[derive(Clone, Copy, PartialEq)]
 enum Scenario {
+    Launch,
+    StopRunning,
+    RestartRunning,
+    ChangeWorker,
+    StopOffline,
     Restart,
     RemoveSender,
     Cancel,
@@ -120,6 +125,27 @@ async fn signed_status_finishing_before_body_does_not_lose_a_shared_question() -
         .unwrap()
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+async fn signed_start_runs_only_on_the_selected_computer_with_no_windows() -> Result<(), String> {
+    exercise_signed(Scenario::Launch).await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+async fn signed_start_stops_a_live_turn_and_an_offline_request() -> Result<(), String> {
+    exercise_signed(Scenario::StopRunning).await?;
+    exercise_signed(Scenario::StopOffline).await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+async fn signed_start_reopening_an_attempted_job_never_runs_it_twice() -> Result<(), String> {
+    exercise_signed(Scenario::RestartRunning).await
+}
+
+#[tokio::test]
+async fn signed_start_never_adopts_another_worker_under_the_same_id() -> Result<(), String> {
+    exercise_signed(Scenario::ChangeWorker).await
+}
+
 async fn exercise_signed(case: Scenario) -> Result<(), String> {
     let (mac, pc, server, mobile) = tokio::join!(endpoint(), endpoint(), endpoint(), endpoint());
     let (main, mac_key, pc_key, mac_link, pc_link) =
@@ -178,6 +204,29 @@ async fn exercise_signed(case: Scenario) -> Result<(), String> {
     let (dst, dst_id) = temp.machine("pc");
     let (hub, owner) = temp.machine("home");
     seed_alfred_status_thread(&dst, &dst_id, THREAD)?;
+    use apex_host::test_support::{alfred_worker_threads, seed_alfred_worker};
+    let start = matches!(
+        case,
+        Scenario::Launch
+            | Scenario::StopRunning
+            | Scenario::RestartRunning
+            | Scenario::ChangeWorker
+            | Scenario::StopOffline
+    );
+    let listener = if matches!(case, Scenario::StopRunning | Scenario::RestartRunning) {
+        Some(tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap())
+    } else {
+        None
+    };
+    if start {
+        let backend = match &listener {
+            Some(server) => {
+                json!({"kind":"open_ai_compatible","base_url":format!("http://{}/v1",server.local_addr().unwrap()),"model":"held"})
+            }
+            None => json!({"kind":"scripted","lines":["Headless answer."]}),
+        };
+        seed_alfred_worker(&dst, &dst_id, backend)?;
+    }
     if matches!(case, Scenario::Ambiguous | Scenario::DeniedCopy) {
         seed_alfred_status_thread(&src, &src_id, THREAD)?;
     }
@@ -256,6 +305,26 @@ async fn exercise_signed(case: Scenario) -> Result<(), String> {
                         .queue_message(&src, r, sign(&mac_key, &bad)?)
                         .is_err());
                 }
+                if start {
+                    let target = apex_host::one_alfred::status::ThreadTarget::local(
+                        &dst,
+                        &dst_id,
+                        "w",
+                        vec!["coder".into()],
+                    )?;
+                    doc = send_path.start_thread_document(
+                        &src,
+                        r.head(),
+                        target,
+                        "Check the build",
+                    )?;
+                    let mut bad = doc.clone();
+                    bad["kind"] = json!("alfred.chat.send.v1");
+                    bad["button"] = json!("Send");
+                    assert!(send_path
+                        .queue_message(&src, r, sign(&mac_key, &bad)?)
+                        .is_err());
+                }
                 if case == Scenario::Ordinary {
                     doc["kind"] = json!("alfred.chat.send.v1");
                     doc["button"] = json!("Send");
@@ -324,6 +393,119 @@ async fn exercise_signed(case: Scenario) -> Result<(), String> {
             status::Computer::new(&src, &source_store, &src_id, author, from_mac, true);
         let (other, origin) = dial(&mac, &server, status::ALPN).await;
         let all = [origin.clone(), peer.clone(), peer.clone()];
+        if start {
+            // The home saves the exact target while it is offline. No
+            // discovery or live connection to the sender is required.
+            assert_eq!(queue.step(&owner, &[]).await?, Progress::WaitingForComputer);
+            let ticket = queue.pending()?[0];
+            assert!(queue.cancel("another-alfred", ticket).is_err());
+            if case == Scenario::StopOffline {
+                queue.cancel(&owner, ticket)?;
+            }
+            let mut held = None;
+            for pass in 0..15 {
+                let (progress, handled) =
+                    tokio::join!(queue.step(&owner, &all[1..2]), worker.handle(local.clone()));
+                if case == Scenario::ChangeWorker && pass == 1 {
+                    assert_eq!(handled.unwrap_err(), "Changed Alfred worker or project");
+                    assert!(progress.is_err());
+                    assert!(alfred_worker_threads(&dst)?.is_empty());
+                    return Ok(());
+                }
+                let progress = match (progress, handled) {
+                    (Ok(step), Ok(())) => step,
+                    (home, computer) => {
+                        return Err(format!(
+                            "Thread step {pass} failed, home {home:?}, computer {computer:?}"
+                        ))
+                    }
+                };
+                if case == Scenario::ChangeWorker && pass == 0 {
+                    seed_alfred_worker(
+                        &dst,
+                        &dst_id,
+                        json!({"kind":"scripted","lines":["Replacement"]}),
+                    )?;
+                }
+                if pass == 0 && case == Scenario::Launch {
+                    // Restart after acceptance requires a fresh confirmation.
+                    worker =
+                        status::Computer::new(&dst, &worker_store, &dst_id, target, from_pc, false);
+                }
+                if progress == Progress::Running {
+                    if let Some(server) = &listener {
+                        if held.is_none() {
+                            held = Some(
+                                timeout(WAIT, server.accept())
+                                    .await
+                                    .map_err(|_| "No worker request")?
+                                    .unwrap(),
+                            );
+                            if case == Scenario::RestartRunning {
+                                // Lose the executor after dispatch but before a receipt.
+                                worker = status::Computer::new(
+                                    &dst,
+                                    &worker_store,
+                                    &dst_id,
+                                    target,
+                                    from_pc,
+                                    false,
+                                );
+                            } else {
+                                queue.cancel(&owner, ticket)?;
+                            }
+                        }
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                }
+                if queue.pending()?.is_empty() {
+                    break;
+                }
+            }
+            assert!(queue.pending()?.is_empty());
+            assert_eq!(queue.step(&owner, &[]).await?, Progress::Idle);
+            let result = exchange_page(&hub, &owner, message, |_, _| Ok(()));
+            let threads = alfred_worker_threads(&dst)?;
+            assert_eq!(threads.len(), usize::from(case != Scenario::StopOffline));
+            assert!(alfred_worker_threads(&src)?.is_empty());
+            assert!(alfred_worker_threads(&hub)?.is_empty());
+            if case == Scenario::RestartRunning {
+                assert!(result.is_err());
+                let saved = hub.personal_get(&owner)?;
+                assert!(saved.extra["alfredChatV1"][0]["reply"]["Unknown"].is_object());
+                assert_eq!(threads[0].client_messages.len(), 1);
+                // The original provider connection closes on retirement.
+                // No replacement request may be waiting on the listener.
+                let (mut stream, _) = held.unwrap();
+                let closed = timeout(WAIT, tokio::io::copy(&mut stream, &mut tokio::io::sink()))
+                    .await
+                    .expect("orphaned worker after restart");
+                assert!(
+                    closed.is_ok()
+                        || closed.unwrap_err().kind() == std::io::ErrorKind::ConnectionReset
+                );
+                let server = listener.unwrap().into_std().unwrap();
+                assert!(
+                    matches!(server.accept(), Err(e) if e.kind() == std::io::ErrorKind::WouldBlock)
+                );
+                return Ok(());
+            }
+            let History::Quote { text, .. } = &result?.quotes[1] else {
+                panic!("missing answer")
+            };
+            if case == Scenario::Launch {
+                assert!(text.contains("finished"), "{text}");
+                assert_eq!(threads[0].transcript[0].text, "Check the build");
+                assert_eq!(threads[0].transcript[1].text, "Headless answer.");
+                assert_eq!(threads[0].client_messages.len(), 1);
+            } else {
+                assert!(text.contains("stopped"), "{text}");
+                if case == Scenario::StopRunning {
+                    assert!(held.is_some());
+                }
+            }
+            return Ok(());
+        }
         if matches!(case, Scenario::Ordinary | Scenario::Expire) {
             assert_eq!(queue.step(&owner, &all).await?, Progress::Idle);
             assert!(queue.pending()?.is_empty());

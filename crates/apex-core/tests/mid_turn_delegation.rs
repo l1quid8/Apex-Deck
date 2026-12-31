@@ -590,6 +590,41 @@ fn a_single_agent_turn_can_hand_deck_a_command_until_the_turn_ends() {
 }
 
 #[test]
+fn a_scoped_post_cannot_detach_work_or_confirm_a_failed_cleanup() {
+    use apex_core::concurrent::PostOutcome;
+
+    struct Stuck(Arc<HeldAgent>);
+    #[async_trait]
+    impl Participant for Stuck {
+        fn config(&self) -> &ParticipantConfig { self.0.config() }
+        async fn respond(&self, request: TurnRequest, sink: DeltaSink<'_>) -> Result<Reply, ParticipantError> {
+            self.0.respond(request, sink).await
+        }
+        async fn cancel_active_turn(&self) -> Result<bool, String> {
+            Err("Still running".into())
+        }
+    }
+    let (lead, _release) = HeldAgent::new("lead");
+    let (other, _other_release) = HeldAgent::new("other");
+    let runtime = room(vec![Arc::new(Stuck(lead.clone())), other], TurnPolicy::Mention, &CheckoutWriteGate::new());
+    let mut pool = LocalPool::new();
+    let mut batch = runtime.begin_post("@lead check", None, &|_| {}).now_or_never().unwrap().unwrap();
+    let stops = batch.bind_post_stops(std::slice::from_ref(&lead.config)).unwrap();
+    start(&mut pool, &runtime, batch);
+    let request = lead.started_request(&mut pool);
+    assert!(request.command_turn.is_none());
+    assert!(request.delegation_turn.is_none());
+    runtime.stop(Some(&lead.config.id));
+    pool.run_until(async {
+        for _ in 0..80 {
+            if stops[0].outcome().is_some() { break; }
+            futures_timer::Delay::new(Duration::from_millis(25)).await;
+        }
+    });
+    assert_eq!(stops[0].outcome(), Some(PostOutcome::CleanupIncomplete));
+}
+
+#[test]
 fn stop_revokes_the_command_token() {
     let (lead, _release_lead) = HeldAgent::new("lead");
     let runtime = room(vec![lead.clone()], TurnPolicy::Mention, &CheckoutWriteGate::new());

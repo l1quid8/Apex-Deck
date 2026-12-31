@@ -157,7 +157,7 @@ impl<'a> Home<'a> {
                 return Err("Invalid queued Alfred job".into());
             }
             if let State::Finished { report, .. } = &e.state {
-                report.verify(e.ticket)?;
+                report.verify(&e.status)?;
             }
         }
         Ok(ledger)
@@ -433,7 +433,7 @@ impl<'a> Home<'a> {
         let current = e.matches(status, action)?;
         match reply {
             Reply::Pending(Some(report)) if !matches!(action, Action::Ack(_)) => {
-                report.verify(ticket)?;
+                report.verify(status)?;
                 if let State::Finished { report: saved, .. } = &e.state {
                     if saved.result != report.result {
                         return Err("Conflicting Alfred status results".into());

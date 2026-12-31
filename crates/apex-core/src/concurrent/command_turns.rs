@@ -38,7 +38,7 @@ impl CommandTurns {
 impl ConcurrentRoom {
     /// Any ordinary Full, non-Plan coding-agent turn gets a token: single-agent
     /// threads, delegated workers and agents Deck woke all qualify. Voice,
-    /// print, review and Runner turns do not.
+    /// print, review, scoped remote posts and Runner turns do not.
     pub(super) async fn open_command_turn(
         &self,
         ticket: &Ticket,
@@ -51,6 +51,8 @@ impl ConcurrentRoom {
             || request.plan
             || runner
             || ticket.origin.is_some()
+            // A detached command could outlive the signed post and its Stop.
+            || ticket.post_stop.is_some()
             || !ticket.uses_room_capabilities()
             || !profile.has_deck_cli()
         {
