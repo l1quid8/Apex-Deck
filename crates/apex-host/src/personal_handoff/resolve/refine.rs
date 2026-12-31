@@ -604,7 +604,6 @@ fn clearly_worker_role(text: &str, name: &str) -> bool {
                     | "assistant"
                     | "have"
                     | "with"
-                    | "w"
                     | "ask"
                     | "assign"
                     | "reassign"
@@ -1347,24 +1346,30 @@ impl Choices {
             return true;
         }
         let route = super::language::routing_words(human_text);
-        let named = self.workers_in_clause(current.project.as_ref(), &route);
-        if !named.is_empty() {
-            return named == workers;
+        let text = self.strip_non_worker_spans(&route);
+        // A short answer may be a title or project. Require the agent role
+        // here, even when that answer exactly matches a saved name.
+        if self.workers_in_clause(current.project.as_ref(), &route) == workers
+            && workers.iter().all(|id| clearly_worker_role(&text, &normalize_text(&self.name(id))))
+        {
+            return true;
         }
-        // Dictation sometimes splits one name in two. Verify the exact
-        // spelling and assignment framing against the full roster, so a
-        // collision with another saved name still asks who.
+        self.matches_dictated_assignment(&route, workers)
+    }
+
+    /// A model can point out shorthand or a space inserted by dictation.
+    /// Verify both the exact spelling and the assignment against the roster.
+    pub(super) fn matches_dictated_assignment(&self, route: &str, workers: &[String]) -> bool {
         let [id] = workers else { return false };
         let mut agents = self.agent_names();
         let Some(agent) = agents.iter_mut().find(|a| a.id == *id) else { return false };
         let name = normalize_text(&agent.name);
-        let text = self.strip_non_worker_spans(&route);
+        let text = self.strip_non_worker_spans(route).replace(" w/ ", " with ").replace(" w ", " with ");
         let words = text.split(|ch: char| !ch.is_alphanumeric())
             .filter(|s| !s.is_empty()).collect::<Vec<_>>();
-        let Some(pair) = words.windows(2).find(|w| name.strip_prefix(w[0]) == Some(w[1])) else {
-            return false;
-        };
-        agent.name = pair.join(" ");
+        if let Some(pair) = words.windows(2).find(|w| name.strip_prefix(w[0]) == Some(w[1])) {
+            agent.name = pair.join(" ");
+        }
         super::intent::named_workers(&text, &agents, false) == workers
     }
 

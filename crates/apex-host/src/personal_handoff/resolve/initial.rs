@@ -215,8 +215,9 @@ impl Interpretation {
             change.new_thread_title = None;
             change.new_thread = Some(true);
         }
-        // Validate the interpretation as usual, then drop any worker guess
-        // without losing a verified topic, thread or access restriction.
+        // An explicitly empty roster means the same thing as an omitted one.
+        // Keep validating nonempty IDs before removing guesses.
+        change.workers = change.workers.filter(|ids| !ids.is_empty());
         let mut next = choices.apply_choices(&draft, change)?;
         if let Some(destination) = &mut next.destination {
             if !destination.workers.is_empty()

@@ -554,7 +554,17 @@ impl crate::Host {
 
         // A complete model destination is still only a suggestion. Never carry
         // its roster into the draft unless the person chose those agents.
-        let workers = intent::named_workers(&route, &choices.agent_names(), false);
+        let mut workers = intent::named_workers(&route, &choices.agent_names(), false);
+        if workers.is_empty() {
+            if let Some(suggested) = clean.as_ref().and_then(|p| p.destination.as_ref()) {
+                if choices.matches_dictated_assignment(&route, &suggested.workers)
+                    && !suggested.workers.iter().any(|id| excluded_workers.contains(id))
+                {
+                    workers = suggested.workers.clone();
+                    confirm_required = true;
+                }
+            }
+        }
         // Agents named before a thread is chosen ride along on a placeholder.
         match destination.as_mut() {
             Some(destination) => destination.workers = workers,
@@ -772,7 +782,8 @@ impl crate::Host {
         }
         let asked = intent::named_workers(&route, &choices.agent_names(), false);
         if destination.workers.is_empty() {
-            return Err("Who should take the unassigned job?".into());
+            let job = brief.lines().next().unwrap_or_default().chars().take(80).collect::<String>();
+            return Err(format!("I didn’t start “{job}”. Send that job again and tell me who should take it."));
         }
         if let Some(extra) = destination.workers.iter().find(|id| !asked.contains(id)) {
             return Err(format!("one of the jobs used {}, who you didn't name.", choices.name(extra)));

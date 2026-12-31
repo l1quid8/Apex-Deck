@@ -728,15 +728,49 @@ async fn unnamed_agent_cannot_be_supplied_by_a_model_title_update() {
     naming_thread(&f, &fake).await;
     let draft = f.get().pending_handoffs[0].clone();
     alfred_says(&fake, serde_json::json!({"reply":"","handoffUpdate":{
-        "draftId":draft.id, "revision":draft.revision, "newThreadTitle":"Icon grid", "workers":["mythos"]
+        "draftId":draft.id, "revision":draft.revision, "newThreadTitle":"methos", "workers":["mythos"]
     }}));
-    let who = say(&f, &fake, "title", "Hmm, let’s go with “Icon grid”.").await;
+    let who = say(&f, &fake, "title", "methos").await;
     assert!(who.contains("Who should take it"), "{who}");
     let draft = f.get().pending_handoffs[0].clone();
     let destination = draft.destination.unwrap();
-    assert_eq!(destination.new_thread_title.as_deref(), Some("Icon grid"));
+    assert_eq!(destination.new_thread_title.as_deref(), Some("methos"));
     assert!(destination.workers.is_empty());
     assert!(f.host.assistant_tasks.list(None).unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn shorthand_agent_in_a_clean_proposal_is_confirmed_only_when_named() {
+    for choice in ["w/ Methos", "with meth os"] {
+        let f = Fixture::new();
+        let project = phone_agents(&f);
+        let fake = Fake::new(true);
+        let mut job = review_job(&project, "Review login", None, Some("Login"));
+        job["destination"]["workers"] = serde_json::json!(["mythos"]);
+        alfred_says(&fake, serde_json::json!({"reply":"Started.","delegations":[job]}));
+        let words = format!("Review login {choice} in a new thread called “Login”. No edits.");
+        let plan = say(&f, &fake, "job", &words).await;
+        assert_eq!(f.get().pending_handoffs[0].missing, HandoffSlot::Confirm, "{plan}");
+        assert!(plan.contains("Methos") && plan.contains("Login"), "{plan}");
+        assert!(f.host.assistant_tasks.list(None).unwrap().is_empty());
+    }
+}
+
+#[tokio::test]
+async fn mixed_batch_identifies_the_job_that_needs_an_agent() {
+    let f = Fixture::new();
+    let project = phone_agents(&f);
+    let fake = Fake::new(true);
+    let mut second = review_job(&project, "Review logout", Some(THREAD), None);
+    second["destination"]["workers"] = serde_json::json!([]);
+    alfred_says(&fake, serde_json::json!({"reply":"On it.","delegations":[
+        review_job(&project, "Review login", None, Some("Login")), second
+    ]}));
+    let reply = say(&f, &fake, "batch", "Have Opussy review login. Also review logout. No edits.").await;
+    assert!(reply.contains("Review logout") && reply.contains("tell me who should take it"), "{reply}");
+    let jobs = f.host.assistant_tasks.list(None).unwrap();
+    assert_eq!(jobs.len(), 1);
+    assert_eq!(jobs[0].brief, "Review login");
 }
 
 #[tokio::test]
@@ -782,7 +816,8 @@ async fn contextual_handoff_uses_the_topic_before_the_follow_up_and_waits_for_a_
         } else {
             fake.say(r#"{"reply":"I handed it off."}"#);
         }
-        alfred_says(&fake, serde_json::json!({"intent":"handoff","referenceEventId":reference,"workers":["mythos"]}));
+        let workers = if lookup { vec![] } else { vec!["mythos"] };
+        alfred_says(&fake, serde_json::json!({"intent":"handoff","referenceEventId":reference,"workers":workers}));
         let words = if outside {
             "Alright, we'll pass that off to an agent and start building it."
         } else {
