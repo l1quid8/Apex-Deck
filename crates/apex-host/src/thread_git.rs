@@ -824,6 +824,7 @@ pub(crate) mod ship;
 pub use github::checks;
 pub(crate) use github::{check_state_passed, find_pr, observe_pr, FAILED_CHECK_STATES};
 pub use github::preflight::{Light, Line, Readiness};
+pub(crate) use github::preflight::ensure_new_pull;
 pub use github::readiness;
 #[cfg(test)]
 pub(crate) use github::{fake_checks, fake_readiness};

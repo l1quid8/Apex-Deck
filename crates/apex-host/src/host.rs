@@ -9212,15 +9212,7 @@ impl Host {
                         // slow GitHub need not hold up agents in this checkout.
                         drop(_lease);
                         drop(_action);
-                        let out = open_pr::open_pull_request(
-                            data,
-                            &root,
-                            &w.repo,
-                            &w.branch,
-                            "main",
-                            &w.head,
-                        )
-                        .await?;
+                        let out = open_pr::open_pull_request(data, &w).await?;
                         // Refresh readiness in place so the card updates cleanly.
                         let ready = crate::thread_git::readiness(data, &w).await;
                         if let Some(pr) = ready.pr.or_else(|| open_pr::output_pull(&out).map(|(_, number)| number)) {
