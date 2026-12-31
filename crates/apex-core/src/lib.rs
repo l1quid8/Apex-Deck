@@ -58,7 +58,7 @@ pub use types::{
     PlanWindow, ResetCredit, ResetCredits, Speaker, TokenTotals,
 };
 pub use view::{render_conversation, render_follow_up, render_prompt, render_view, render_view_after, set_user_identity, system_prompt, user_identity, Role, ViewTurn, ANTIGRAVITY_PROGRESS_INSTRUCTIONS, PASS_TOKEN};
-pub use view::{ClientCapabilities, GeneratedUiClientCapability, GeneratedUiCapability};
+pub use view::{agent_label, ClientCapabilities, GeneratedUiClientCapability, GeneratedUiCapability};
 
 pub mod deck_skills;
 pub mod server_request;

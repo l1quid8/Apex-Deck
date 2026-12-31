@@ -30,7 +30,7 @@ async fn finds_message_newest_first() {
     assert_eq!(messages.iter().map(|hit| hit["at"].as_u64().unwrap()).collect::<Vec<_>>(), [30, 20]);
     let newest = messages[0];
     assert_eq!(newest["roomTitle"], "Release handoff");
-    assert_eq!(newest["target"], json!({"type": "message", "room": "handoff", "roomKind": "work", "seq": 1, "originSeq": 101, "clientMessageId": "handoff-m1", "speaker": "ada"}));
+    assert_eq!(newest["target"], json!({"type": "message", "room": "handoff", "roomKind": "work", "seq": 1, "originSeq": 101, "clientMessageId": "handoff-m1", "speaker": "Former agent"}));
     // The spans point at the word inside the snippet, in characters.
     let snippet: Vec<char> = newest["snippet"].as_str().unwrap().chars().collect();
     let span = &newest["ranges"][0];
@@ -40,6 +40,21 @@ async fn finds_message_newest_first() {
     assert_eq!(reply["totals"]["message"], json!({"count": 2, "exact": true}));
     // The thread named for the word is a name hit, not a message hit.
     assert_eq!(targets(&hits(&reply, "thread")), [json!({"type": "room", "room": "qa", "roomKind": "work"})]);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn search_uses_a_departed_copys_saved_name() {
+    let f = fixture("former-name");
+    let id = "agent-aaa-copy2-123abc";
+    f.room("history", "History", None, &[(id, "installer ready", 10)]);
+    let mut saved = f.host.store().room("history").unwrap().unwrap();
+    saved.snapshot.former_participants.push(apex_core::FormerParticipant {
+        id: apex_core::ParticipantId::new(id), display_name: "Nova".into(), mention: "nova".into(),
+    });
+    f.host.store().save_room("history", &saved).unwrap();
+    f.open("a").await;
+    let reply = f.find("a", "installer").await;
+    assert_eq!(hits(&reply, "message")[0]["target"]["speaker"], "Nova");
 }
 
 #[tokio::test(flavor = "multi_thread")]

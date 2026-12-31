@@ -116,6 +116,10 @@ fn brief_words_count_needs_and_work() {
 #[test]
 fn only_a_plain_catch_up_skips_the_model() {
     assert!(brief::asks_to_catch_up("Hey Ada, catch me up please", "Ada"));
+    assert!(brief::asks_to_catch_up("Hey Ada, status update please!", "Ada"));
+    assert!(brief::asks_to_catch_up("Could you show me my briefing?", "Ada"));
+    assert!(!brief::asks_to_catch_up("Status update on the login fix", "Ada"));
+    assert!(!brief::asks_to_catch_up("Show my briefing and hand it off", "Ada"));
     assert!(!brief::asks_to_catch_up("catch me up on the release thread", "Ada"));
 }
 

@@ -4643,6 +4643,7 @@ impl Host {
             }
             let mut saved = checkpoint.clone();
             saved.snapshot.participants = participants.clone();
+            saved.snapshot.former_participants = room.former_participants().to_vec();
             saved.snapshot.agent_copies = room.agent_copies().clone();
             saved.snapshot.untagged_responders = room.untagged_responders();
             saved.snapshot.import_profiles = room.import_profiles().clone();
@@ -5539,9 +5540,7 @@ impl Host {
                     .and_then(shown)
             })
     }
-    /// The names agents go by now in `thread` (falling back to former members
-    /// so kicked original workers still keep their names), for text a person or
-    /// a model reads; an id stands in only for an agent the thread never knew.
+    /// Names for text a person or model reads, including departed workers.
     pub(crate) fn agent_names(&self, thread: &str, ids: &[String]) -> Vec<String> {
         let (participants, former) = self
             .handle(thread)
@@ -5563,17 +5562,17 @@ impl Host {
             .unwrap_or_default();
         ids.iter()
             .map(|id| {
-                participants
+                let name = participants
                     .iter()
                     .find(|p| p.id.as_str() == id)
-                    .map(|p| p.display_name.clone())
+                    .map(|p| p.display_name.as_str())
                     .or_else(|| {
                         former
                             .iter()
                             .find(|p| p.id.as_str() == id)
-                            .map(|p| p.display_name.clone())
-                    })
-                    .unwrap_or_else(|| id.clone())
+                            .map(|p| p.display_name.as_str())
+                    });
+                apex_core::agent_label(id, name).to_owned()
             })
             .collect()
     }
@@ -13977,6 +13976,8 @@ mod host_tests {
             );
             let saved = host.store.room("r").unwrap().unwrap();
             assert_eq!(saved.snapshot.participants.len(), 1);
+            assert_eq!(saved.snapshot.former_participants[0].id, cast);
+            assert_eq!(state["snapshot"]["formerParticipants"][0]["display_name"], "cast");
             assert_eq!(saved.snapshot.changes.len(), 1);
             assert!(
                 !handle.runtime.targets("@cast hello").await.contains(&cast),
@@ -14988,7 +14989,7 @@ mod host_tests {
         // A renamed agent keeps its id; text names it as the thread does now.
         assert_eq!(
             host.agent_names("pane-1", &["keystone".into(), "gone".into()]),
-            vec!["Asstra".to_owned(), "gone".to_owned()]
+            vec!["Asstra".to_owned(), "Former agent".to_owned()]
         );
         // A title set only on the open pane (a phone rename) still counts.
         assert_eq!(host.thread_title("pane-1"), None);

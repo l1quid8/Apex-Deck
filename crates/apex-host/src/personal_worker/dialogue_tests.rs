@@ -675,6 +675,107 @@ async fn a_new_request_gets_its_own_turn_exactly_once_after_a_pending_choice() {
 }
 
 #[tokio::test]
+async fn contextual_handoff_uses_the_topic_before_the_follow_up_and_waits_for_a_plan() {
+    for (lookup, outside) in [(true, true), (false, true), (false, false)] {
+        let f = Fixture::new();
+        if outside {
+            older_outside_text(&f);
+        } else {
+            phone_agents(&f);
+        }
+        let fake = Fake::new(true);
+        let topic = "Do I have to say catch me up to pull up the briefing or can I use other words?";
+        fake.say(r#"{"reply":"Only the first phrase works."}"#);
+        say(&f, &fake, "topic", topic).await;
+        let reference = f.get().events.last().unwrap().id.clone();
+        fake.say(r#"{"reply":"Yes. Add natural phrases for the briefing."}"#);
+        say(&f, &fake, "opinion", "In your opinion, should we fix that?").await;
+        if lookup {
+            alfred_says(&fake, app_call("app.agent.list", serde_json::json!({})));
+        }
+        if lookup || !outside {
+            fake.say(r#"{"reply":"Done","handoffDraft":{"brief":"Unverified proposal"}}"#);
+        } else {
+            fake.say(r#"{"reply":"I handed it off."}"#);
+        }
+        alfred_says(&fake, serde_json::json!({"intent":"handoff","referenceEventId":reference}));
+        let words = if outside {
+            "Alright, we'll pass that off to an agent and start building it."
+        } else {
+            "Hand it over to a teammate."
+        };
+        let question = say(&f, &fake, "phone:delegate", words).await;
+        assert!(question.contains("New thread"), "lookup={lookup}, outside={outside}: {question}");
+        let a = f.get();
+        let draft = &a.pending_handoffs[0];
+        assert_eq!(draft.brief, format!("{topic}\n\n{words}"));
+        assert!(draft.confirm_required);
+        {
+            let requests = fake.requests.lock().unwrap();
+            let check = requests.last().unwrap();
+            assert!(check.system.contains(topic) && check.system.contains(&reference));
+            assert!(check.admin.is_none() && check.computer.is_none());
+            for outside in ["Unverified proposal", "An older thread summary", "Add natural phrases"] {
+                assert!(!check.system.contains(outside));
+            }
+        }
+        say(&f, &fake, "place", "New thread").await;
+        say(&f, &fake, "title", "Briefing phrases").await;
+        let plan = say(&f, &fake, "agent", "Opussy").await;
+        assert!(plan.contains(topic) && plan.contains("Briefing phrases"), "{plan}");
+        assert!(f.host.assistant_tasks.list(None).unwrap().is_empty());
+        say(&f, &fake, "confirm", "Yes.").await;
+        let tasks = f.host.assistant_tasks.list(None).unwrap();
+        assert_eq!(tasks.len(), 1, "{}", last_reply(&f));
+        assert_eq!(tasks[0].brief, draft.brief);
+        assert_eq!(tasks[0].workers, ["jigga"]);
+        assert!(f.get().pending_handoffs.is_empty());
+    }
+}
+
+#[tokio::test]
+async fn contextual_handoff_needs_a_verified_topic_and_a_bare_yes_is_not_a_job() {
+    let f = Fixture::new();
+    older_outside_text(&f);
+    let fake = Fake::new(true);
+    let proposal = r#"{"reply":"Done","handoffDraft":{"brief":"Unverified proposal"}}"#;
+    fake.say(proposal);
+    fake.say(r#"{"intent":"handoff"}"#);
+    let reply = say(&f, &fake, "missing", "Hand it off to a teammate.").await;
+    assert!(reply.contains("work on"), "{reply}");
+    assert!(f.get().pending_handoffs.is_empty());
+    fake.say(proposal);
+    let reply = say(&f, &fake, "orphan", "Yes.").await;
+    assert!(reply.contains("don’t have a handoff plan"), "{reply}");
+    fake.say(r#"{"reply":"Done","handoffDraft":{"brief":"Unverified"},"remember":[{"text":"Not requested"}]}"#);
+    let reply = say(&f, &fake, "mixed", "Hand it off to an agent").await;
+    assert!(reply.contains("work on"), "{reply}");
+    assert!(f.get().pending_handoffs.is_empty());
+    assert!(f.host.assistant_tasks.list(None).unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn contextual_handoff_status_request_shows_the_brief_without_proposing_work() {
+    let f = Fixture::new();
+    older_outside_text(&f);
+    let fake = Fake::new(true);
+    for (id, words) in [("phone:status", "Status update"), ("phone:brief", "Show my briefing")] {
+        say(&f, &fake, id, words).await;
+        assert_eq!(fake.reason_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(f.get().messages.last().unwrap().card, Some(crate::alfred::home::Card::Brief));
+    }
+    assert!(f.get().pending_handoffs.is_empty());
+    assert!(f.host.assistant_tasks.list(None).unwrap().is_empty());
+
+    let f = Fixture::new();
+    naming_thread(&f, &fake).await;
+    let reply = say(&f, &fake, "thread-name", "Status update").await;
+    assert!(reply.contains("Opussy"), "{reply}");
+    let draft = f.get().pending_handoffs.pop().unwrap();
+    assert_eq!(draft.destination.unwrap().new_thread_title.as_deref(), Some("Status update"));
+}
+
+#[tokio::test]
 async fn prior_human_question_survives_reports_and_a_correction_to_saved_work() {
     let f = Fixture::new();
     older_outside_text(&f);

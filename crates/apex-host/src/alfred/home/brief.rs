@@ -214,6 +214,11 @@ impl crate::Host {
         if event.saved_reply.is_some()
             || !matches!(&event.source, EventSource::Human { text: source, .. } if source == text)
             || !asks_to_catch_up(text, &assistant.name)
+            // "Status update" can also be the title Alfred just asked for.
+            || assistant.pending_handoffs.iter().any(|draft| {
+                draft.missing == crate::personal_handoff::HandoffSlot::Thread
+                    && draft.destination.as_ref().is_some_and(|d| d.new_thread && d.new_thread_title.is_none())
+            })
         {
             return Ok(false);
         }

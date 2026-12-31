@@ -187,12 +187,17 @@ pub(super) fn scan(host: &Host, query: &Query, request: &SearchRequest, cancel: 
                     continue;
                 }
             };
-            let (chat, folder, names) = match place {
+            let (chat, folder, mut names) = match place {
                 Some(place) => (place.chat, place.project_cwd.or(place.cwd), place.names),
                 None => (text.chat, text.project_cwd.clone().or_else(|| text.cwd.clone()), text.names.clone()),
             };
             if !in_scope(folder.as_deref()) {
                 continue;
+            }
+            // Former names are transcript metadata only. Live names from the
+            // protected roster always take precedence over the room file.
+            for (id, name) in &text.former_names {
+                names.entry(id.clone()).or_insert_with(|| name.clone());
             }
             let title = meta.map(|meta| meta.title.trim()).filter(|title| !title.is_empty())
                 .or_else(|| pane_titles.get(id.as_str()).map(|title| title.trim()).filter(|title| !title.is_empty()))
@@ -236,7 +241,7 @@ pub(super) fn scan(host: &Host, query: &Query, request: &SearchRequest, cancel: 
                 let Some(ranges) = query.matches(&line.text) else { continue };
                 let speaker = match &line.by {
                     None => "You".to_owned(),
-                    Some(id) => room.names.get(id).filter(|name| !name.trim().is_empty()).cloned().unwrap_or_else(|| id.clone()),
+                    Some(id) => apex_core::agent_label(id, room.names.get(id).map(String::as_str)).to_owned(),
                 };
                 let mut hit = text_hit(SearchKind::Message, room.title.clone(), &line.text, &ranges, line.at, room.project.clone(), SearchTarget::Message {
                     room: room.id.clone(), room_kind: room.kind.into(), seq: line.seq, origin_seq: line.origin_seq,
