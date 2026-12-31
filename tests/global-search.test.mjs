@@ -240,6 +240,14 @@ test('the query matches as the daemon does', () => {
 const said = (seq, text, extra = {}) => ({ seq, text, speaker: { kind: 'human' }, ...extra });
 const bot = (seq, text, extra = {}) => ({ seq, text, speaker: { kind: 'bot', id: 'null', name: 'Null' }, ...extra });
 
+test('a search hit can still land on a departed or unknown speaker', () => {
+  const messages = [bot(0, 'ok', { clientMessageId: 'a' })];
+  const target = { clientMessageId: 'a', speaker: 'Nova' };
+  assert.deepEqual(resolveMessage(messages, target, new Map([['null', 'Nova']])), { seq: 0 });
+  assert.deepEqual(resolveMessage(messages, target, new Map()), { changed: true });
+  assert.deepEqual(resolveMessage(messages, { ...target, speaker: 'Former agent' }, new Map()), { seq: 0 });
+});
+
 test('duplicate_phrase_lands_on_the_clicked_one', () => {
   const messages = [said(0, 'run the installer', { clientMessageId: 'a' }), bot(1, 'ok'), said(2, 'run the installer', { clientMessageId: 'b' })];
   assert.deepEqual(resolveMessage(messages, { type: 'message', room: 'r', roomKind: 'work', seq: 2, originSeq: null, clientMessageId: 'b', speaker: 'You' }), { seq: 2 });

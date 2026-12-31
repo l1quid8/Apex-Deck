@@ -20,7 +20,7 @@ test('a popped-out chat waits for Deck, approves for both windows, and never clo
     const state=()=>({...(window.fixture?.imported?{legacy:{sourceSha256:'a'.repeat(64),importedAtMs:1,verified:false}}:{}),recovery_seq:1,snapshot:{participants:[bot],options:{policy:'mention',max_bot_hops:3},transcript:[]},active:['bot'],approvals:[{id:'bot',request:'req-1',action:{kind:'command',title:'Run ls',detail:'ls'}}]});
     window.fixture={calls:[],misses:0,listeners:[],imported:false,
       importedRecords(){this.imported=true;announceImport();},
-      mount(attach){root.render(React.createElement(ChatPane,{pane:{id:'r1',workspaceId:'w1',kind:'chat',title:'Thread'},cwd:'/tmp/project',agents:[],backend,focused:true,onActivity(){},profiles:[],onProfilesChange(){},disabledProviders:[],attach}));},
+      mount(attach){root.render(React.createElement(ChatPane,{pane:{id:'r1',workspaceId:'w1',kind:'chat',title:'Thread'},cwd:'/tmp/project',agents:[],backend,focused:true,onActivity(){},profiles:[{...bot,display_name:'Legacy'}],onProfilesChange(){},disabledProviders:[],attach}));},
       unmount(){root.render(null);},
       emit(event){this.listeners.forEach(fn=>fn('r1',event));},
       count(name){return this.calls.filter(c=>c[0]===name).length;}};
@@ -92,6 +92,12 @@ test('a popped-out chat waits for Deck, approves for both windows, and never clo
         await wait(deck,()=>document.body.textContent.includes('Fresh message after import'),'new message after import refresh');
         assert.equal(await run(deck,()=>document.querySelectorAll('.legacy-room-marker summary').length),1,'refresh retains one historical room marker');
         assert.equal(await run(deck,()=>Array.from(document.querySelectorAll('.bubble')).filter(node=>node.textContent.includes('Fresh message after import')).some(node=>node.querySelector('.legacy-badge'))),false,'new message does not inherit historical record badge');
+        // One React batch, with the older global profile still present.
+        await run(deck,()=>{
+          window.fixture.emit({type:'participant_changed',participant:{id:'bot',display_name:'Nova',backend:{kind:'scripted',lines:[]}}});
+          window.fixture.emit({type:'participants_changed',participants:[]});
+        });
+        await wait(deck,()=>document.querySelector('.bubble[data-seq="7"] .speaker')?.textContent==='Nova','last saved thread name after removal');
         await run(deck,()=>window.fixture.unmount());
         await wait(deck,()=>window.fixture.count('roomClose')===1,'Deck closes its own room');
         console.log('Chat attach Chromium checks passed'); app.exit(0);

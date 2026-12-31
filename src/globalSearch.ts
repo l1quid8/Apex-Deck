@@ -1,3 +1,5 @@
+import { speakerLabel } from "./copyNames.ts";
+
 // Search Deck: one question asked of every machine, merged as each answers.
 //
 // Each machine's daemon searches its own saved history (crates/apex-host/src/search.rs).
@@ -358,7 +360,7 @@ export function resolveMessage(messages: Said[], target: MessageTarget, names?: 
   const fits = (m: Said) => {
     if (m.speaker.kind === "human" || target.speaker === "You") return m.speaker.kind === "human" && target.speaker === "You";
     if (!names || m.speaker.id == null) return true;
-    return (names.get(m.speaker.id)?.trim() || m.speaker.id) === target.speaker;
+    return speakerLabel(m.speaker.id, names.get(m.speaker.id)) === target.speaker;
   };
   const one = (same: Said[]): { seq: number } | { changed: true } => (same.length === 1 ? { seq: same[0].seq } : { changed: true });
   if (target.clientMessageId) return one(messages.filter((m) => m.clientMessageId === target.clientMessageId && (target.originSeq == null || m.originSeq === target.originSeq) && fits(m)));

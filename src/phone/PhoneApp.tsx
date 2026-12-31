@@ -239,7 +239,7 @@ import { PhoneUsage } from "./PhoneUsage";
 import { PhoneFinance, type FinancePage } from "./PhoneFinance";
 import { loadFinanceShowBalances, saveFinanceShowBalances } from "./financePrivacy";
 import { applyReadingPlace, isAtBottom, namedPlace, placeInThread, readReadingPlace, type ReadingPlace } from "../transcriptPlace";
-import { agentLabel, copiesUnderOriginals, copyOriginalId } from "../copyNames";
+import { agentLabel, changeRoster, copiesUnderOriginals, copyOriginalId, speakerLabel, threadNames, type ThreadRoster } from "../copyNames";
 
 const NO_ASKS: ThreadAsks = { questions: [], offer: null };
 /** Pictures shown lately, across threads, so swiping back doesn't fetch them again. */
@@ -299,14 +299,14 @@ const COPIED_MS = 1500;
 /** The thread a button was drawn for: a room id and the machine it came from. */
 type ShownThread = { id: string; hostId: string };
 type SavedStepsFor = { id: string; hostId: string; index: import("../types").StepsIndex | null };
-type Room = {
+type Room = ThreadRoster<Person> & {
   /** Authenticated connection that delivered this snapshot. Never inferred from a cached transcript. */
   cardSession?: string;
   assistantTaskId?: string | null;
   holds?: RoomSnapshot["participantHolds"];
   interrupted?: ReturnType<typeof interruptedWorkReplies>;
   /** The room and the machine it came from: two machines can each have a room with the same id. */
-  id: string; hostId: string; runId?: string; messages: Message[]; approvals: { id: string; request: string; action: import("../types").ProposedAction }[]; participants: Person[]; asks: ThreadAsks; plan: boolean; policy: TurnPolicy;
+  id: string; hostId: string; runId?: string; messages: Message[]; approvals: { id: string; request: string; action: import("../types").ProposedAction }[]; asks: ThreadAsks; plan: boolean; policy: TurnPolicy;
   /** Each bot's turn in progress, with its reply so far. */
   working: PhoneWorking;
   progress?: TurnProgress;
@@ -423,6 +423,14 @@ function readDrafts(): Record<string, Draft> {
 }
 
 const toPerson = (config: ParticipantConfig): Person => ({ id: config.id, display_name: config.display_name, look: config.appearance ?? legacyAppearance(config.id) });
+
+function withRoster(room: Room, configs: ParticipantConfig[]): Room {
+  return { ...room, configs, ...changeRoster(room, configs.map(toPerson)) };
+}
+
+function roomAgentLabel(room: Room | null | undefined, id: string): string {
+  return agentLabel(id, room?.participants ?? [], room?.formerParticipants);
+}
 const TOOL_WORDS: Record<string, string> = { claude_code: "Claude Code", codex: "Codex", gemini: "Antigravity", grok: "Grok", muse: "Muse Code" };
 /** What a saved bot runs on, in a few words. */
 function toolWords(config: ParticipantConfig): string {
@@ -2051,6 +2059,12 @@ export function PhoneApp() {
   // an untagged follow-up behind its own pending @tag, which its machine hasn't been sent yet and can't know about.
   const rostersRef = useRef(new Map<string, Pick<Room, "participants" | "policy">>());
   if (room) rostersRef.current.set(queueKey(room.hostId, room.id), { participants: room.participants, policy: room.policy });
+  const workingName = (id: string, hostId: string, roomId: string) => {
+    const name = rostersRef.current.get(queueKey(hostId, roomId))?.participants.find(p => p.id === id)?.display_name
+      ?? findRoom(catalogRef.current, hostId, roomId)?.bots.find(p => p.id === id)?.name
+      ?? rosterFor(hostId)?.profiles.find(p => p.id === id)?.display_name;
+    return name ? speakerLabel(id, name) : "Agent";
+  };
   const phoneVoiceRef = useRef<PhoneVoice | null>(null);
   if (!phoneVoiceRef.current) phoneVoiceRef.current=createPhoneVoice({
     callAvailable, restoreCapture,
@@ -2623,7 +2637,7 @@ export function PhoneApp() {
       const kept = isChatSpace(openPane.workspaceId) && !sameShown && !copy ? delivery.snapshot().chats[chatIdFor(openHostId, openPane.id)] : undefined;
       if (kept && kept.machine.id === openHostId && kept.room === openPane.id) {
         const snap = kept.snapshot;
-        setRoom({ id: openPane.id, hostId: openHostId, messages: snap.transcript, approvals: [], participants: snap.participants.map(toPerson), asks: NO_ASKS, plan: false, policy: snap.options.policy,
+        setRoom({ id: openPane.id, hostId: openHostId, messages: snap.transcript, approvals: [], participants: snap.participants.map(toPerson), formerParticipants: snap.formerParticipants, asks: NO_ASKS, plan: false, policy: snap.options.policy,
           working: {}, configs: snap.participants, fill: {}, plans: {}, credits: {}, used: snap.usage ?? {}, pins: snap.pins ?? [], compaction: snap.compaction ? { by: null, ...snap.compaction } : null, startedFrom: snap.subThreadSeed ?? null, stale: true });
         return;
       }
@@ -2664,8 +2678,6 @@ export function PhoneApp() {
       },
     );
     refreshSteps.current = () => { void stepsLoader.refresh(); };
-    const settingsHeard = new Map<string, ParticipantConfig>();
-    let rosterHeard: ParticipantConfig[] | null = null;
     let loadQueue: ParticipantQueues | undefined;
     let unchanged: ReturnType<ParticipantQueues["activityGuard"]> | undefined;
     let holdsChanged = false;
@@ -2700,7 +2712,9 @@ export function PhoneApp() {
       const working = workingFrom(state.active, Date.now(), state.progress, state.streams, state.activity);
       rejoinHeldAccess(accessHeld, `${openHostId}:${openPane.id}:`, state.snapshot, working);
       keepAccessHeld();
-      const configs = (rosterHeard ?? state.snapshot.participants).map(config => settingsHeard.get(config.id) ?? config);
+      // Recovery replays any newer roster events after this snapshot. Events
+      // from a previous load must not override a later saved rename.
+      const configs = state.snapshot.participants;
       setRoom((current) => ({
         id: openPane.id,
         hostId: openHostId,
@@ -2711,6 +2725,7 @@ export function PhoneApp() {
         messages: state.snapshot.transcript,
         approvals: state.approvals,
         participants: configs.map(toPerson),
+        formerParticipants: state.snapshot.formerParticipants,
         runId: state.runId,
         asks: restoreQuestions({}, openPane.id, state, Date.now())[openPane.id] ?? NO_ASKS,
         plan: Boolean(state.plan ?? state.snapshot.plan),
@@ -2752,10 +2767,12 @@ export function PhoneApp() {
       if (event.type === "state_changed" && !chatHost && host.supports("participant_holds_v1")) { void holdRefresh.refresh(); return; }
       // The host saves a reply's steps just after it announces the reply, so look again when the bot or the thread goes idle.
       if (event.type === "participant_idle" || event.type === "idle") void stepsLoader.refresh();
-      if (event.type === "participants_changed") { rosterHeard = event.participants; settingsHeard.clear(); }
-      if (event.type === "participants_changed") setRoom((current) => current && current.id === id ? { ...current, configs: event.participants, participants: event.participants.map(toPerson) } : current);
-      if (event.type === "participant_changed") settingsHeard.set(event.participant.id, event.participant);
-      if (event.type === "participant_changed") setRoom((current) => current && current.id === id ? { ...current, configs: current.configs.map((config) => config.id === event.participant.id ? event.participant : config), participants: current.participants.map((person) => person.id === event.participant.id ? toPerson(event.participant) : person) } : current);
+      if (event.type === "participants_changed" || event.type === "participant_changed") {
+        setRoom(current => current && current.id === id && current.hostId === openHostId
+          ? withRoster(current, event.type === "participants_changed" ? event.participants
+            : current.configs.map(config => config.id === event.participant.id ? event.participant : config))
+          : current);
+      }
       if (event.type === "message_added") {
         // A different message under a number already taken is a host bug,
         // never a replay: it is still dropped, but said in the console. The
@@ -2780,7 +2797,7 @@ export function PhoneApp() {
         credits: event.reset_credits ? { ...current.credits, [event.provider]: event.reset_credits } : current.credits,
       } : current);
       if (event.type === "journal_warning") setNotice(event.error);
-      if (event.type === "failed") setNotice(`${roomRef.current?.participants.find((person) => person.id === event.id)?.display_name ?? event.id} couldn't reply: ${event.error}`);
+      if (event.type === "failed") setNotice(`${roomAgentLabel(roomRef.current, event.id)} couldn't reply: ${event.error}`);
       if (followHeldAccess(accessHeld, `${openHostId}:${id}:`, event)) keepAccessHeld();
       setCuts((all) => { const now = all[key]; const next = now && applyCutEvent(now, event); return !now || next === now ? all : { ...all, [key]: next }; });
       setRoom((current) => {
@@ -3257,11 +3274,10 @@ export function PhoneApp() {
       await host.backend.roomAddParticipant(at.id, config);
     }
     setRoom((current) => current && current.id === at.id && current.hostId === at.hostId &&
-      current.cardSession === at.cardSession && current.assistantTaskId === at.assistantTaskId ? {
-      ...current,
-      configs: remove ? current.configs.filter((item) => item.id !== config.id) : [...current.configs.filter((item) => item.id !== config.id), config],
-      participants: remove ? current.participants.filter((item) => item.id !== config.id) : [...current.participants.filter((item) => item.id !== config.id), toPerson(config)],
-    } : current);
+      current.cardSession === at.cardSession && current.assistantTaskId === at.assistantTaskId
+      ? withRoster(current, remove ? current.configs.filter(item => item.id !== config.id)
+        : current.configs.some(item => item.id === config.id) ? current.configs : [...current.configs, config])
+      : current);
     if (chat) await refreshChats(at.hostId).catch(() => {});
     return remove && !assigned && !dismiss;
   }
@@ -3368,7 +3384,8 @@ export function PhoneApp() {
           if (await backend.roomUpdateParticipant(paneId, next, base, folder)) return;
           // An older machine doesn't say what it saved, so ask. The save itself went through, so this may fail.
           const actual = (await read(backend).catch(() => undefined)) ?? next;
-          setRoom((current) => current && current.id === paneId ? { ...current, configs: current.configs.map((config) => config.id === botId ? actual : config) } : current);
+          setRoom(current => current && current.id === paneId && current.hostId === hostId
+            ? withRoster(current, current.configs.map(config => config.id === botId ? actual : config)) : current);
         },
       });
       turnSaves.current.set(key, save);
@@ -3431,7 +3448,7 @@ export function PhoneApp() {
         if (busy) { setNotice(CLEAR_BUSY); return; }
         await host.backend.roomClear(pane.id);
         clearBox();
-        setRoom((current) => current && current.id === pane.id && current.hostId === host.machine.id ? { ...current, messages: [], pins: [], asks: NO_ASKS, compaction: null } : current);
+        setRoom((current) => current && current.id === pane.id && current.hostId === host.machine.id ? { ...current, messages: [], formerParticipants: [], pins: [], asks: NO_ASKS, compaction: null } : current);
         setNotice(CLEARED);
         return;
       case "compact": case "curate": case "curate_undo": {
@@ -3443,7 +3460,7 @@ export function PhoneApp() {
           if (command.name === "compact") { await host.backend.roomCompact(pane.id); setNotice("Compacted. The agents now see a summary; you still see every message."); }
           else if (command.name === "curate") {
             const reply = await host.backend.roomCurate(pane.id);
-            const name = agentLabel(reply.by, shown?.participants ?? []);
+            const name = roomAgentLabel(shown, reply.by);
             setNotice(curateNotice({ ...reply, by: name })?.text ?? "Done. Old messages are hidden from the agents.");
           } else setNotice(undoNotice(await host.backend.roomCurateUndo(pane.id)).text);
         } catch (error) { setNotice(failedNotice(typed, error)); }
@@ -3458,7 +3475,7 @@ export function PhoneApp() {
       }
       case "export": {
         const at = new Date();
-        const thread: ThreadExport = { title: pane.title, participants: shown?.configs ?? [], transcript: shown?.messages ?? [], pins: shown?.pins ?? [], compaction: shown?.compaction ? { summary: shown.compaction.summary, upto: shown.compaction.upto } : null };
+        const thread: ThreadExport = { title: pane.title, participants: shown?.configs ?? [], formerParticipants: shown?.formerParticipants, transcript: shown?.messages ?? [], pins: shown?.pins ?? [], compaction: shown?.compaction ? { summary: shown.compaction.summary, upto: shown.compaction.upto } : null };
         const json = command.format === "json";
         const shared = await shareThreadFile({ name: exportFileName(pane.title, command.format, at), text: json ? exportJson(thread, at) : exportMarkdown(thread, at), type: json ? "application/json" : "text/markdown" }, pane.title);
         if (shared) clearBox();
@@ -3860,7 +3877,7 @@ export function PhoneApp() {
     return ok;
   }
 
-  const nameIn = (id: string) => agentLabel(id, roomRef.current?.participants ?? []);
+  const nameIn = (id: string) => roomAgentLabel(roomRef.current, id);
 
   /** Quote a message in the box, or the `part` of it picked for Add to chat. A TL;DR instruction rides on a sent message but never shows, so the quote leaves it out.
    *  `key` is the open thread's box (`openKey`), which names a chat's machine as well as its id. */
@@ -3918,7 +3935,7 @@ export function PhoneApp() {
     const kind: GoBack = message.speaker.kind === "bot" ? "retry" : "revert";
     if (Object.keys(shown.working).length > 0) { setNotice("Stop the agents first."); return; }
     const bot = retryBot(message);
-    if (kind === "retry" && !shown.participants.some((p) => p.id === bot)) { setNotice(`${rosterFor(openHostId)?.profiles.find((profile) => profile.id === bot)?.display_name ?? "That agent"} isn't in this thread any more, so it can't answer again.`); return; }
+    if (kind === "retry" && !shown.participants.some((p) => p.id === bot)) { setNotice(`${bot ? roomAgentLabel(shown, bot) : "That agent"} isn't in this thread any more, so it can't answer again.`); return; }
     const host = changeHost(kind === "retry" ? "Retry" : "Revert");
     if (!host) return;
     try {
@@ -4079,7 +4096,7 @@ export function PhoneApp() {
     const state = threadState({
       down: machineNote(linkOf(hostId) ?? null).down,
       waiting: (waiting[at]?.length ?? 0) > 0,
-      working: (busy[at] ?? []).map((id) => agentLabel(id, rosterFor(hostId)?.profiles ?? [])),
+      working: (busy[at] ?? []).map((id) => workingName(id, hostId, pane.id)),
       unread: Boolean((pane as Pane).unread),
     });
     return {
@@ -4207,7 +4224,7 @@ export function PhoneApp() {
     }
     if (!openRoom || openRoom.stale) return;
     searchJump.current = null;
-    const names = new Map(openRoom.participants.map(person => [person.id, person.display_name]));
+    const names = threadNames(openRoom);
     const match = resolveMessage(openRoom.messages, jump.target, names);
     const element = "seq" in match ? document.querySelector<HTMLElement>(`.ph-said[data-seq="${match.seq}"]`) : null;
     if (element) landOn(element);
@@ -4272,7 +4289,7 @@ export function PhoneApp() {
   const threadTree = worktreeHost && !samePath(worktreeState.mounted, openWorkspace?.path ?? "") ? worktrees.find((item) => samePath(item.path, worktreeState.mounted)) ?? null : null;
   const openQueue = openPane ? queued[queueKey(openHostId, openPane.id)] : undefined;
   const queuedRows = openQueue && openLink ? queuedViews(openQueue.items, Object.keys(openRoom?.working ?? {}), openQueue.paused, openQueue.lost,
-    (pid) => openRoom?.participants.find((p) => p.id === pid)?.display_name ?? pid, openLink.name) : [];
+    (pid) => roomAgentLabel(openRoom, pid), openLink.name) : [];
   const nextTo = openRoom && answerers?.paneId === openRoom.id ? answerers.ids : [];
   const queueing = nextTo.length > 0 && nextTo.every((pid) => pid in (openRoom?.working ?? {}));
   const imageRoster = viewingPending ? pendingAgents : openRoom?.configs ?? [];
@@ -4776,6 +4793,7 @@ export function PhoneApp() {
             compaction={openRoom ? openRoom.compaction : null}
             approvals={openRoom ? openRoom.approvals : []}
             participants={viewingPending ? pendingAgents.map(toPerson) : openRoom ? openRoom.participants : []}
+            formerParticipants={viewingPending ? undefined : openRoom?.formerParticipants}
             mentionPeople={!viewingPending && !openChat && openRoom ? copiesUnderOriginals(openRoom.participants) : undefined}
             toIds={openRoom && answerers?.paneId === openRoom.id ? answerers.ids : null}
             crewShut={viewingPending ? false : crewShut}
@@ -4918,7 +4936,7 @@ export function PhoneApp() {
               const view = formView(openRoom?.asks, 3);
               return view.kind === "steps" && openRoom ? { offer: view.offer, onStep: (step: NextStep, by: string) => { void sendStep(step, by, { id: openRoom.id, hostId: openRoom.hostId }); } } : null;
             })()}
-            form={<QuestionForm phone view={questionOnly(formView(openRoom?.asks))} nameOf={(pid) => openRoom?.participants.find((p) => p.id === pid)?.display_name ?? pid}
+            form={<QuestionForm phone view={questionOnly(formView(openRoom?.asks))} nameOf={(pid) => roomAgentLabel(openRoom, pid)}
               highlighted={-1} collapsed={false} notice={null} onHighlight={() => {}} onExpand={() => {}}
               onAnswer={(request, answers) => { if (openRoom) void answer(request, answers, { id: openRoom.id, hostId: openRoom.hostId }); }}
               onStep={(step, by) => { if (openRoom) void sendStep(step, by, { id: openRoom.id, hostId: openRoom.hostId }); }}
@@ -4970,7 +4988,7 @@ export function PhoneApp() {
             draft={pending && draftVisible(draftFor(pending.id).text, draftFor(pending.id).files.length) ? { ...pending, text: draftFor(pending.id).text } : null}
             waiting={waiting}
             busy={busy}
-            nameOf={(id, hostId) => rosterFor(hostId)?.profiles.find((profile) => profile.id === id)?.display_name ?? id}
+            nameOf={workingName}
             loaded={session !== null}
             showPulls={threadPulls}
             covered={covered}
@@ -5333,7 +5351,7 @@ export function PhoneApp() {
                   return threadState({
                     down: machineNote(linkOf(hostId)).down,
                     waiting: (waiting[at]?.length ?? 0) > 0,
-                    working: (busy[at] ?? []).map((id) => rosterFor(hostId)?.profiles.find((profile) => profile.id === id)?.display_name ?? id),
+                    working: (busy[at] ?? []).map((id) => workingName(id, hostId, pane.id)),
                     unread: Boolean(pane.unread),
                   });
                 }}
@@ -5607,7 +5625,7 @@ export function PhoneApp() {
               <p className="ph-sheet-text">{[workspace?.name, link?.name, blocked].filter(Boolean).join(" · ")}</p>
               {shown ? <>
                 <MenuRow label="Agents" detail="Add or remove agents" onClick={() => { setBotChange(null); setMenu({kind:"bots",id:menuPane.id,hostId}); }} />
-                {active.map(id => <MenuRow key={id} label={`Stop ${shown.participants.find(p => p.id === id)?.display_name ?? id}`}
+                {active.map(id => <MenuRow key={id} label={`Stop ${roomAgentLabel(shown, id)}`}
                   disabled={!!blocked} onClick={() => { setMenu(null); void stopBot(id); }} />)}
                 {(active.length > 0 || menuPane.assistantTaskStatus === "running") && <MenuRow label="Stop all" detail="Stop the work in this thread" disabled={!!blocked}
                   onClick={() => { setMenu(null); void stopBot(); }} />}
@@ -6426,6 +6444,7 @@ function ThreadView(props: {
   /** Who the @ list offers: the roster, copies under their originals. The participants when absent. */
   mentionPeople?: ReadonlyArray<{ id: string; display_name: string; mention?: string }>;
   participants: Person[]; working: PhoneWorking; progress?: TurnProgress; cut: PhoneCuts;
+  formerParticipants?: Room["formerParticipants"];
   paneId: string; stepsIndex: import("../types").StepsIndex | null; loadedSteps: Map<number, import("../types").ReplySteps>; loadSteps(seq: number): Promise<import("../types").ReplySteps | null>; draft: Draft; imageNotice?: string; gate: { enabled: boolean; reason: string };
   /** Who a message without an @name goes to: "Null", "everyone"; null while unknown. */
   to: string | null;
@@ -6537,7 +6556,7 @@ function ThreadView(props: {
     props.suggestionHost?.supports("phone_thread_git_v1");
   const decisionCard = decisionBackend && offer?.decision && canShowDecision && (pendingMerge || (!busy && decisionAt.fresh)) &&
     <ReplyDecisionCard key={offer.decision.key} backend={decisionBackend} room={props.paneId}
-      who={offer.decision.to && (props.participants.find(p => p.id === offer.decision?.to)?.display_name ?? agentLabel(offer.decision.to, props.participants))}
+      who={offer.decision.to && agentLabel(offer.decision.to, props.participants, props.formerParticipants)}
       phone offer={offer} refresh={refresh} focused={false} report={props.onDecisionResult} />;
   const showList = !props.suggestionHost || (offer && offer.mode !== "off" && !offer.decision);
   const inputRef = useRef<HTMLTextAreaElement>(null);
@@ -6870,7 +6889,11 @@ function ThreadView(props: {
     // Follow it from here, so what streams in next stays in view.
     if (open) requestAnimationFrame(() => props.endRef.current?.scrollIntoView({ block: "end" }));
   };
-  const person = (id: string) => props.participants.find((participant) => participant.id === id) ?? { id, display_name: agentLabel(id, props.participants), look: legacyAppearance(id) };
+  const names = useMemo(() => threadNames(props), [props.participants, props.formerParticipants]);
+  const person = (id: string) => ({
+    id, display_name: speakerLabel(id, names.get(id)),
+    look: props.participants.find(participant => participant.id === id)?.look ?? legacyAppearance(id),
+  });
   const onlyTarget = props.toIds?.length === 1 ? props.toIds[0] : null;
   const hold = onlyTarget ? props.holds?.participants?.[onlyTarget] : null;
   const heldTarget = onlyTarget && hold && !hold.draining ? person(onlyTarget).display_name : null;
