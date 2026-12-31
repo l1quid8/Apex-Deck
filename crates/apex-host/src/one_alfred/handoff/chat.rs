@@ -13,7 +13,7 @@ pub(super) use catchup::ChatSelection;
 pub use catchup::{catchup_page, MAX_CATCHUP_EXCHANGES};
 mod reply;
 pub(in crate::one_alfred) mod status_request;
-pub use reply::HomeChat;
+pub use reply::{HomeChat, ReplyStep};
 
 pub(super) const OUTBOX: &str = "alfredOutgoingV1";
 pub(super) const CHAT: &str = "alfredChatV1";

@@ -25,12 +25,20 @@ type Check<'a> = dyn FnMut(Side, &Route, Key, Option<Head>) -> Result<(), String
 /// the same live connection as the Link. Do not send until the journal saves.
 pub struct Channel<'a> {
     binding: Key,
+    queued_only: bool,
     check: Box<Check<'a>>,
 }
 
 impl<'a> Channel<'a> {
     pub fn linked(roster: &'a mut Replica<'_>, link: &'a Link, peer: Key, binding: Key) -> Self {
         Self::linked_at(roster, link, peer, binding, now)
+    }
+
+    /// The reconnect service may only exchange already joined traffic.
+    /// It cannot acquire ownership or send a snapshot, even on a race.
+    pub fn queued(mut self) -> Self {
+        self.queued_only = true;
+        self
     }
 
     pub(crate) fn linked_at(
@@ -42,6 +50,7 @@ impl<'a> Channel<'a> {
     ) -> Self {
         Self {
             binding,
+            queued_only: false,
             check: Box::new(move |side, pins, exporter, issued| {
                 let scope =
                     roster.check_work_link(link, peer, exporter, side == Side::Home, clock())?;
@@ -67,6 +76,7 @@ impl<'a> Channel<'a> {
     ) -> Self {
         Self {
             binding,
+            queued_only: false,
             check: Box::new(move |side, route, binding, _| check(side, route, binding)),
         }
     }
@@ -307,6 +317,42 @@ pub(super) fn quotes(a: &PersonalAssistant, index: &[Manifest]) -> Result<Vec<Hi
 }
 
 impl Handoff {
+    /// Resolve routes from the protected home index, never from a peer.
+    /// Permit outstanding withdrawals even after a privacy restriction.
+    pub fn joined_sources(
+        home: &Host,
+        id: &str,
+        roster: &mut Replica<'_>,
+    ) -> Result<BTreeMap<Key, Self>, String> {
+        let (alfred, endpoint) = roster.read_home()?;
+        let (_, members) = roster.work_routes(now())?;
+        let mut routes = BTreeMap::new();
+        let _held = crate::personal::authority_guard(home.store().folder());
+        let doc = home.store().personal()?.ok_or("Missing Alfred")?;
+        let owner = doc
+            .assistants
+            .iter()
+            .find(|a| a.id == id)
+            .ok_or("Missing Alfred")?;
+        for manifest in imports(owner)? {
+            let pins = manifest.route;
+            if (pins.alfred, pins.home) != (alfred, endpoint) || pins.home_id != id {
+                return Err("Wrong Alfred chat owner".into());
+            }
+            let Some(scope) = members
+                .get(&pins.source)
+                .filter(|s| s.agreement == pins.agreement)
+            else {
+                continue;
+            };
+            let peer = roster.work_endpoint(*scope, now())?;
+            if routes.insert(peer, Self { pins }).is_some() {
+                return Err("Ambiguous Alfred source".into());
+            }
+        }
+        Ok(routes)
+    }
+
     fn document(&self, kind: &str, binding: Key, seal: Key, line: Option<Cursor>) -> Value {
         json!({"domain": DOMAIN, "kind":kind, "route":self.pins,
                "binding":binding, "seal":seal, "line":line})
@@ -345,12 +391,17 @@ impl Handoff {
         channel: &mut Channel<'_>,
         sign: impl FnOnce(&Value) -> Result<Signed, String>,
     ) -> Result<Prepared, String> {
+        let queued_only = channel.queued_only;
         let current = |a: &PersonalAssistant| -> Result<Reconcile, String> {
+            let state = state(a)?;
+            if queued_only && !matches!(state, Some(State::Joined { .. })) {
+                return Err("A queue cannot recover Alfred ownership".into());
+            }
             let Some(
                 State::Sealed(m)
                 | State::Restricted { manifest: m, .. }
                 | State::Joined { manifest: m, .. },
-            ) = state(a)?
+            ) = state
             else {
                 return Err("Alfred has no sealed history".into());
             };
@@ -414,6 +465,9 @@ impl Handoff {
     /// Return the durable turn even when recovering after a lost response.
     pub fn begin(&self, source: &Host, channel: &mut Channel<'_>) -> Result<u64, String> {
         channel.authorize(Side::Source, &self.pins)?;
+        if channel.queued_only {
+            return Err("A queue cannot start an Alfred handoff".into());
+        }
         self.leave(source)
     }
 
@@ -428,8 +482,12 @@ impl Handoff {
         sign: impl FnOnce(&Value) -> Result<Signed, String>,
     ) -> Result<Option<Prepared>, String> {
         channel.authorize(Side::Source, &self.pins)?;
-        let urgent = source.change_assistant(&self.pins.source_id, |a| {
-            let (m, acknowledged) = match state(a)? {
+        let (urgent, turn) = source.change_assistant(&self.pins.source_id, |a| {
+            let state = state(a)?;
+            if channel.queued_only && !matches!(state, Some(State::Joined { .. })) {
+                return Err("Expected a committed Alfred join".into());
+            }
+            let (m, acknowledged) = match state {
                 Some(State::Sealed(m)) => (m, BTreeSet::new()),
                 Some(State::Restricted {
                     manifest,
@@ -441,7 +499,7 @@ impl Handoff {
                         return Err("Changed Alfred handoff".into());
                     }
                     if check_source(a).is_ok() && a.privacy.allowed_endpoints == manifest.allowed {
-                        return Ok(true);
+                        return Ok((true, None));
                     }
                     (manifest, withdrawn)
                 }
@@ -450,7 +508,7 @@ impl Handoff {
                     withdrawn,
                     ..
                 }) => (manifest, withdrawn),
-                _ => return Ok(false),
+                _ => return Ok((false, None)),
             };
             if m.route != self.pins {
                 return Err("Changed Alfred handoff".into());
@@ -460,12 +518,16 @@ impl Handoff {
             if !urgent {
                 self.discard_expired(a, now())?;
             }
-            Ok(urgent)
+            Ok((urgent, Some(m.turn)))
         })?;
         if urgent {
             return self.prepare_reconcile(source, channel, sign).map(Some);
         }
-        let turn = self.begin(source, channel)?;
+        let turn = if channel.queued_only {
+            turn.ok_or("Missing Alfred join")?
+        } else {
+            self.begin(source, channel)?
+        };
         self.prepare(source, turn, call_active, channel, sign)
     }
 
@@ -498,6 +560,7 @@ impl Handoff {
                     return Ok(None);
                 }
             }
+            _ if channel.queued_only => return Err("Alfred is no longer joined".into()),
             _ => Body::Final(self.seal(source, turn, call_active)?),
         };
         let (seal, cursor) = body.ticket()?;
@@ -598,6 +661,9 @@ impl Handoff {
     ) -> Result<Vec<u8>, String> {
         channel.authorize(Side::Home, &self.pins)?;
         let Frame { body, proof } = decode(bytes, MAX_PACKET)?;
+        if channel.queued_only && matches!(body, Body::Final(_)) {
+            return Err("An Alfred queue cannot install history".into());
+        }
         let (seal, cursor) = body.ticket()?;
         let expected = match &body {
             Body::Check(check) => self.check_document(CHECK, channel.binding, check),
@@ -670,6 +736,9 @@ impl Handoff {
                 }) => (manifest, delivered, pending, withdrawn, false),
                 _ => return Err("Alfred is not sealed".into()),
             };
+            if sealed && channel.queued_only {
+                return Err("A queue cannot confirm Alfred ownership".into());
+            }
             if manifest.route != self.pins {
                 return Err("Changed Alfred handoff".into());
             }

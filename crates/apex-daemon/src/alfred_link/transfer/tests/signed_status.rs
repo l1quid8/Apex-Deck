@@ -16,6 +16,7 @@ enum Scenario {
     Restart,
     RemoveSender,
     Cancel,
+    ServiceStop,
     Reset,
     Ordinary,
     Expire,
@@ -35,6 +36,14 @@ enum Scenario {
 async fn routed_chat_survives_restart_and_delivers_one_saved_answer_to_the_phone(
 ) -> Result<(), String> {
     exercise_signed(Scenario::Restart).await
+}
+
+#[tokio::test]
+async fn a_running_service_saves_an_offline_stop_and_sends_it_on_reconnect() {
+    timeout(WAIT * 6, exercise_signed(Scenario::ServiceStop))
+        .await
+        .unwrap()
+        .unwrap();
 }
 
 #[tokio::test]
@@ -460,6 +469,58 @@ async fn exercise_signed(case: Scenario) -> Result<(), String> {
                 serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
             assert!(ledger["entries"][1]["state"]["Finished"]["report"]["result"] == "Stopped");
             assert_eq!(worker.status_reads(), 0);
+            return Ok(());
+        }
+        if case == Scenario::ServiceStop {
+            use service::Event;
+            use tokio::sync::{mpsc, watch};
+
+            drop(queue);
+            let mut running = service::Home::open(chat, &owner, server.secret_key(), false)?;
+            let stops = running.stops();
+            let (wake, sessions) = watch::channel(vec![]);
+            let (tx, mut events) = mpsc::unbounded_channel();
+            let delivered = Event::Delivered {
+                readers: 0,
+                rows: 0,
+            };
+            let control = async {
+                assert_eq!(events.recv().await.unwrap(), Event::Received(0));
+                for i in 0..2 {
+                    assert_eq!(
+                        events.recv().await.unwrap(),
+                        Event::Routing(Progress::WaitingForComputer)
+                    );
+                    assert_eq!(events.recv().await.unwrap(), delivered);
+                    if i == 0 {
+                        let now = now_ms();
+                        hub.maintenance.try_begin(
+                            "upgrade".into(),
+                            now + 30_000,
+                            now,
+                            || Ok(()),
+                        )?;
+                        assert!(stops.cancel(ticket).is_err());
+                        hub.maintenance.cancel("upgrade")?;
+                        stops.cancel(ticket)?;
+                    }
+                }
+                wake.send_replace(vec![peer]);
+                assert_eq!(events.recv().await.unwrap(), Event::Received(0));
+                assert_eq!(events.recv().await.unwrap(), Event::Routing(Progress::Idle));
+                assert_eq!(events.recv().await.unwrap(), delivered);
+                drop(wake);
+                Ok::<_, String>(())
+            };
+            tokio::select! {
+                result = async { tokio::try_join!(running.run(sessions, &tools, |e| tx.send(e).unwrap()), control) } => { result?; },
+                result = worker.serve_connection(local) => panic!("Unexpected worker exit {result:?}"),
+            }
+            assert_eq!(worker.status_reads(), 0);
+            let answer = exchange_page(&hub, &owner, message, |_, _| Ok(()))?;
+            assert!(
+                matches!(&answer.quotes[1], History::Quote {text, ..} if text == "The status check was stopped.")
+            );
             return Ok(());
         }
         if case == Scenario::Cancel {

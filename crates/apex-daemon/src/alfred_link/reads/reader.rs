@@ -13,7 +13,7 @@ use apex_provenance::{
     },
     Journal,
 };
-use iroh::endpoint::RecvStream;
+use iroh::endpoint::{RecvStream, SendStream};
 use std::{collections::BTreeSet, future::poll_fn, pin::Pin, task::Poll};
 use tokio::{
     io::{AsyncBufReadExt, AsyncReadExt, BufReader},
@@ -124,11 +124,7 @@ impl<F: FnMut(&mut Journal) -> Result<(), String>> Reader<'_, F> {
             .with_replica(local.uid, local.folder, local.roots, local.site, check)
     }
 
-    async fn prove(
-        &self,
-        connection: Connection,
-        assistant: Option<[u8; 32]>,
-    ) -> Result<(Session, RecvStream), String> {
+    async fn accept(&self, connection: &Connection) -> Result<(SendStream, RecvStream), String> {
         // answer_read also permits a joined machine serving its own data.
         // Only the independently pinned home can serve this shared archive.
         if self.local.site == Site::Home
@@ -136,11 +132,20 @@ impl<F: FnMut(&mut Journal) -> Result<(), String>> Reader<'_, F> {
         {
             return Err("Expected a reader connected to its Alfred home".into());
         }
-        let channel = evidence(&connection)?;
-        let (mut output, mut input) = connection
+        evidence(connection)?;
+        connection
             .accept_bi()
             .await
-            .map_err(|_| "Alfred read connection ended")?;
+            .map_err(|_| "Alfred read connection ended".into())
+    }
+
+    async fn prove(
+        &self,
+        connection: Connection,
+        (mut output, mut input): (SendStream, RecvStream),
+        assistant: Option<[u8; 32]>,
+    ) -> Result<(Session, RecvStream), String> {
+        let channel = evidence(&connection)?;
         let mut header = [0; 4];
         input
             .read_exact(&mut header)
@@ -214,7 +219,7 @@ impl<F: FnMut(&mut Journal) -> Result<(), String>> Reader<'_, F> {
         connection: Connection,
         present: impl FnOnce(&[History]) -> Result<(), String>,
     ) -> Result<usize, String> {
-        let (mut session, deadline, rows) = self.receive_page(connection, None).await?;
+        let (mut session, deadline, rows) = self.receive_page(connection, None, None).await?;
         let expires = validate(&rows)?;
         self.access(|roster| {
             let now = session.check(roster)?;
@@ -235,11 +240,40 @@ impl<F: FnMut(&mut Journal) -> Result<(), String>> Reader<'_, F> {
         assistant: &str,
         present: impl FnOnce(&[History]) -> Result<(), String>,
     ) -> Result<usize, String> {
+        self.catchup(connection, assistant, None, present).await
+    }
+
+    /// Wait for home-initiated updates on a dedicated read connection.
+    /// Idle time is not part of any proof. A failed stream ends this
+    /// session without extending authority to its replacement.
+    pub async fn follow_catchup(
+        &self,
+        connection: Connection,
+        assistant: &str,
+        mut present: impl FnMut(&[History]) -> Result<(), String>,
+    ) -> Result<(), String> {
+        if assistant.trim().is_empty() {
+            return Err("Missing Alfred reader assistant".into());
+        }
+        loop {
+            let streams = self.accept(&connection).await?;
+            self.catchup(connection.clone(), assistant, Some(streams), &mut present)
+                .await?;
+        }
+    }
+
+    async fn catchup(
+        &self,
+        connection: Connection,
+        assistant: &str,
+        streams: Option<(SendStream, RecvStream)>,
+        present: impl FnOnce(&[History]) -> Result<(), String>,
+    ) -> Result<usize, String> {
         if assistant.trim().is_empty() {
             return Err("Missing Alfred reader assistant".into());
         }
         let (mut session, deadline, mut rows) = self
-            .receive_page(connection, Some(assistant_key(assistant)))
+            .receive_page(connection, Some(assistant_key(assistant)), streams)
             .await?;
         let checkpoint = session
             .checkpoint
@@ -273,10 +307,17 @@ impl<F: FnMut(&mut Journal) -> Result<(), String>> Reader<'_, F> {
         &self,
         connection: Connection,
         assistant: Option<[u8; 32]>,
+        streams: Option<(SendStream, RecvStream)>,
     ) -> Result<(Session, Instant, Vec<History>), String> {
-        let (mut session, input) = timeout(WAIT, self.prove(connection, assistant))
-            .await
-            .map_err(|_| "Alfred read proof timed out")??;
+        let (mut session, input) = timeout(WAIT, async {
+            let streams = match streams {
+                Some(streams) => streams,
+                None => self.accept(&connection).await?,
+            };
+            self.prove(connection, streams, assistant).await
+        })
+        .await
+        .map_err(|_| "Alfred read proof timed out")??;
         let deadline = Instant::now() + WAIT;
         let rows = timeout_at(
             deadline,

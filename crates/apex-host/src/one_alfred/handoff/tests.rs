@@ -97,7 +97,16 @@ async fn lost_done_and_new_messages_do_not_create_a_second_owner() {
     path.pins.home = signing_identity(&home_key);
     let mut channel = Channel::fixture([5; 32], |_, _, _| Ok(()));
     source.personal_send(&s, "user-1", "yes").unwrap();
+    let mut queue = Channel::fixture([5; 32], |_, _, _| Ok(())).queued();
+    let no_snapshot = |_: &serde_json::Value| panic!("Queue signed a snapshot");
+    assert!(path
+        .prepare_next(&source, false, &mut queue, no_snapshot)
+        .is_err());
+    assert!(!quiet(&source.personal_get(&s).unwrap()));
     let turn = path.begin(&source, &mut channel).unwrap();
+    assert!(path
+        .prepare_next(&source, false, &mut queue, no_snapshot)
+        .is_err());
     assert!(path.seal(&source, turn, true).is_err());
     assert!(path.seal(&source, turn + 1, false).is_err());
     let copy = path.seal(&source, turn, false).unwrap();
@@ -108,9 +117,24 @@ async fn lost_done_and_new_messages_do_not_create_a_second_owner() {
         })
         .unwrap()
         .unwrap();
+    assert!(path
+        .prepare_next(&source, false, &mut queue, no_snapshot)
+        .is_err());
+    assert!(path
+        .receive(&home, &first, &mut queue, no_snapshot)
+        .is_err());
+    assert!(!has_history(&home.personal_get(&h).unwrap()));
     let lost = path
         .receive(&home, &first, &mut channel, |doc| sign(&home_key, doc))
         .unwrap();
+    assert!(path
+        .prepare_reconcile(&source, &mut queue, no_snapshot)
+        .is_err());
+    assert!(path.confirm(&source, &lost, &mut queue).is_err());
+    assert!(matches!(
+        state(&source.personal_get(&s).unwrap()).unwrap(),
+        Some(State::Sealed(_))
+    ));
     source.personal_send(&s, "user-2", "still here?").unwrap();
     drop(home);
     drop(source);

@@ -9,6 +9,7 @@ use apex_host::one_alfred::status::{
     MAX_FRAME,
 };
 use std::collections::BTreeMap;
+use std::sync::Arc;
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum Progress {
@@ -59,7 +60,7 @@ impl<F: FnMut(&mut Journal) -> Result<(), String>> Local<'_, F> {
 
 pub struct Home<'a, F> {
     local: Local<'a, F>,
-    queue: Queue<'a>,
+    queue: Arc<Queue<'a>>,
     rotation: BTreeMap<String, Rotation>,
 }
 
@@ -120,7 +121,7 @@ impl<'a, F: FnMut(&mut Journal) -> Result<(), String>> Home<'a, F> {
         })?;
         Ok(Self {
             local,
-            queue,
+            queue: Arc::new(queue),
             rotation: Default::default(),
         })
     }
@@ -151,6 +152,10 @@ impl<'a, F: FnMut(&mut Journal) -> Result<(), String>> Home<'a, F> {
 
     pub fn cancel(&self, ticket: Ticket) -> Result<(), String> {
         self.queue.cancel(ticket)
+    }
+
+    pub(super) fn stops(&self) -> Arc<Queue<'a>> {
+        Arc::clone(&self.queue)
     }
 
     /// Run a bounded pass from durable signed chat through acknowledgement.
@@ -442,6 +447,7 @@ impl<'a, F: FnMut(&mut Journal) -> Result<(), String>> Computer<'a, F> {
     }
 
     async fn serve_on(&mut self, wire: Wire, offer: Option<&str>) -> Result<(), String> {
+        let _maintenance = self.host.maintenance.enter()?;
         let local = &self.local;
         let (mut wire, link) = local.answer_on(wire, self.service, self.key).await?;
         let request = wire

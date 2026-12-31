@@ -17,6 +17,7 @@ use base64::{engine::general_purpose::STANDARD, Engine};
 use iroh::{endpoint::Connection, SecretKey};
 use tokio::{sync::Mutex, time::timeout};
 
+pub mod service;
 pub mod status;
 mod wire;
 use wire::{frame, write, Mode, Wire};
@@ -78,10 +79,17 @@ impl<F: FnMut(&mut Journal) -> Result<(), String>> Local<'_, F> {
         self.access(|roster| {
             let (peer, binding) = wire.evidence()?;
             roster.check_link(link, peer, binding, now_ms())?;
-            action(wire, &mut Channel::linked(roster, link, peer, binding))
+            let channel = Channel::linked(roster, link, peer, binding);
+            let mut channel = if wire.queued() {
+                channel.queued()
+            } else {
+                channel
+            };
+            action(wire, &mut channel)
         })
     }
 
+    #[cfg(test)]
     async fn challenge(&self, connection: Connection) -> Result<(Wire, Link), String> {
         self.challenge_for(connection, Mode::Transfer).await
     }
@@ -261,9 +269,22 @@ impl<F: FnMut(&mut Journal) -> Result<(), String>> Transfer<'_, F> {
             roots: service.roots,
             site: service.site,
         };
-        let (mut wire, link) = timeout(WAIT, local.answer(connection, service, key))
+        let (wire, link) = timeout(WAIT, local.answer(connection, service, key))
             .await
             .map_err(|_| "Alfred transfer proof timed out")??;
+        self.send_on(&local, wire, link, service, request, allow_idle)
+            .await
+    }
+
+    async fn send_on(
+        &self,
+        local: &Local<'_, F>,
+        mut wire: Wire,
+        link: Link,
+        service: Installation<'_>,
+        request: Request,
+        allow_idle: bool,
+    ) -> Result<bool, String> {
         let prepared = local.linked(&mut wire, &link, |_, channel| {
             let certify = |doc: &_| sign(service.signer, doc);
             match request {
@@ -320,7 +341,8 @@ impl<F: FnMut(&mut Journal) -> Result<(), String>> Transfer<'_, F> {
         roots: Roots,
         key: &SecretKey,
     ) -> Result<usize, String> {
-        batch(|| self.receive_one(connection.clone(), uid, folder, roots, key, true)).await
+        batch(|| self.receive_one(connection.clone(), uid, folder, roots, key, Receive::Batch))
+            .await
     }
 
     /// Require FIN before decoding the copy. Host commits the exact signed
@@ -333,7 +355,7 @@ impl<F: FnMut(&mut Journal) -> Result<(), String>> Transfer<'_, F> {
         roots: Roots,
         key: &SecretKey,
     ) -> Result<(), String> {
-        self.receive_one(connection, uid, folder, roots, key, false)
+        self.receive_one(connection, uid, folder, roots, key, Receive::Single)
             .await
             .map(|_| ())
     }
@@ -345,7 +367,7 @@ impl<F: FnMut(&mut Journal) -> Result<(), String>> Transfer<'_, F> {
         folder: &str,
         roots: Roots,
         key: &SecretKey,
-        allow_idle: bool,
+        mode: Receive,
     ) -> Result<bool, String> {
         if key.public().as_bytes() != &roots.home {
             return Err("Changed Alfred home identity".into());
@@ -357,14 +379,18 @@ impl<F: FnMut(&mut Journal) -> Result<(), String>> Transfer<'_, F> {
             roots,
             site: Site::Home,
         };
-        let (mut wire, link) = timeout(WAIT, local.challenge(connection))
+        let protocol = match mode {
+            Receive::Queue => Mode::Queue,
+            Receive::Single | Receive::Batch => Mode::Transfer,
+        };
+        let (mut wire, link) = timeout(WAIT, local.challenge_for(connection, protocol))
             .await
             .map_err(|_| "Alfred transfer proof timed out")??;
         let bytes = timeout(WAIT, wire.input.read_to_end(MAX_PACKET))
             .await
             .map_err(|_| "Alfred transfer timed out")?
             .map_err(|_| "Incomplete Alfred transfer")?;
-        let idle = allow_idle && bytes.is_empty();
+        let idle = !matches!(mode, Receive::Single) && bytes.is_empty();
         let receipt = local.linked(&mut wire, &link, |_, channel| {
             if idle {
                 return Ok(Vec::new());
@@ -396,6 +422,12 @@ impl<F: FnMut(&mut Journal) -> Result<(), String>> Transfer<'_, F> {
         wire.complete = true;
         Ok(!idle)
     }
+}
+
+enum Receive {
+    Single,
+    Batch,
+    Queue,
 }
 
 #[cfg(test)]

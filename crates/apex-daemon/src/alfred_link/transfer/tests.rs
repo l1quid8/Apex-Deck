@@ -85,6 +85,7 @@ async fn endpoint() -> Endpoint {
         .relay_mode(RelayMode::Disabled)
         .alpns(vec![
             ALPN.to_vec(),
+            service::ALPN.to_vec(),
             status::ALPN.to_vec(),
             reads::ALPN.to_vec(),
             crate::remote::ALPN.to_vec(),
@@ -561,6 +562,7 @@ async fn loopback_wrong_protocol_oversized_proof_and_missing_link_key_cannot_pau
 }
 
 mod chat;
+mod coordinator;
 mod drain;
 mod routing;
 mod signed_status;

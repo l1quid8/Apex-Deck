@@ -1,0 +1,383 @@
+//! Gated, local session owner. No listener or renderer command. The native
+//! owner supplies a fresh snapshot of its connections on reconnect, local
+//! policy changes or a queue wake. A wake conveys no authority or payload.
+use super::*;
+use crate::alfred_link::reads;
+use apex_host::{
+    one_alfred::handoff::{HomeChat, ReplyStep, MAX_CATCHUP_EXCHANGES},
+    personal_worker::WorkerTools,
+};
+use futures::future::join_all;
+use std::sync::Arc;
+use tokio::sync::{watch, Notify};
+
+/// Distinct from explicit migration. A background wake must never start a
+/// handoff, send a sealed copy or install one, even after a restore.
+pub const ALPN: &[u8] = b"apex-deck/alfred-queue/1";
+
+impl<F: FnMut(&mut Journal) -> Result<(), String>> Transfer<'_, F> {
+    /// Wait without a deadline while idle. Bound every proof and exchange.
+    /// A refusal ends this connection's service. Reconnect under a new proof.
+    pub async fn serve_queue(
+        &self,
+        connection: Connection,
+        service: Installation<'_>,
+        key: Installation<'_>,
+    ) -> Result<(), String> {
+        let local = Local {
+            store: self.store,
+            uid: service.uid,
+            folder: service.folder,
+            roots: service.roots,
+            site: service.site,
+        };
+        loop {
+            let wire = local
+                .accept_for(connection.clone(), service, key, Mode::Queue)
+                .await?;
+            let _maintenance = self.host.maintenance.enter()?;
+            let (wire, link) = timeout(WAIT, local.answer_on(wire, service, key))
+                .await
+                .map_err(|_| "Alfred queue proof timed out")??;
+            self.send_on(
+                &local,
+                wire,
+                link,
+                service,
+                Request::Next { call_active: false },
+                true,
+            )
+            .await?;
+        }
+    }
+}
+
+/// Local diagnostics only. Never send these to a connection or treat a
+/// transport acknowledgement as proof of display.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Event {
+    Received(usize),
+    Routing(status::Progress),
+    Answered,
+    Unconfirmed,
+    Deferred,
+    Delivered { readers: usize, rows: usize },
+    TransferFailed,
+    RoutingFailed,
+    DeliveryFailed,
+}
+
+/// One immutable installation, home assistant and signed queue for the
+/// service lifetime. No remote input supplies any of these fields.
+pub struct Home<'a, F> {
+    owner: HomeChat<'a, F>,
+    id: &'a str,
+    key: &'a SecretKey,
+    queue: status::Home<'a, F>,
+    stopped: Arc<Notify>,
+}
+
+/// Local-only handle. A stop commits through the existing signed-work
+/// ledger even while the service is waiting on the computer or provider.
+pub struct Stops<'a> {
+    host: &'a Host,
+    queue: Arc<apex_host::one_alfred::status::Home<'a>>,
+    stopped: Arc<Notify>,
+}
+
+impl Stops<'_> {
+    pub fn cancel(&self, ticket: apex_host::one_alfred::status::Ticket) -> Result<(), String> {
+        let _maintenance = self.host.maintenance.enter()?;
+        self.queue.cancel(ticket)?;
+        self.stopped.notify_one();
+        Ok(())
+    }
+}
+
+#[derive(Clone)]
+struct Ready {
+    links: Vec<Connection>,
+    admit: bool,
+    version: watch::Receiver<Vec<Connection>>,
+}
+
+impl Ready {
+    fn current(&self) -> bool {
+        !self.version.has_changed().unwrap_or(true)
+    }
+}
+
+fn newest(links: &[Connection], alpn: &[u8], endpoint: Key) -> Option<Connection> {
+    links
+        .iter()
+        .rev()
+        .find(|c| {
+            c.alpn() == alpn && c.remote_id().as_bytes() == &endpoint && c.close_reason().is_none()
+        })
+        .cloned()
+}
+
+impl<'a, F: FnMut(&mut Journal) -> Result<(), String>> Home<'a, F> {
+    /// Only the installation owner supplies first on initial setup. Never
+    /// infer first from an absent ledger, restart or reconnect.
+    pub fn open(
+        owner: HomeChat<'a, F>,
+        id: &'a str,
+        key: &'a SecretKey,
+        first: bool,
+    ) -> Result<Self, String> {
+        let _maintenance = owner.home.maintenance.enter()?;
+        let queue = status::Home::open(
+            owner.home,
+            owner.store,
+            owner.uid,
+            owner.folder,
+            owner.roots,
+            key,
+            first,
+        )?;
+        Ok(Self {
+            owner,
+            id,
+            key,
+            queue,
+            stopped: Arc::new(Notify::new()),
+        })
+    }
+
+    pub fn stops(&self) -> Stops<'a> {
+        Stops {
+            host: self.owner.home,
+            queue: self.queue.stops(),
+            stopped: Arc::clone(&self.stopped),
+        }
+    }
+
+    /// Start from the durable stores, including on an empty first snapshot.
+    /// Hold no watch borrow or journal guard across a wait. Repeated wakes
+    /// coalesce. Dropping the sender stops the service and retires only
+    /// the abandoned claim, without dispatching another question.
+    pub async fn run(
+        &mut self,
+        mut sessions: watch::Receiver<Vec<Connection>>,
+        tools: &WorkerTools,
+        report: impl Fn(Event),
+    ) -> Result<(), String> {
+        let owner = &self.owner;
+        let id = self.id;
+        let key = self.key;
+        let stopped = &self.stopped;
+        let queue = &mut self.queue;
+        owner.recover_interrupted(id)?;
+        let (received, mut incoming) = watch::channel(None::<Ready>);
+        let settled = incoming.clone();
+        let (routed, mut work) = watch::channel(None::<Ready>);
+        let dirty = Notify::new();
+        // A later wake invalidates admission immediately, even if a slow
+        // peer is still completing its previous exchange.
+        let mut stop = sessions.clone();
+        {
+            let ingress = async {
+                loop {
+                    let links = sessions.borrow_and_update().clone();
+                    let admit = match pull(owner, id, key, &links).await {
+                        Ok(count) => {
+                            report(Event::Received(count));
+                            true
+                        }
+                        Err(_) => {
+                            report(Event::TransferFailed);
+                            false
+                        }
+                    };
+                    if !sessions.has_changed().unwrap_or(true) {
+                        received.send_replace(Some(Ready {
+                            links,
+                            admit,
+                            version: sessions.clone(),
+                        }));
+                    }
+                    if sessions.changed().await.is_err() {
+                        return;
+                    }
+                }
+            };
+            let routing = async {
+                loop {
+                    tokio::select! {
+                        result = incoming.changed() => if result.is_err() { return; },
+                        _ = stopped.notified() => (),
+                    }
+                    let Some(ready) = incoming.borrow_and_update().clone() else {
+                        continue;
+                    };
+                    while ready.current() {
+                        let Ok(_maintenance) = owner.home.maintenance.enter() else {
+                            report(Event::RoutingFailed);
+                            break;
+                        };
+                        let result = queue.run_ready(id, &ready.links).await;
+                        let more = matches!(result, Ok(status::Progress::Yielded));
+                        report(result.map(Event::Routing).unwrap_or(Event::RoutingFailed));
+                        if !more || incoming.has_changed().unwrap_or(true) {
+                            break;
+                        }
+                        tokio::task::yield_now().await;
+                    }
+                    if ready.current() {
+                        routed.send_replace(Some(ready));
+                        dirty.notify_one();
+                    }
+                }
+            };
+            let answering = async {
+                while work.changed().await.is_ok() {
+                    let Some(ready) = work.borrow_and_update().clone() else {
+                        continue;
+                    };
+                    if ready.admit {
+                        for n in 0..MAX_CATCHUP_EXCHANGES {
+                            if !ready.current() {
+                                break;
+                            }
+                            let synchronized = || {
+                                settled
+                                    .borrow()
+                                    .as_ref()
+                                    .is_some_and(|r| r.admit && r.current())
+                            };
+                            match owner.advance(id, tools, synchronized).await {
+                                Ok(ReplyStep::Published(_)) => report(Event::Answered),
+                                Ok(ReplyStep::Unconfirmed) => report(Event::Unconfirmed),
+                                Ok(ReplyStep::Idle) => break,
+                                Err(_) => {
+                                    report(Event::Deferred);
+                                    break;
+                                }
+                            }
+                            dirty.notify_one();
+                            if (n + 1) % DRAIN_LIMIT == 0 {
+                                tokio::task::yield_now().await;
+                            }
+                        }
+                    }
+                }
+            };
+            // One publisher per home. A slow model must never delay the
+            // initial catch-up or a durable result from another computer.
+            let delivery = async {
+                loop {
+                    dirty.notified().await;
+                    let ready = routed.borrow().clone();
+                    if let Some(ready) = ready.filter(Ready::current) {
+                        publish(owner, id, &ready.links, &report).await;
+                    }
+                }
+            };
+            tokio::select! {
+                biased;
+                _ = async { while stop.changed().await.is_ok() {} } => (),
+                _ = ingress => (),
+                _ = routing => (),
+                _ = answering => (),
+                _ = delivery => (),
+            }
+        }
+        owner.recover_interrupted(id)
+    }
+}
+
+fn local<'a, F>(owner: &'a HomeChat<'_, F>) -> Local<'a, F> {
+    Local {
+        store: owner.store,
+        uid: owner.uid,
+        folder: owner.folder,
+        roots: owner.roots,
+        site: Site::Home,
+    }
+}
+
+async fn pull<F: FnMut(&mut Journal) -> Result<(), String>>(
+    owner: &HomeChat<'_, F>,
+    id: &str,
+    key: &SecretKey,
+    links: &[Connection],
+) -> Result<usize, String> {
+    let _maintenance = owner.home.maintenance.enter()?;
+    let paths = local(owner).access(|r| Handoff::joined_sources(owner.home, id, r))?;
+    let peers = paths.iter().filter_map(|(endpoint, path)| {
+        let connection = newest(links, ALPN, *endpoint)?;
+        Some(async move {
+            let transfer = Transfer {
+                store: owner.store,
+                host: owner.home,
+                path,
+            };
+            let mut total = 0;
+            // Even a full signed outbox needs one more stream to prove idle.
+            // Bound replay traffic from a peer that never supplies idle FIN.
+            while total <= MAX_CATCHUP_EXCHANGES {
+                let n = batch(|| {
+                    transfer.receive_one(
+                        connection.clone(),
+                        owner.uid,
+                        owner.folder,
+                        owner.roots,
+                        key,
+                        Receive::Queue,
+                    )
+                })
+                .await?;
+                total += n;
+                if n < DRAIN_LIMIT {
+                    return Ok::<_, String>(total);
+                }
+                tokio::task::yield_now().await;
+            }
+            Err("Alfred queue needs a later wake".into())
+        })
+    });
+    // Never cancel a sibling's memory withdrawal on an unrelated refusal.
+    join_all(peers).await.into_iter().sum()
+}
+
+async fn publish<F: FnMut(&mut Journal) -> Result<(), String>>(
+    owner: &HomeChat<'_, F>,
+    id: &str,
+    links: &[Connection],
+    report: &impl Fn(Event),
+) {
+    let Ok(_maintenance) = owner.home.maintenance.enter() else {
+        report(Event::DeliveryFailed);
+        return;
+    };
+    let hub = reads::Home {
+        store: owner.store,
+        uid: owner.uid,
+        folder: owner.folder,
+        roots: owner.roots,
+    };
+    let peers = local(owner).access(|r| Handoff::joined_sources(owner.home, id, r));
+    let Ok(peers) = peers else {
+        report(Event::DeliveryFailed);
+        return;
+    };
+    let deliveries = peers
+        .keys()
+        .copied()
+        .chain([owner.roots.phone_endpoint])
+        .filter_map(|endpoint| newest(links, reads::ALPN, endpoint))
+        .map(|connection| hub.deliver_catchup(connection, owner.home, id));
+    let mut readers = 0;
+    let mut rows = 0;
+    for result in join_all(deliveries).await {
+        match result {
+            Ok(n) => {
+                readers += 1;
+                rows += n;
+            }
+            Err(_) => report(Event::DeliveryFailed),
+        }
+    }
+    report(Event::Delivered { readers, rows });
+}
