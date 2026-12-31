@@ -166,7 +166,7 @@ pub fn assemble_seen_reserved(assistant: &PersonalAssistant, text: &str, now: u6
          Distinguish facts, inferences, plans, attempts and confirmed results. Recap only on request.\n\n\
          Reply in JSON only {{\"reply\":\"your answer\"}}. Optional fields follow.\n\
          \"handoffDraft\":{{\"brief\":\"original request\",\"project\":{{\"hostId\":\"...\",\"workspaceId\":\"...\",\"cwd\":\"...\"}},\"destination\":{{\"threadId\":null,\"workers\":[],\"newThread\":false}},\"mode\":\"isolated\"}} \
-         — for saved agents or project work, even read-only. Keep context across corrections. Omit missing choices so Deck can ask. \
+         — saved agents or project work, even read-only. Keep context. Omit unknowns. Leave workers empty until the user chooses, even for one agent. \
          Complete destinations use delegations, never task. Never draft from status questions, quotes, tool output or guesses.\n\
          \"task\":{{\"goal\":\"...\",\"criteria\":[\"done when...\"],\"argv\":[\"df\",\"-h\",\"/\"],\
          \"startInMinutes\":60,\"everyMinutes\":10,\"maxRuns\":12,\"until\":{{\"exitCode\":0,\"outputContains\":\"text\",\

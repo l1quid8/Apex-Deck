@@ -219,7 +219,13 @@ impl Convo {
         self.expect(!thread.is_empty(), "the first job never opened a thread");
         let first = self.tasks().first().map(|t| t.id.clone()).unwrap_or_default();
         let reply = self.human(brief).await;
-        self.expect(!self.re_asks(), &format!("asked again for a detail the named thread already settles: {reply}"));
+        if brief.contains("have Methos") {
+            self.expect(!self.re_asks() && !reply.contains("Who in"), &format!("already named Methos: {reply}"));
+        } else {
+            self.expect(reply.contains("Who in Login polish") && reply.contains("Methos"), &format!("ask who before reusing the thread: {reply}"));
+            self.expect(self.tasks().len() == 1, "a thread alone cannot choose the agent");
+            self.human("Methos").await;
+        }
         let aimed = self.draft().and_then(|d| d.destination).and_then(|d| d.thread_id).or_else(|| self.tasks().iter().find(|t| t.id != first).and_then(|t| t.destination.as_ref()?.thread_id.clone()));
         self.expect(aimed.as_deref() == Some(thread), &format!("should aim at the existing thread {thread}, aimed at {aimed:?}"));
         if self.draft().is_some_and(|d| d.ready_for_consent()) {
@@ -271,8 +277,7 @@ async fn a3_brief_to_the_thread_alfred_just_opened_read_only() {
 
 #[tokio::test]
 async fn a4_brief_without_a_handoff_verb_still_reaches_the_thread() {
-    // The model proposes the right job and the interpreter agrees; the host
-    // only has to keep it.
+    // Both model passes agree on a worker, but only the person chose the thread.
     let (mut c, project) = Convo::new();
     let thread = c.open_login_polish("Can we start a new thread? Read-only, no file changes.", TaskMode::ReadOnly).await;
     let brief = "For Login polish: check the sign-in form for accessibility problems. No file changes.";
