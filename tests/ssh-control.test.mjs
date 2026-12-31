@@ -24,6 +24,7 @@ function fixture(options = {}) {
   const wire = sshControlLink({
     handlers: { onLine: line => replies.push(JSON.parse(line)), onClose() {} },
     current: () => ({ ...host }), device: () => device,
+    focused: options.focused ?? (() => true),
     confirm: async () => { prompts++; return options.confirm?.(host) ?? true; },
     openSsh(cb) {
       if (primary) { primary = false; return { send: line => ordinary.push(JSON.parse(line)), close() {} }; }
@@ -56,8 +57,8 @@ function fixture(options = {}) {
     },
   });
   return { host, commands, replies, writes, ordinary, wire, get prompts() { return prompts; }, get closed() { return closed; },
-    async send(cmd = git, id = 42) {
-      wire.send(JSON.stringify({ id, cmd, args }));
+    async send(cmd = git, id = 42, click = false) {
+      wire.send(JSON.stringify({ id, cmd, args }), click);
       await tick(); await tick();
       return replies.find(r => r.id === id);
     } };
@@ -160,4 +161,32 @@ test('terminal controls keep working before enrollment and use the verified sess
   for (const [i, cmd] of commands.entries()) await f.send(cmd, i + 2);
   assert.deepEqual(f.writes.map(w => w.cmd), [git, ...commands]);
   assert.equal(f.ordinary.length, 1);
+});
+
+test('the verified Git click enrolls once without another prompt', async () => {
+  const f = fixture({ confirm: () => false });
+  await f.send('project_triage_queue', 2);
+  assert.equal((await f.send(git, 42, true)).ok, 'accepted');
+  assert.equal(f.prompts, 0);
+  assert.deepEqual(f.writes, [{ cmd: git, args }]);
+  assert.equal(f.commands.filter(cmd => cmd === 'pair_approve').length, 1);
+});
+
+test('a Git click cannot enroll for a different command, a revoked Mac or after focus loss', async () => {
+  const other = fixture({ confirm: () => false });
+  assert.ok((await other.send('room_fork', 1, true)).err);
+  assert.equal(other.prompts, 1);
+  let focused = true;
+  const lost = fixture({ late: true, focused: () => focused });
+  const result = lost.send(git, 1, true);
+  await tick();
+  focused = false;
+  assert.ok((await result).err);
+  assert.ok(lost.commands.includes('pair_cancel'));
+  const revoked = fixture({ answers: { devices_list: { devices: [], revoked: [{ endpointId: device }] } } });
+  assert.match((await revoked.send(git, 1, true)).err, /revoked/);
+  for (const f of [other, lost, revoked]) {
+    assert.ok(!f.commands.includes('pair_approve'));
+    assert.deepEqual(f.writes, []);
+  }
 });

@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState, type CSSProperties } from "react";
 import type { Backend } from "./backend";
-import { actOnDecision, suggestionsMode, type DecisionAnswer, type PullStatusLine, type ReplyOffer } from "./replyDecision";
+import { actOnDecision, decisionActions, gitButton, suggestionsMode, type DecisionAnswer, type PullStatusLine, type ReplyOffer } from "./replyDecision";
 import { QuestionAnswers } from "./QuestionForm";
 import "./replyDecision.css";
 
@@ -113,7 +113,8 @@ export function ReplyDecisionCard({ offer, backend, room, refresh, focused, repo
     <PullStatus status={card.status} />
     {card.detail && <details><summary>Show check output</summary><pre>{card.detail}</pre></details>}
     {label && <div className="actions">
-      <ReviewActionButton ref={primary} disabled={busy || !!card.blocked} title={card.blocked} onClick={() => void choose(false)}>{label}</ReviewActionButton>
+      <ReviewActionButton ref={primary}
+        data-deck-git={card.kind === "question" ? undefined : gitButton(backend, room, decisionActions[card.kind], card.head)} disabled={busy || !!card.blocked} title={card.blocked} onClick={() => void choose(false)}>{label}</ReviewActionButton>
       {card.dismissible && <button ref={later} disabled={busy} onClick={() => void choose(true)}>Not yet</button>}
       <small>{card.blocked ? card.blocked : card.turns === 0 ? "0 turns · Deck runs it" : "1 model turn"}</small>
     </div>}

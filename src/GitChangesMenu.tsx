@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useId, useLayoutEffect, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import type { Backend } from './backend';
+import { gitButton } from './replyDecision';
 import { Diff } from './ApprovalCard';
 import { selectTurnFiles, type GitOutcome, type GitState } from './gitChanges';
 import './gitChanges.css';
@@ -130,7 +131,7 @@ export function GitChangesMenu({ backend, room, cwd, active, ready, revision, re
           </div>}
         </div>
         {branchActions && state.branch && !["main", "master"].includes(state.branch) && (state.ahead > 0 || current) && current?.phase !== "merged" &&
-          <div className="git-branch-actions"><button type="button" title={`Push committed changes to origin/${state.branch}`}
+          <div className="git-branch-actions"><button type="button" data-deck-git={gitButton(backend, room, "push", state.head)} title={`Push committed changes to origin/${state.branch}`}
             disabled={blocked || pending || current?.pushed || !state.originRepo} onClick={() => void push()}>{current?.pushed ? "Pushed" : "Push"}</button></div>}
         {status && <p role="status">{status}</p>}
       </>; })()}

@@ -2,7 +2,8 @@ import type { GitState, ThreadWorkflow } from './gitChanges';
 
 export type ThreadGitAction = 'push' | 'request_merge' | 'cancel_merge' | 'ask_fix';
 
-export function GitMergeControls({ phase, mergeDisabled, cancelDisabled, onMerge, onCancel, label = "Merge to main" }: {
+export function GitMergeControls({ phase, mergeClick, cancelClick, mergeDisabled, cancelDisabled, onMerge, onCancel, label = "Merge to main" }: {
+  mergeClick?: string; cancelClick?: string;
   phase?: ThreadWorkflow["phase"]; mergeDisabled: boolean; cancelDisabled: boolean; label?: string;
   onMerge(): void; onCancel(): void;
 }) {
@@ -10,8 +11,8 @@ export function GitMergeControls({ phase, mergeDisabled, cancelDisabled, onMerge
   const pendingLabel = phase === "cancelling" ? "Confirming cancellation…" : phase === "submitting" ? "Confirming merge…"
     : phase === "syncing" ? "Syncing main…" : "Waiting for checks…";
   return <>
-    <button type="button" className="git-primary primary" disabled={pending || mergeDisabled} onClick={onMerge}>{pending ? pendingLabel : label}</button>
-    {pending && <button type="button" aria-label="Cancel merge" disabled={cancelDisabled || phase === "cancelling" || phase === "syncing"} onClick={onCancel}>Cancel</button>}
+    <button type="button" className="git-primary primary" disabled={pending || mergeDisabled} data-deck-git={mergeClick} onClick={onMerge}>{pending ? pendingLabel : label}</button>
+    {pending && <button type="button" aria-label="Cancel merge" disabled={cancelDisabled || phase === "cancelling" || phase === "syncing"} data-deck-git={cancelClick} onClick={onCancel}>Cancel</button>}
   </>;
 }
 

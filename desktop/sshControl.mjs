@@ -73,7 +73,7 @@ async function enroll({ ssh, endpoint, device, pair, signal, guard }) {
   }
 }
 
-async function control({ host, openSsh, openPaired, pair, device, confirm, signal, guard }, interactive) {
+async function control({ host, openSsh, openPaired, pair, device, confirm, focused, signal, guard }, interactive, gitClick) {
   const hostId = host.daemonHostId;
   if (!hostId) throw new Error('Reconnect to verify the SSH machine first.');
   const ssh = await verifiedCalls({ open: openSsh, hostId, signal, timeoutMs: 60000 });
@@ -95,9 +95,13 @@ async function control({ host, openSsh, openPaired, pair, device, confirm, signa
         const trust = await ssh.call('trust_status', {});
         if (trust.platform !== 'linux' || !trust.trusted || !trust.epoch) throw new Error('Automatic setup requires a trusted Linux machine.');
         guard();
-        if (!await confirm(host)) throw new Error('Control setup cancelled. No action was sent.');
-        guard();
-        target = await enroll({ ssh, endpoint, device, pair, signal, guard });
+        if (!gitClick && !await confirm(host)) throw new Error('Control setup cancelled. No action was sent.');
+        const enrollmentGuard = () => {
+          guard();
+          if (gitClick && !focused()) throw new Error('Return to the original Deck window and click the Git action again.');
+        };
+        enrollmentGuard();
+        target = await enroll({ ssh, endpoint, device, pair, signal, guard: enrollmentGuard });
       } finally { enrolling.delete(hostId); }
     }
   } finally { ssh.close(); }
@@ -119,7 +123,7 @@ export function sshControlLink({ openSsh, handlers, current, ...deps }) {
       throw new Error('The SSH connection changed. Reconnect and check the action again.');
     }
   }
-  async function send({ cmd, args, id }) {
+  async function send({ cmd, args, id }, gitClick) {
     let dispatched = false;
     try {
       pinned ??= current();
@@ -137,7 +141,7 @@ export function sshControlLink({ openSsh, handlers, current, ...deps }) {
           if (!opening) {
             if (!interactive && unpaired) throw needsControl();
             interactiveSetup = interactive;
-            opening = control({ ...deps, device: deps.device(), host: pinned, openSsh, signal, guard }, interactive)
+            opening = control({ ...deps, device: deps.device(), host: pinned, openSsh, signal, guard }, interactive, gitClick)
               .then(wire => { session = wire; unpaired = false; })
               .catch(error => { if (error.needsControl) unpaired = true; throw error; })
               .finally(() => { opening = null; });
@@ -156,10 +160,10 @@ export function sshControlLink({ openSsh, handlers, current, ...deps }) {
     }
   }
   return {
-    send(line) {
+    send(line, gitClick) {
       const frame = JSON.parse(line);
       if (actions.has(frame.cmd) || reads.has(frame.cmd) || frame.cmd === 'search' || frame.cmd === 'search_cancel'
-          || (session?.connected && terminal.has(frame.cmd))) void send(frame);
+          || (session?.connected && terminal.has(frame.cmd))) void send(frame, gitClick === true && frame.cmd === 'room_thread_git_action');
       else ssh.send(line);
     },
     close() { controller.abort(); ssh.close(); },
