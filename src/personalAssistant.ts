@@ -296,6 +296,13 @@ export type SendblueStatus = {
   /** Why the newest failed reply didn't arrive. Stays until a later reply is delivered. */
   deliveryFailure?: string | null;
 };
+/** A missing field means an older host. Even a successful check only sees participating copies. */
+export function sendblueLineNote(status: SendblueStatus): string | undefined {
+  if (!status.configured || !status.enabled || !status.connected || status.lineWarning) return;
+  return status.lineWarning === undefined
+    ? "This version of Deck can’t check for other copies."
+    : "Older copies of Deck can reply without triggering a warning.";
+}
 export type SendblueInput = { sendblueNumber: string; ownerNumber: string; enabled: boolean; notices: "off" | "urgent" };
 export type SendblueTestReceipt = { number: string; messageHandle?: string | null };
 export type BrowserView = { url: string; title: string; image: string; width: number; height: number; takenOver: boolean; dialogOpen?: boolean };

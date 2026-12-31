@@ -9,7 +9,7 @@ use std::collections::{HashMap, HashSet};
 use std::fs::{self, File, TryLockError};
 use std::io;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Mutex, Weak};
 
 const DUPLICATE: &str = "Another copy of Apex Deck on this computer is set to answer this line. Turn off texting in one copy to avoid duplicate replies.";
 const UNAVAILABLE: &str = "Couldn't check whether another copy of Apex Deck is using this line.";
@@ -17,6 +17,19 @@ const UNAVAILABLE: &str = "Couldn't check whether another copy of Apex Deck is u
 #[derive(Default)]
 pub(super) struct Listeners {
     held: Mutex<HashMap<String, Option<Marker>>>,
+}
+
+// The personal worker is the only registrar. Its successor cannot start
+// until the previous task has finished dropping its future.
+struct WorkerListeners(Weak<crate::Host>);
+
+impl Drop for WorkerListeners {
+    fn drop(&mut self) {
+        if let Some(host) = self.0.upgrade() {
+            let held = &host.sendblue.listeners.held;
+            held.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        }
+    }
 }
 
 struct Marker {
@@ -168,6 +181,10 @@ fn another(root: &Path, line: &str, own: Option<&Marker>) -> io::Result<bool> {
 }
 
 impl crate::Host {
+    pub(crate) fn sendblue_listener_guard(owner: Weak<Self>) -> impl Drop {
+        WorkerListeners(owner)
+    }
+
     pub(super) fn sendblue_listener_dir(&self) -> Option<PathBuf> {
         #[cfg(test)]
         return Some(self.data_dir().join("test-listeners"));

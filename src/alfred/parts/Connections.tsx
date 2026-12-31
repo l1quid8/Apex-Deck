@@ -3,7 +3,7 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { useBackLayer } from "../../backLayers.ts";
 import { PersonalBrowser } from "../../PersonalBrowser.tsx";
 import { machinePresence } from "../../machineFolder.ts";
-import type { ConnectorState, SendblueStatus } from "../../personalAssistant.ts";
+import { sendblueLineNote, type ConnectorState, type SendblueStatus } from "../../personalAssistant.ts";
 import { GitBranch, Globe, Laptop, Eye, MessageSquare } from "../../phone/icons";
 import { Button, Confirm, Group, LinkRow, Note, Row, Status } from "../kit.tsx";
 import { TITLE, short, useAlfred } from "../useAlfred.tsx";
@@ -60,14 +60,13 @@ export default function Connections() {
   useEffect(() => {
     let live = true;
     if (offline || !sendblue.current) return;
-    // Another Deck copy can start or stop while this page stays open.
+    // Another view can turn texting on, or another copy can start or stop.
     let timer: ReturnType<typeof setTimeout>;
     const check = async () => {
       if (!sendblue.current) return;
       try {
         const status = await sendblue.current();
         if (live) setTexting(status);
-        if (!status.configured || !status.enabled) return;
       } catch { if (live) setTexting("failed"); }
       if (live) timer = setTimeout(check, 5000);
     };
@@ -81,6 +80,7 @@ export default function Connections() {
   const app = (connected: boolean | undefined) => list ? linked(!!connected) : <Unknown failed={failed} />;
   const imessage = !texting || texting === "failed" ? <Unknown failed={texting === "failed"} />
     : linked(textingState(texting) === "on", textingState(texting) === "problem");
+  const lineNote = texting && texting !== "failed" && !offline && !local && !record.paused ? sendblueLineNote(texting) : undefined;
 
   const machines = record.machines ?? [], here = lane.localHostId ?? record.hostId;
   const linkedHere = machines.find((m) => m.hostId === here);
@@ -91,7 +91,7 @@ export default function Connections() {
     <Group>
       <LinkRow lead={lead(GitBranch)} label={TITLE.github} value={app(on("github"))} onClick={() => go("github")} />
       <LinkRow lead={lead(Globe)} label={TITLE.google} note="Gmail and Drive" value={app(on("gmail", "drive"))} onClick={() => go("google")} />
-      {lane.sendblue && <LinkRow lead={lead(MessageSquare)} label={TITLE.imessage} value={imessage} onClick={() => go("imessage")} />}
+      {lane.sendblue && <LinkRow lead={lead(MessageSquare)} label={TITLE.imessage} note={lineNote} value={imessage} onClick={() => go("imessage")} />}
       <LinkRow lead={lead(Laptop)} label={machineName} value={<Status state={presence === "On" || presence === "Running" ? "on" : "off"}>{presence}</Status>} onClick={() => go("mac")} />
     </Group>
     {(failed || texting === "failed") && <Failed onRetry={() => { setTexting(undefined); setAsked(asked + 1); void reload(); }} />}

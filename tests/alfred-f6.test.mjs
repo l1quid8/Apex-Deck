@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import { createRequire } from 'node:module';
 import React from 'react';
+import { sendblueLineNote } from '../src/personalAssistant.ts';
 import { renderToStaticMarkup } from 'react-dom/server';
 const require = createRequire(import.meta.url); const { transform } = require('sucrase');
 
@@ -10,7 +11,7 @@ const require = createRequire(import.meta.url); const { transform } = require('s
 function load(file, names, scope) {
   const source = fs.readFileSync(new URL(`../src/alfred/parts/${file}`, import.meta.url), 'utf8');
   const code = transform(source.replace(/^import .*;\n/gm, '').replace(/^export (default )?/gm, ''), { transforms: ['typescript', 'jsx'], jsxRuntime: 'automatic', production: true, disableESTransforms: true }).code.replace(/^import .*$/gm, '').replace(/\b_jsx(s?)\b/g, 'jsx$1').replace(/\b_Fragment\b/g, 'Fragment');
-  const all = { ...require('react/jsx-runtime'), ...scope };
+  const all = { ...require('react/jsx-runtime'), sendblueLineNote, ...scope };
   return new Function(...Object.keys(all), `${code};return {${names}};`)(...Object.values(all));
 }
 const nodes = (tree) => { const out = []; const walk = (n) => { if (Array.isArray(n)) return n.forEach(walk); if (!n || typeof n !== 'object') return; out.push(n); walk(n.props?.children); }; walk(tree); return out; };
@@ -27,24 +28,49 @@ test('texting is only shown as on when the service says it is connected and heal
   assert.equal(textingState({ ...ok, lineWarning: null }), 'on');
 });
 
-test('Connections updates the warning while open and stops checking when closed', async () => {
-  let warning = null, timer;
+test('Connections explains the limits when an older and an updated host share a line', () => {
+  // Older hosts never register and omit lineWarning. The newer host sees no peer lock.
+  const stable = { configured: true, connected: true, enabled: true, sendblueNumber: '+15551234567' };
+  const dev = { ...stable, lineWarning: null };
+  let status = dev;
+  const { Connections } = load('Connections.tsx', 'Connections', {
+    useState: initial => [initial === undefined ? status : initial, () => {}],
+    useRef: current => ({current}), useCallback: fn => fn, useEffect() {},
+    useAlfred: () => ({ lane: { sendblue() {} }, record: {hostId:'home'}, machineName:'Studio' }),
+    Group:'group', LinkRow:'link-row', Status:'status', GitBranch:'git', Globe:'globe', Laptop:'laptop', MessageSquare:'message', TITLE:{imessage:'iMessage'},
+  });
+  const row = () => nodes(Connections()).find(n => n.props.label === 'iMessage').props;
+  assert.match(row().note, /Older copies.*reply.*warning/);
+  assert.equal(row().value.props.state, 'on');
+  status = stable;
+  assert.match(row().note, /can’t check for other copies/);
+  status = { ...dev, lineWarning: 'Another copy is listening.' };
+  assert.equal(row().note, undefined);
+  assert.equal(row().value.props.state, 'problem');
+});
+
+test('Connections follows texting enabled elsewhere even when initially unconfigured or off', async () => {
+  let status = { configured: false, connected: true, enabled: false }, timer;
   const effects = [], updates = [];
-  const lane = { sendblue: async () => ({ configured: true, connected: true, enabled: true, lineWarning: warning }) };
+  const lane = { sendblue: async () => status };
   const { Connections, textingState } = load('Connections.tsx', 'Connections, textingState', {
     useState: value => [value, next => updates.push(next)], useRef: current => ({current}), useCallback: fn => fn,
     useEffect: effect => effects.push(effect), useAlfred: () => ({ lane, record: {hostId:'home'}, machineName:'Studio' }),
-    setTimeout: fn => { timer = fn; return 1; }, clearTimeout: () => { timer = undefined; },
+    setTimeout: (fn, ms) => { assert.equal(ms, 5000); timer = () => { timer = undefined; return fn(); }; return 1; },
+    clearTimeout: () => { timer = undefined; },
     Group:'group', LinkRow:'link-row', Status:'status', GitBranch:'git', Globe:'globe', Laptop:'laptop', MessageSquare:'message', TITLE:{},
   });
   Connections();
   const close = effects.at(-1)();
   await Promise.resolve();
-  warning = 'Another copy is listening.';
+  status = { ...status, configured: true };
   await timer();
-  warning = null;
+  status = { ...status, enabled: true, lineWarning: 'Another copy is listening.' };
   await timer();
-  assert.deepEqual(updates.map(textingState), ['on', 'problem', 'on']);
+  status = { ...status, lineWarning: null };
+  await timer();
+  assert.deepEqual(updates.map(textingState), ['off', 'off', 'problem', 'on']);
+  assert.equal(typeof timer, 'function');
   close();
   assert.equal(timer, undefined);
 });
@@ -64,6 +90,12 @@ test('iMessage warns about duplicate replies without hiding delivery issues or s
   assert.equal(tree.find(n => n.type === 'switch').props.on, true);
   status.lineWarning = null;
   assert.deepEqual(alerts(render()), [status.deliveryFailure]);
+  const notes = () => render().filter(n => n.type === 'group').map(n => n.props.note).join(' ');
+  assert.match(notes(), /Older copies.*reply.*warning/);
+  delete status.lineWarning;
+  assert.match(notes(), /can’t check for other copies/);
+  status.enabled = false;
+  assert.doesNotMatch(notes(), /other copies|Older copies/);
 });
 
 test('the GitHub token is trimmed, saved, and cleared only when the save worked', async () => {

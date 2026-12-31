@@ -3,7 +3,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import { createRequire } from 'node:module';
-import { CLASS_LABEL, MODE_LABEL, TASK_STATUS } from '../src/personalAssistant.ts';
+import { CLASS_LABEL, MODE_LABEL, TASK_STATUS, sendblueLineNote } from '../src/personalAssistant.ts';
 import { LOCAL_HOST_NAME, LOCAL_HOST_REFERENCE } from '../src/hostFacts.ts';
 import { taskStatusLabel } from '../src/assistantTaskModel.ts';
 
@@ -69,7 +69,7 @@ function mount(props) {
   };
   const useEffect = (effect) => { cursor++; effect(); };
   const useRef = initial => { const i = cursor++; return states[i] ??= { current: initial }; };
-  const component = new Function('React', 'useState', 'useEffect', 'useRef', 'useId', 'PersonalBrowser', 'ProjectMemoryPanel', 'AssistantPermissions', 'TASK_STATUS', 'CLASS_LABEL', 'MODE_LABEL', 'LOCAL_HOST_NAME', 'LOCAL_HOST_REFERENCE', 'taskStatusLabel', 'DocumentReader', `${compiled}\nreturn PersonalPanels;`)(React, useState, useEffect, useRef, () => 'panel', () => null, () => null, () => null, TASK_STATUS, CLASS_LABEL, MODE_LABEL, LOCAL_HOST_NAME, LOCAL_HOST_REFERENCE, taskStatusLabel, 'document-reader');
+  const component = new Function('React', 'useState', 'useEffect', 'useRef', 'useId', 'PersonalBrowser', 'ProjectMemoryPanel', 'AssistantPermissions', 'TASK_STATUS', 'CLASS_LABEL', 'MODE_LABEL', 'sendblueLineNote', 'LOCAL_HOST_NAME', 'LOCAL_HOST_REFERENCE', 'taskStatusLabel', 'DocumentReader', `${compiled}\nreturn PersonalPanels;`)(React, useState, useEffect, useRef, () => 'panel', () => null, () => null, () => null, TASK_STATUS, CLASS_LABEL, MODE_LABEL, sendblueLineNote, LOCAL_HOST_NAME, LOCAL_HOST_REFERENCE, taskStatusLabel, 'document-reader');
   return { render() { cursor = 0; return component({ onClose() {}, ...props }); } };
 }
 
@@ -339,6 +339,7 @@ test('Connections shows the live Sendblue stream, a line alert and the last deli
   const alerts = findAll(tree, node => node.props?.role === 'alert').map(textOf);
   assert.ok(alerts.some(alert => alert.includes('is blocked')), alerts.join(' | '));
   assert.ok(alerts.includes(status.lineWarning));
+  assert.doesNotMatch(text, /Older copies/);
   // The stream drops: the panel says it is polling instead, and a healthy line says nothing.
   status.streamConnected = false;
   status.lineStatus = 'ONLINE';
@@ -349,6 +350,7 @@ test('Connections shows the live Sendblue stream, a line alert and the last deli
   await settle();
   tree = fallback.render();
   assert.match(textOf(tree), /Polling fallback on /);
+  assert.match(textOf(tree), /Older copies.*reply.*warning/);
   assert.ok(!findAll(tree, node => node.props?.role === 'alert').some(node => textOf(node).includes('blocked')));
 });
 

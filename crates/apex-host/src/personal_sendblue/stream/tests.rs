@@ -605,6 +605,33 @@ async fn nothing_waiting_means_no_repair_request() {
 }
 
 #[tokio::test]
+async fn a_stopped_personal_worker_releases_its_line_while_the_host_stays_up() {
+    let wire = wire(vec![(vec![": ready\n\n".into()], true)], json!([])).await;
+    let setup = setup(&wire.base).await;
+    let host = &setup.host;
+    let root = host.sendblue_listener_dir().unwrap();
+    let other = super::super::listeners::Listeners::default();
+    other.sync(Some(&root), [LINE].into_iter());
+    let warning = || other.warning(Some(&root), LINE);
+    let tools = crate::personal_worker::WorkerTools {
+        reason: Arc::new(|_, _, _| panic!("no messages to answer")),
+        execute: Arc::new(|_, _| panic!("no operations to run")),
+        tool: Arc::new(|_| None),
+    };
+
+    for _ in 0..2 {
+        assert_eq!(warning(), None);
+        host.start_personal_worker_with(tools.clone()).unwrap();
+        until("the worker registers the line", || warning().is_some_and(|note| note.contains("duplicate replies"))).await;
+        let worker = host.personal_worker.lock().unwrap().take().unwrap();
+        worker.abort();
+        assert!(worker.await.unwrap_err().is_cancelled());
+        assert_eq!(warning(), None, "a stopped worker cannot answer texts");
+        assert!(host.personal_sendblue_status("a").unwrap().enabled);
+    }
+}
+
+#[tokio::test]
 async fn duplicate_warning_follows_active_local_lines_without_changing_texting() {
     let wire = wire(vec![], json!([])).await;
     let setup = setup(&wire.base).await;
