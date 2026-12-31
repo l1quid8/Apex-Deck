@@ -16,17 +16,17 @@ function machine(id, state) {
       return read.promise;
     },
   };
-  const stop = watchBackgroundCommands({ connection, backend }, (rooms, time) => {
+  const { stop, beginRoomRead } = watchBackgroundCommands({ connection, backend }, (rooms, time) => {
     state.all = replaceHostBackgroundCommands(state.all, id, rooms);
     if (time !== undefined) state[id] = time;
   }, (room, commands, time) => {
     const key = hostRoomKey(id, room);
     if (commands.length) state.all[key] = commands;
     else delete state.all[key];
-    state[id] = time;
+    if (time !== undefined) state[id] = time;
   });
   return {
-    stop, reads,
+    stop, reads, beginRoomRead,
     connect: () => connection.setStatus({ kind: 'connected' }),
     drop: () => connection.setStatus({ kind: 'connecting' }),
     event: (room, commands) => emit(room, commands, 20),
@@ -84,4 +84,53 @@ test('late lists cannot undo live starts and finishes, cross a reconnect or upda
   assert.equal(state.all, before);
   a.connect();
   assert.equal(a.reads.length, 3);
+});
+
+test('room reads respect newer events, keep other rooms and machines independent and protect the clock', async () => {
+  const state = { all: {} };
+  const a = machine('a', state);
+  const b = machine('b', state);
+  a.connect();
+  b.connect();
+  const aReply = a.beginRoomRead('shared');
+  const bReply = b.beginRoomRead('shared');
+  a.event('shared', []);
+  b.event('other', ['live']);
+  aReply({ backgroundCommands: ['finished'], hostNow: 1 });
+  bReply({ backgroundCommands: ['new'], hostNow: 2 });
+  await a.reply(0, { shared: ['obsolete'] });
+  await b.reply(0, { shared: ['old'], untouched: ['kept'] });
+  assert.deepEqual(state.all, {
+    [hostRoomKey('b', 'shared')]: ['new'],
+    [hostRoomKey('b', 'other')]: ['live'],
+    [hostRoomKey('b', 'untouched')]: ['kept'],
+  });
+  assert.equal(state.a, 20);
+  assert.equal(state.b, 20);
+  a.stop();
+  b.stop();
+});
+
+test('new room reads, disconnect and disposal invalidate the previous phone read', async () => {
+  const state = { all: {} };
+  const a = machine('a', state);
+  a.connect();
+  const previous = a.beginRoomRead('previous');
+  const current = a.beginRoomRead('room');
+  const stale = { backgroundCommands: ['old'], hostNow: 1 };
+  previous(stale);
+  current({ backgroundCommands: [], hostNow: 15 });
+  await a.reply(0, { room: ['finished'] });
+  assert.deepEqual(state.all, {});
+  assert.equal(state.a, 15);
+  const offline = a.beginRoomRead('room');
+  a.drop();
+  a.connect();
+  await a.reply(1, { room: ['fresh'] });
+  offline(stale);
+  const disposed = a.beginRoomRead('room');
+  a.stop();
+  disposed(stale);
+  assert.deepEqual(state.all, { [hostRoomKey('a', 'room')]: ['fresh'] });
+  assert.equal(state.a, 10);
 });

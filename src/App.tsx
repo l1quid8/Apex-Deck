@@ -979,16 +979,25 @@ export function App() {
       let route: Backend | null = null;
       try { route = hostId === "local" ? backend : backend.machines?.get(hostId) ?? null; } catch { route = null; }
       if (!route) continue;
+      // A reconnect can supersede a list read. Keep even empty events until
+      // the matching reply arrives, so completed watches stay cleared.
+      let pending: Map<string, BackgroundCommand[]> | undefined;
       const load = async () => {
+        const changes = pending = new Map<string, BackgroundCommand[]>();
         try {
           const list = await route!.roomBackgroundCommandsList?.();
-          if (alive && list) setHostAll(hostId, list.commands);
+          if (alive && pending === changes && list) {
+            setHostAll(hostId, { ...list.commands, ...Object.fromEntries(changes) });
+          }
         } catch { /* older host or disconnected */ }
+        finally { if (pending === changes) pending = undefined; }
       };
-      void load();
       void route.onRoomBackgroundCommandsChanged?.((room, commands) => {
-        if (alive) putRoom(hostId, room, commands);
+        if (!alive) return;
+        pending?.set(room, commands);
+        putRoom(hostId, room, commands);
       }).then((stop) => { if (alive) stops.push(stop); else stop(); }).catch(() => {});
+      void load();
       const offRecover = route.host?.connection.recover?.(load);
       if (offRecover) stops.push(offRecover);
     }

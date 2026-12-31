@@ -991,6 +991,7 @@ export function PhoneApp() {
   const [busy, setBusy] = useState<Record<string, readonly string[]>>({});
   /** Active `task run` background commands per machine and thread. */
   const [bgCommands, setBgCommands] = useState<Record<string, readonly BackgroundCommand[]>>({});
+  const bgWatchers = useRef(new Map<PhoneHost, ReturnType<typeof watchBackgroundCommands>>());
   /** Per-machine `hostNow - Date.now()` clock offset for background command timers. */
   const [bgHostOffset, setBgHostOffset] = useState<Record<string, number>>({});
   const watchingBots = useMemo(
@@ -1141,7 +1142,7 @@ export function PhoneApp() {
         const offset = hostNow - Date.now();
         setBgHostOffset((all) => ({ ...all, [hostId]: offset }));
       };
-      stops.push(watchBackgroundCommands(host, (rooms, hostNow) => {
+      const watcher = watchBackgroundCommands(host, (rooms, hostNow) => {
         setBgCommands((all) => replaceHostBackgroundCommands(all, hostId, rooms));
         syncClock(hostNow);
       }, (id, commands, hostNow) => {
@@ -1155,7 +1156,9 @@ export function PhoneApp() {
           return { ...all, [at]: commands };
         });
         syncClock(hostNow);
-      }));
+      });
+      bgWatchers.current.set(host, watcher);
+      stops.push(() => { watcher.stop(); bgWatchers.current.delete(host); });
     });
     return () => { live = false; stops.forEach((stop) => stop()); };
   }, [hosts]);
@@ -2731,6 +2734,7 @@ export function PhoneApp() {
     let loadQueue: ParticipantQueues | undefined;
     let unchanged: ReturnType<ParticipantQueues["activityGuard"]> | undefined;
     let holdsChanged = false;
+    let applyBackground: ((state: RoomState) => void) | undefined;
     const applyState = (state: RoomState) => {
       if (!live) return;
       tries = 0;
@@ -2745,20 +2749,7 @@ export function PhoneApp() {
       const at = queueKey(openHostId, openPane.id);
       setWaiting((all) => ({ ...all, [at]: state.approvals.map((card) => card.request) }));
       setBusy((all) => ({ ...all, [at]: state.active }));
-      if (Array.isArray(state.backgroundCommands)) {
-        const list = state.backgroundCommands;
-        setBgCommands((all) => {
-          if (list.length === 0) {
-            if (!(at in all)) return all;
-            const { [at]: _gone, ...rest } = all;
-            return rest;
-          }
-          return { ...all, [at]: list };
-        });
-      }
-      if (typeof state.hostNow === "number") {
-        setBgHostOffset((all) => ({ ...all, [openHostId]: state.hostNow! - Date.now() }));
-      }
+      applyBackground?.(state);
       const queue = queues.current.get(at);
       // A buffered pause change invalidates both the transfer decision and
       // the idle that could release a post. Replay will request fresh holds.
@@ -2884,6 +2875,7 @@ export function PhoneApp() {
         const began = Date.now();
         trace.add(`${traceName}: loading`);
         try {
+          applyBackground = bgWatchers.current.get(host)?.beginRoomRead(paneId);
           const state = await whenSlow(chatHost || openPane.assistantTaskId
             ? (async () => ({ ...await (host.backend.roomState ? host.backend.roomState(paneId) : host.backend.call<RoomState>("room_state", { id: paneId })), live: true }))()
             : loadRoomState(host.backend, openPane.id, [], NEW_THREAD, openPath), SLOW_LOAD_MS, () => {

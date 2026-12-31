@@ -14,6 +14,15 @@ const watcherDesktopHost = {
 const bgByRoom: Record<string, any[]> = {
   'closed-thread': [{ id: 'cw-closed', bot: 'ada', command: 'npm run build', startedMs: Date.now() - 45_000, status: 'running' }],
 };
+const race = sessionStorage.getItem('watcherRace');
+if (race === 'finish') bgByRoom['open-thread'] = bgByRoom['closed-thread'];
+if (race === 'start') delete bgByRoom['closed-thread'];
+if (race) bgByRoom.control = [{ id: 'control', bot: 'ada', command: 'other', startedMs: Date.now(), status: 'running' }];
+const held: Record<string, (() => void)[]> = {};
+(window as any).held = held;
+const delay = (key: string, value: any) => new Promise(resolve => {
+  (held[key] ??= []).push(() => resolve(value));
+});
 const bgListeners = new Set<any>();
 const stopCalls: any[] = [];
 const holdCalls: any[] = [];
@@ -32,14 +41,23 @@ async function getBackend() {
   const base: any = await demoBackend();
   const baseRoomStop = base.roomStop.bind(base);
   return Object.assign(base, {
-    ...(base.roomState ? {
+    ...(race ? {
+      roomState: async (room: string) => {
+        const snapshot = await base.roomCreate(room, [{ id: 'ada', display_name: 'Ada', persona: '', backend: { kind: 'agent', tool: 'claude', model: 'opus' }, appearance: { seed: 'ada', color: '#80ceca' }, access: 'full' }], { policy: 'mention', max_bot_hops: 2 }, '');
+        snapshot.transcript = [{ seq: 0, speaker: { kind: 'human' }, text: 'Snapshot loaded', at: 1 }];
+        return delay(room, { snapshot, active: [], approvals: [], backgroundCommands: bgByRoom[room] ?? [], hostNow: Date.now() });
+      },
+    } : base.roomState ? {
       roomState: async (room: string) => ({
         ...(await base.roomState(room)),
         backgroundCommands: bgByRoom[room] ?? [],
         hostNow: Date.now(),
       }),
     } : {}),
-    roomBackgroundCommandsList: async () => ({ commands: { ...bgByRoom }, hostNow: Date.now() }),
+    roomBackgroundCommandsList: async () => {
+      const list = { commands: { ...bgByRoom }, hostNow: Date.now() };
+      return race ? delay('list', list) : list;
+    },
     onRoomBackgroundCommandsChanged: async (cb: any) => {
       bgListeners.add(cb);
       return () => bgListeners.delete(cb);
@@ -59,8 +77,7 @@ async function getBackend() {
   },
 };
 
-test('desktop: background watchers light up open and closed threads, ignore Esc, and stop via roomStop', { timeout: 150000 }, async () => {
-  await withAppearanceApp('watcher-desktop', String.raw`
+const desktopSession = String.raw`
     const session = {
       version: 1,
       workspaces: [{ id: 'w', name: 'Sample', path: '' }],
@@ -77,9 +94,17 @@ test('desktop: background watchers light up open and closed threads, ignore Esc,
       rightPanel: { open: false, tabs: [], active: 'dashboard' },
       canvasVersion: 1,
     };
+    if (race) session.panes.push({ id: 'control', workspaceId: 'w', kind: 'chat', title: 'Control', sample: true, closed: true });
     await win.loadURL(new URL('/branding/mark.svg', win.webContents.getURL()).href);
     await run('localStorage.clear();localStorage.setItem("apex-deck.demo.session.v1",' + JSON.stringify(JSON.stringify(session)) + ')');
+    if (race) await run('sessionStorage.setItem("watcherRace",' + JSON.stringify(race) + ')');
     await load();
+`;
+
+test('desktop: background watchers light up open and closed threads, ignore Esc, and stop via roomStop', { timeout: 150000 }, async () => {
+  await withAppearanceApp('watcher-desktop', String.raw`
+    const race = null;
+    ${desktopSession}
 
     // Closed thread lights up in the sidebar from roomBackgroundCommandsList even without ChatPane mounted.
     await until('!!document.querySelector("[data-pane-row=closed-thread] .dot.working")', 'closed thread dot working');
@@ -142,15 +167,12 @@ const phoneMachine = {
 };
 
 const phoneCommands = (host) => ({
-  room_state: ({ id }) => ({
-    snapshot: host.rooms[id],
-    active: [],
-    approvals: [],
-    questions: [],
-    plan: false,
-    backgroundCommands: host.bg[id] ?? [],
-    hostNow: Date.now(),
-  }),
+  room_state: ({ id }) => {
+    const state = { snapshot: host.rooms[id], active: [], approvals: [], questions: [], plan: false,
+      backgroundCommands: host.bg[id] ?? [], hostNow: Date.now() };
+    if (!host.delayRoom) return state;
+    return new Promise(resolve => { host.release = () => resolve(state); });
+  },
   room_background_commands_list: () => ({ commands: host.bg, hostNow: Date.now() }),
   room_stop: ({ id, participant }) => {
     host.calls.push(['room_stop', id, participant]);
@@ -198,3 +220,38 @@ test('phone: reconnect drops stale background watchers that finished while offli
     assert.equal(await run('!!document.querySelector(".ph-working")'), false);
   `);
 });
+
+for (const race of ['start', 'finish']) {
+  test(`desktop: a live ${race} survives delayed list and open room replies`, { timeout: 150000 }, async () => {
+    await withAppearanceApp('watcher-desktop-race', String.raw`
+      const race = ${JSON.stringify(race)};
+      ${desktopSession}
+      await until('window.held.list?.length && window.held["open-thread"]?.length', 'both reads paused');
+      const dot = '!!document.querySelector("[data-pane-row=closed-thread] .dot.working")';
+      const line = 'document.querySelector("[data-pane-id=open-thread] .working-line")?.textContent.includes("Watching: npm run build") ?? false';
+      await run('for (const room of ["closed-thread","open-thread"]) window.setBg(room, [{ id: "live", bot: "ada", command: "npm run build", startedMs: Date.now(), status: "running" }]); true');
+      await until(dot, 'live start');
+      if (race === 'finish') {
+        await run('window.setBg("closed-thread", []); window.setBg("open-thread", [])');
+        await until('!(' + dot + ')', 'live finish');
+      }
+      await run('Object.values(window.held).flat().forEach(release => release()); true');
+      await until('!!document.querySelector("[data-pane-row=control] .dot.working")', 'unrelated list entry applied');
+      await until('document.body.innerText.includes("Snapshot loaded")', 'room transcript applied');
+      await frame();
+      assert.deepEqual([await run(dot), await run(line)], [race === 'start', race === 'start']);
+    `, { plugins: [watcherDesktopHost], offscreen: true });
+  });
+
+  test(`phone: a live ${race} survives a delayed room reply`, { timeout: 150000 }, async () => {
+    const machine = { ...phoneMachine, delayRoom: true, bg: race === 'start' ? {} : phoneMachine.bg };
+    await withPhoneApp('watcher-phone-race', machine, phoneCommands, String.raw`
+      const entering = open('Watcher thread');
+      await until('!!host.release', 'room read paused');
+      await run('host.emit("room-background-commands-changed", { room: "room", commands: ${JSON.stringify(race === 'start' ? phoneMachine.bg.room : [])}, hostNow: Date.now() }); true');
+      await run('host.release(); true');
+      await entering;
+      assert.equal(await run('document.querySelector(".ph-working")?.innerText.includes("Watching: cargo test --workspace") ?? false'), ${race === 'start'});
+    `);
+  });
+}

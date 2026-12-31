@@ -749,6 +749,7 @@ export function ChatPane({ onRunner, onRunnerStarted, tagThreads, onTagThread, m
   useEffect(()=>()=>onRunner?.(pane.id,null),[onRunner,pane.id]);
   const [bgCommands, setBgCommands] = useState<BackgroundCommand[]>([]);
   const [bgHostOffset, setBgHostOffset] = useState(0);
+  const bgRevision = useRef(0);
   const bgCommandsRef = useRef(bgCommands);
   bgCommandsRef.current = bgCommands;
   useEffect(() => {
@@ -758,6 +759,7 @@ export function ChatPane({ onRunner, onRunnerStarted, tagThreads, onTagThread, m
     let off: (() => void) | undefined;
     void backend.onRoomBackgroundCommandsChanged((room, commands, hostNow) => {
       if (!alive || room !== pane.id) return;
+      bgRevision.current++;
       setBgCommands(commands);
       if (typeof hostNow === "number") setBgHostOffset(hostNow - Date.now());
     }).then((stop) => { if (alive) off = stop; else stop(); }).catch(() => {});
@@ -1644,11 +1646,12 @@ export function ChatPane({ onRunner, onRunnerStarted, tagThreads, onTagThread, m
     const recovery = createRoomRecovery({
       // Attach mode reads the owner's room without creating it; a missing room waits for the owner.
       load: async () => {
+        const watcherRevision = bgRevision.current;
         const [state, caps] = await Promise.all([
           attach || pane.assistantTaskId ? loadRoomAttach(backend, pane.id) : loadRoomState(backend, pane.id, pane.sample ? SAMPLE_BOTS : [], defaults.current.newThread, cwd),
           talkOnly ? undefined : backend.postCapabilities?.().catch(() => undefined),
         ]);
-        return { ...state, caps };
+        return { ...state, caps, watcherRevision };
       },
       apply: (state) => {
         if (!alive) return;
@@ -1661,8 +1664,11 @@ export function ChatPane({ onRunner, onRunnerStarted, tagThreads, onTagThread, m
         setHoldBackend(enabled ? backend : null);
         setLegacy(state.legacy);
         setRunner(state.runner ?? null);
-        setBgCommands(state.backgroundCommands ?? []);
-        if (typeof state.hostNow === "number") setBgHostOffset(state.hostNow - Date.now());
+        // Watcher events travel separately from the room recovery buffer.
+        if (state.watcherRevision === bgRevision.current) {
+          setBgCommands(state.backgroundCommands ?? []);
+          if (typeof state.hostNow === "number") setBgHostOffset(state.hostNow - Date.now());
+        }
         setMountHistory(state.mounts ?? []);
         if (state.cwd && state.cwd !== cwd) folderChanged.current?.(state.cwd);
         closeGitCard();
