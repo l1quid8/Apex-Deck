@@ -4,6 +4,38 @@
 
 const { contextBridge, ipcRenderer, webFrame, webUtils } = require('electron');
 
+// Only the isolated preload can attach a click to IPC. The reply card reads
+// fresh host state before sending, so keep the click across those reads.
+const generations = new Map();
+let gitClick;
+if (process.platform === 'darwin') {
+  window.addEventListener('blur', () => { gitClick = undefined; });
+  window.addEventListener('click', event => {
+    gitClick = undefined;
+    if (!event.isTrusted || !document.hasFocus()) return;
+    const button = event.target?.closest?.('button[data-deck-git]:enabled');
+    if (!button) return;
+    const key = button.dataset.deckGit;
+    let host;
+    try { [host] = JSON.parse(key); } catch { return; }
+    const gen = generations.get(host);
+    if (gen !== undefined) gitClick = { key, gen, until: performance.now() + 5000 };
+  }, true);
+}
+function takeGitClick(host, gen, line) {
+  if (!gitClick) return false;
+  let frame;
+  try { frame = JSON.parse(line); } catch { return false; }
+  if (frame?.cmd !== 'room_thread_git_action') return false;
+  const click = gitClick;
+  gitClick = undefined;
+  const action = frame.args?.action;
+  const expected = action?.expected;
+  const head = expected?.checkout?.head ?? expected?.head;
+  return click.gen === gen && generations.get(host) === gen && performance.now() <= click.until &&
+    document.hasFocus() && !!head && click.key === JSON.stringify([host, frame.args.id, action.kind, head, expected.pr]);
+}
+
 let sharing;
 const takeoverEvents = ['pointerdown', 'wheel', 'keydown', 'visibilitychange'];
 function clearSharing() {
@@ -167,9 +199,17 @@ contextBridge.exposeInMainWorld('apexDeck', {
     remove: ref => ipcRenderer.invoke('machine:remove', ref),
   } : undefined,
   daemon: {
-    connect: (hostId) => ipcRenderer.invoke('daemon:connect', hostId),
-    send: (hostId, gen, line) => ipcRenderer.send('daemon:send', hostId, gen, line),
-    close: (hostId, gen) => ipcRenderer.send('daemon:close', hostId, gen),
+    connect: async (hostId) => {
+      generations.delete(hostId);
+      const gen = await ipcRenderer.invoke('daemon:connect', hostId);
+      generations.set(hostId, gen);
+      return gen;
+    },
+    send: (hostId, gen, line) => ipcRenderer.send('daemon:send', hostId, gen, line, takeGitClick(hostId, gen, line)),
+    close: (hostId, gen) => {
+      if (generations.get(hostId) === gen) generations.delete(hostId);
+      ipcRenderer.send('daemon:close', hostId, gen);
+    },
     onLine: (cb) => subscribe('daemon:line', cb),
     onClose: (cb) => subscribe('daemon:close', cb),
   },

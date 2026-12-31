@@ -1,7 +1,7 @@
 import { memo, useEffect, useMemo, useRef, useState } from "react";
 import type { Backend } from "./backend";
 import { Diff } from "./ApprovalCard";
-import { actOnWorkflow } from "./replyDecision";
+import { actOnWorkflow, gitButton } from "./replyDecision";
 import { ReviewActionButton } from "./ReplyDecisionCard";
 import { refreshAfterReview, refreshReview, useReviewQueue } from "./reviewQueue";
 import { triageDiff, triageFeedback, triageMerge, triageReady, triageReview, type TriageDiff, type TriagePull, type TriageReviewRequest } from "./triageApi";
@@ -336,7 +336,7 @@ function PullReview({ backend, cwd, repo, pr, mobile, onOpenRoom, onNotice, curr
             }} />
           {!pr.viewerIsAuthor && <button disabled={busy} onClick={() => compose("REQUEST_CHANGES")}>Request changes</button>}
           {linked && !pending && (!failed || pr.base !== "main") && <button disabled={busy || pr.draft || flow!.fix_requested} onClick={() => compose("FEEDBACK")}>{flow!.fix_requested ? "Fix requested" : `Ask ${builderLabel} to fix`}</button>}
-          {linked && pr.base === "main" && failed && !pending && <button disabled={busy || !reviewed || flow!.fix_requested} onClick={() => void run(() => actOnWorkflow(backend, pr.roomId!, fixAction, flow!, pr.number))}>
+          {linked && pr.base === "main" && failed && !pending && <button data-deck-git={gitButton(backend, pr.roomId!, fixAction, flow!.head)} disabled={busy || !reviewed || flow!.fix_requested} onClick={() => void run(() => actOnWorkflow(backend, pr.roomId!, fixAction, flow!, pr.number))}>
             {flow!.fix_requested ? "Fix requested" : `Ask ${builderLabel} to fix`}
           </button>}
           {pr.draft && (pr.viewerIsAuthor || pr.canMerge) && <button className="primary" disabled={busy || !current} onClick={() => void run(async () => {
@@ -345,6 +345,8 @@ function PullReview({ backend, cwd, repo, pr, mobile, onOpenRoom, onNotice, curr
             return result.message;
           })}>Ready for review</button>}
           {(linked || canDirectMerge) && <GitMergeControls phase={linked ? flow!.phase : undefined}
+            mergeClick={linked ? gitButton(backend, pr.roomId!, "merge_ready", flow!.head, pr.number) : undefined}
+            cancelClick={linked ? gitButton(backend, pr.roomId!, "cancel_merge", flow!.head) : undefined}
             label={merging ? "Merging…" : pr.base === "main" ? "Merge to main" : "Merge to " + pr.base}
             mergeDisabled={mergeDisabled} cancelDisabled={busy || !current}
             onMerge={() => void run(async () => {

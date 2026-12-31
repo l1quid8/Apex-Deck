@@ -84,11 +84,11 @@ export async function verifiedLink({ open, handlers, accept, remote }) {
     },
   });
   return {
-    send(line) {
+    send(line, gitClick) {
       if (ended) return;
       let frame; try { frame = JSON.parse(line); } catch { return; }
       if (!ready) { if (frame.cmd !== 'hello' || hello !== null) return; hello = frame.id; }
-      link.send(line);
+      link.send(line, gitClick);
     },
     sendPairedAlfred(frame, current) {
       const capability = pairedAlfredCommands.get(frame?.cmd);

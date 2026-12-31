@@ -408,7 +408,7 @@ ipcMain.on('viewer:region', (event, token, value) => {
 ipcMain.on('viewer:stop', event => viewer.takeover(event.sender));
 app.on('will-quit', viewer.stop);
 
-ipcMain.on('daemon:send', async (event, hostId, gen, line) => {
+ipcMain.on('daemon:send', async (event, hostId, gen, line, gitClick) => {
   if (!fromUi(event) || typeof line !== 'string') return;
   let frame; try { frame = JSON.parse(line); } catch { return; }
   if (['deck_viewer_offer', 'deck_viewer_desktop', 'deck_viewer_phone'].includes(frame.cmd)) {
@@ -465,7 +465,8 @@ ipcMain.on('daemon:send', async (event, hostId, gen, line) => {
       return;
     }
   }
-  links.send(event.sender.id, hostId, gen, line);
+  links.send(event.sender.id, hostId, gen, line,
+    gitClick === true && frame.cmd === 'room_thread_git_action' && deckWindow(event)?.win.isFocused());
 });
 ipcMain.on('daemon:close', (event, hostId, gen) => { if (fromUi(event)) links.close(event.sender.id, hostId, gen); });
 
@@ -762,6 +763,10 @@ function openRemoteHost(host, handlers, contentsId) {
     device: () => desktopEndpoint(remoteKey()),
     pair: (link, receive) => remotePipe(bin, remoteKey(), { op: 'pair', link, label: 'This Mac · Apex Deck desktop' }, receive),
     openPaired: (target, callbacks, signal) => pairedLink(bin, remoteKey(), target, callbacks, signal),
+    focused: () => {
+      const contents = webContents.fromId(contentsId);
+      return !!contents && !!BrowserWindow.fromWebContents(contents)?.isFocused();
+    },
     confirm: async saved => {
       const contents = webContents.fromId(contentsId);
       const win = contents && BrowserWindow.fromWebContents(contents);

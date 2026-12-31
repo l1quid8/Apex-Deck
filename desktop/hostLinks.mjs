@@ -24,7 +24,7 @@ export function createHostLinks({ open, emit }) {
         return state.gen;
       } catch (error) { stop(state); throw error; }
     },
-    send(windowId, hostId, gen, line) { const s = slot(windowId, hostId); if (s?.live && s.gen === gen) s.link?.send(line); },
+    send(windowId, hostId, gen, line, gitClick) { const s = slot(windowId, hostId); if (s?.live && s.gen === gen) s.link?.send(line, gitClick); },
     sendPairedAlfred(windowId, hostId, gen, frame, current) {
       const s = slot(windowId, hostId);
       if (s?.live && s.gen === gen && current?.id === hostId && s.link?.sendPairedAlfred(frame, current)) return true;
