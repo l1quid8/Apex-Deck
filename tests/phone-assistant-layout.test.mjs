@@ -319,7 +319,7 @@ test('phone assistant fits narrow and keyboard viewports with reachable message 
               focused:document.activeElement===active,value:active.value,caret:active.selectionStart,
               gap:box.top-last.getBoundingClientRect().bottom,height:box.height,top:panel.scrollTop,
               field:active.offsetHeight,scrollHeight:panel.scrollHeight,
-              status:form.querySelector('[role="status"].alfred-offline')?.innerText});
+              status:document.querySelector('[role="status"].alfred-offline')?.innerText});
           };
           const route=async(online,home=true)=>{
             f.online=online;
@@ -413,7 +413,8 @@ test('phone assistant fits narrow and keyboard viewports with reachable message 
           await frame();
           const notice=document.querySelector('.al-home-toast .al-toast-box[data-problem]');
           const [model,access]=document.querySelectorAll('.al-pill > span');
-          const status={writes,notice:!!notice,undo:!!notice?.querySelector('.al-toast-undo'),
+          const above=notice?.getBoundingClientRect().bottom<=document.querySelector('textarea').getBoundingClientRect().top;
+          const status={writes,above,notice:!!notice,undo:!!notice?.querySelector('.al-toast-undo'),
             saved:f.personal.assistant.profile.access,shown:access.textContent,
             separated:access.getBoundingClientRect().left-model.getBoundingClientRect().right>=8};
           Object.assign(f.personal,{assistant:saved,home:undefined,configureWorkspace:undefined});
@@ -422,7 +423,7 @@ test('phone assistant fits narrow and keyboard viewports with reachable message 
           await frame();
           return status;
         });
-        assert.deepEqual(saving,{writes:['read'],notice:true,undo:false,saved:'read',shown:'Read only',separated:true},'an interrupted setting prompts a check and never replays the queued change');
+        assert.deepEqual(saving,{writes:['read'],above:true,notice:true,undo:false,saved:'read',shown:'Read only',separated:true},'an interrupted setting prompts a check and never replays the queued change');
 
         // Landscape Alfred + menu stays inside the viewport, clear of the header, and does not raise the keyboard on tap.
         await resize(874,402);

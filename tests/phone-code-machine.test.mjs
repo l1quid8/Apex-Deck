@@ -26,6 +26,7 @@ test('the Code machine picker scopes the home list and routes new shells to the 
         onPtyExit: async () => () => {},
         onPtyRenamed: async () => () => {},
         ptySpawn: async ({ cwd }) => {
+          if (id === 'mac') throw new Error('Shell unavailable');
           calls.push({ machineId: id, cwd });
           await new Promise(resolve => { window.finishSpawn = resolve; });
         },
@@ -75,6 +76,12 @@ test('the Code machine picker scopes the home list and routes new shells to the 
         try {
           await win.loadURL('http://127.0.0.1:${server.httpServer.address().port}${route}');
           await homeRow('Mac shell');
+          await run(() => document.querySelector('.ph-list-add').click());
+          await wait(() => document.querySelector('.ph-term-notice')?.textContent.includes('Shell unavailable'));
+          assert.ok(await run(() => document.querySelector('.ph-term-notice').getBoundingClientRect().bottom <=
+            document.querySelector('.ph-term-root').getBoundingClientRect().top), 'terminal error precedes the terminal controls');
+          await run(() => document.querySelector('.ph-term-notice').click());
+          await wait(() => !document.querySelector('.ph-term-notice'));
           await choose('pc');
           await homeRow('PC shell');
           assert.equal(await run(() => document.querySelectorAll('.ph-term-root .ph-term-row').length), 1);

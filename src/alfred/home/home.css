@@ -49,6 +49,7 @@ button.al-work-row:hover .al-work-text>span{text-decoration:underline;text-under
 .ph-app .al-sheet header h2{margin:0;letter-spacing:-.01em;font-size:19px;font-weight:650}
 .al-sheet header button{min-height:44px;padding:0 4px;border:0;background:none;color:var(--text);font-size:16px;font-weight:600}
 .ph-app .al-settings.al-quick{gap:18px}
+.ph-app .al-home-toast{position:relative;bottom:auto;flex:none;z-index:3}
 .al-home-toast{position:absolute;left:0;right:0;bottom:188px;display:flex;justify-content:center;z-index:30;pointer-events:none}
 .al-home-toast .al-toast{position:static!important}
 /* Phone sizes. */

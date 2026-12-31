@@ -20,7 +20,8 @@ function messageOf(cause: unknown): string {
 }
 
 /** Per-project sources: which chats and files ApexAgent watches, and the AI profile it uses. Replaces the old per-project chat window. */
-export function ApexAgentSources({ workspace, backend, profiles, panes, onBack, onClose, onMonitorChange, assistantName }: {
+export function ApexAgentSources({ workspace, backend, profiles, panes, onBack, onClose, onMonitorChange, assistantName, phone }: {
+  phone?: boolean;
   workspace: Workspace;
   /** The name the user gave this assistant, for labels that name it. */
   assistantName?: string;
@@ -310,9 +311,10 @@ export function ApexAgentSources({ workspace, backend, profiles, panes, onBack, 
       </form>
     </section>
   </div>;
+  const feedback = watched && notice && <p className="apex-agent-sources-notice" role="status">{notice}</p>;
   // Save and a way out sit outside the scrolling list, so both stay on screen even if the top bar can't be reached.
   const saveBar = <div className="apex-agent-sources-actions apex-agent-sources-save">
-    {watched && notice && <p className="apex-agent-sources-notice" role="status">{notice}</p>}
+    {!phone && feedback}
     {watched && <button className="primary" type="button" disabled={busy} onClick={saveSources}>{busy ? 'Saving…' : 'Save sources'}</button>}
     <button type="button" className="apex-agent-sources-done" onClick={onBack}>Done</button>
   </div>;
@@ -342,6 +344,7 @@ export function ApexAgentSources({ workspace, backend, profiles, panes, onBack, 
     </header>
     <h2 className="apex-agent-sources-title">{`Sources · ${workspace.name}`}</h2>
     {(error || loadError) && <div className="apex-agent-error" role="alert">{error || loadError}</div>}
+    {phone && feedback}
     <div className="apex-agent-sources-body">{content}</div>
     {saveBar}
   </section>;

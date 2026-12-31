@@ -109,7 +109,7 @@ export function WorktreesPane(props: {
   busyTurn: boolean;
   options: RoomOptions;
   onClose(): void;
-  /** The phone's one-line notice at the bottom, for "Pathname copied" and the like. */
+  /** The phone's inline notice under the header, for "Pathname copied" and the like. */
   feedback?: ReactNode;
   onNotice(text: string): void;
 }) {

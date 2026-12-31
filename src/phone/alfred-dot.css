@@ -190,6 +190,12 @@
 .ph-app .apex-agent-dot .ph-msg > p,
 .ph-app .apex-agent-dot .ph-msg .apex-agent-message-body > .md { margin: 0; }
 
+.ph-app .apex-agent-dot :is(.alfred-offline, .ph-dictate-error) {
+  position: relative;
+  z-index: 3;
+  flex: none;
+  background: var(--bg);
+}
 .ph-app .apex-agent-dot .alfred-offline {
   display: flex;
   align-items: center;
@@ -287,8 +293,8 @@
 }
 .ph-app .apex-agent-dot .ph-dictate-error-dismiss {
   flex: none;
-  min-width: 32px;
-  min-height: 32px;
+  min-width: 44px;
+  min-height: 44px;
   padding: 0;
   border: 0;
   border-radius: 50%;
