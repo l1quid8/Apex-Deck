@@ -41,7 +41,7 @@ pub(crate) async fn reason(config: ParticipantConfig, request: TurnRequest) -> R
 pub(crate) async fn reason_reply(config: ParticipantConfig, request: TurnRequest) -> Result<apex_core::Reply, String> {
     monitor_profile_ok(&config)?;
     if let Backend::OpenAiCompatible { api_key_env: Some(name), .. } = &config.backend {
-        if apex_adapters::keys::lookup(name).is_none() {
+        if !apex_adapters::keys::present(name) {
             return Err("ApexAgent's API key is missing on this machine.".into());
         }
     }
@@ -276,7 +276,7 @@ impl Host {
             let config = m.profile.clone().ok_or("ApexAgent has no saved profile.")?;
             monitor_profile_ok(&config)?;
             if let Backend::OpenAiCompatible { api_key_env: Some(name), .. } = &config.backend {
-                if apex_adapters::keys::lookup(name).is_none() {
+                if !apex_adapters::keys::present(name) {
                     return Err("ApexAgent's API key is missing on this machine.".into());
                 }
             }

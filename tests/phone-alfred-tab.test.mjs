@@ -434,6 +434,9 @@ async function scenario(url) {
     await run(() => window.refuseReply());
     await wait(() => document.querySelector('.ph-worker-reply .ph-send:enabled'));
     assert.ok(await run(() => document.body.innerText.includes('The worker paused before receiving your reply.')));
+    const workerStatusAboveChat = () => document.querySelector('.ph-question-route').getBoundingClientRect().bottom <=
+      document.querySelector('.alfred-dot-header').getBoundingClientRect().top + 1;
+    assert.ok(await run(workerStatusAboveChat), 'failed replies leave the warning above the chat');
     assert.equal(await run(() => document.querySelector('.ph-worker-reply textarea').value), 'sqlite');
     assert.equal(await run(() => window.workerAnswers.length), 2);
     await run(() => { window.releaseSnapshot = null; window.deferSnapshot = true; });
@@ -449,6 +452,7 @@ async function scenario(url) {
     for (const action of [undefined, 'apex.question.choice.0']) {
       await win.webContents.executeJavaScript(`window.openAssistantNotification('alfred', {hostId:'fixture-host', roomId:'room', taskId:'task', runId:'run-2', request:'request-1'}, ${JSON.stringify(action)}, ['SQLite'])`);
       await wait(() => document.querySelector('.ph-question-route [role="alert"]')?.textContent === 'This thread is no longer available.');
+      assert.ok(await run(workerStatusAboveChat), 'unavailable question status stays above the chat');
       await run(() => [...document.querySelectorAll('.ph-question-route button')].find(button => button.textContent === 'Back to Alfred').click());
       await wait(() => !document.querySelector('.ph-question-route'));
       assert.equal(await run(() => window.workerAnswers.length), 2);

@@ -324,7 +324,7 @@ impl Host {
                 let has_key = match env_name {
                     Some(name) => tokio::time::timeout(
                         Duration::from_secs(3),
-                        tokio::task::spawn_blocking(move || apex_adapters::keys::lookup(&name).is_some()),
+                        tokio::task::spawn_blocking(move || apex_adapters::keys::present(&name)),
                     )
                     .await
                     .ok()

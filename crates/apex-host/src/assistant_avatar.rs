@@ -309,8 +309,7 @@ impl Host {
                     && u.fragment().is_none()
             }) || api_key_env
                 .as_deref()
-                .and_then(apex_adapters::keys::lookup)
-                .is_none()
+                .is_none_or(|name| !apex_adapters::keys::present(name))
             {
                 continue;
             }

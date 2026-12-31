@@ -167,6 +167,28 @@ impl RoomHandle {
         let live = self.live.lock().unwrap();
         !live.view.approvals.is_empty() || !live.view.questions.is_empty()
     }
+    pub(crate) fn has_pending_human_waits_for_runner(
+        &self,
+        snapshot: &crate::runner::RunnerSnapshot,
+        pending_request_ids: &[String],
+    ) -> bool {
+        let live = self.live.lock().unwrap();
+        let matches_runner = |item: &serde_json::Value| {
+            if let Some(req) = item["request"].as_str() {
+                if snapshot.pending_request_id.as_deref() == Some(req)
+                    || pending_request_ids.iter().any(|id| id == req)
+                {
+                    return true;
+                }
+            }
+            item["id"].as_str().is_some_and(|id| {
+                snapshot.workers.iter().any(|w| w == id)
+                    || snapshot.checker.as_deref() == Some(id)
+            })
+        };
+        live.view.approvals.iter().any(matches_runner)
+            || live.view.questions.iter().any(matches_runner)
+    }
     pub(crate) fn waits_for(&self, request: &str) -> bool {
         let live = self.live.lock().unwrap();
         live.view.approvals.iter().chain(&live.view.questions).any(|wait| wait["request"].as_str() == Some(request))
@@ -219,6 +241,14 @@ mod open_pr;
 pub(crate) enum ClientTurn {
     Normal,
     Decision,
+}
+
+/// Goal runner tracking attached to a delegated helper batch so its spend,
+/// file changes, and human approval/question prompts feed the owning goal.
+struct GoalBatchHook {
+    key: crate::runner::scheduler::RunnerAttemptKey,
+    reservation_rev: u64,
+    recipient: ParticipantId,
 }
 
 pub struct Host {
@@ -323,6 +353,7 @@ pub struct Host {
     pub(crate) runner_service: Arc<Mutex<crate::runner::service::RunnerService>>,
     pub(crate) finance: Arc<crate::finance::Finance>,
     pub(crate) auto_resets: crate::auto_resets::AutoResets,
+    pub(crate) providers: crate::provider_connections::ProviderConnections,
     /// When the worker loop next looks for Sendblue texts.
     pub(crate) sendblue: crate::personal_sendblue::Schedule,
     /// One lock per assistant around its Sendblue polling state, so a poll, a
@@ -544,6 +575,7 @@ impl Host {
         // A dev copy runs beside the installed app with its own switch, so it
         // mustn't spend a credit the person told the real app to leave alone.
         let auto_resets = crate::auto_resets::AutoResets::open(&paths.data, !dev_hmr);
+        let providers = crate::provider_connections::ProviderConnections::open(&paths.data);
         apply_user_identity(&store.settings().ok().flatten().unwrap_or_default());
         apex_adapters::set_code_mode_enabled(
             &paths.data,
@@ -652,6 +684,7 @@ impl Host {
             runner_service, runner_workers: Mutex::default(), runner_gates: Mutex::default(), agent_instances, telemetry_layer, git_settings, auto_compact, skills,
             finance,
             auto_resets,
+            providers,
             sendblue: Default::default(),
             sendblue_locks: Mutex::default(),
             sendblue_stream: Default::default(),
@@ -3221,6 +3254,7 @@ impl Host {
                 .map_err(|e| e.to_string());
         }
         let previous = self.runner_service.lock().unwrap().state(&room)?;
+        let previous_waits = self.runner_service.lock().unwrap().pending_wait_ids(&room);
         let res = self.runner_service.lock().unwrap().action(input, now_ms)?;
         if matches!(res, crate::runner::service::RunnerMutation::Applied(_)) {
             let previous_owns_turn = previous.as_ref().is_some_and(|p| p.in_flight.is_some());
@@ -3234,21 +3268,28 @@ impl Host {
             if previous_owns_turn
                 && (matches!(action.as_str(), "pause" | "end") || transitioned_to_paused)
             {
-                if let Ok(handle) = self.handle(&room) {
-                    handle.runtime.stop(None);
+                if let (Ok(handle), Some(prev)) = (self.handle(&room), previous.as_ref()) {
+                    self.stop_runner_participants(&handle, prev);
                     if action == "end" {
-                        handle.approvals.reject_all();
+                        self.reject_runner_approvals(&handle, prev, &previous_waits);
                     }
                 }
             } else if action == "end" {
-                if let Some(req_id) = previous
-                    .as_ref()
-                    .and_then(|p| p.pending_request_id.as_deref())
-                {
-                    if let Ok(handle) = self.handle(&room) {
+                if let Ok(handle) = self.handle(&room) {
+                    if let Some(req_id) = previous
+                        .as_ref()
+                        .and_then(|p| p.pending_request_id.as_deref())
+                    {
                         handle
                             .approvals
                             .resolve(req_id, apex_core::Decision::Reject);
+                        handle.approvals.withdraw(req_id);
+                    }
+                    for req_id in &previous_waits {
+                        handle
+                            .approvals
+                            .resolve(req_id, apex_core::Decision::Reject);
+                        handle.approvals.withdraw(req_id);
                     }
                 }
             }
@@ -3939,6 +3980,14 @@ impl Host {
         let (targets, copies) = self
             .recipients_with_copies(id, handle, text, targets, false)
             .await?;
+        let resolved = match &targets {
+            Some(ids) => ids.clone(),
+            None => handle.runtime.targets(text).await,
+        };
+        if let Err(why) = self.yield_runner_for_targets(id, handle, &resolved) {
+            self.forget_agent_copies(id, handle, copies).await;
+            return Err(why);
+        }
         let (had_prior_human_prompt, participants) = {
             let room = handle.room.lock().await;
             let transcript = room.transcript();
@@ -4225,11 +4274,23 @@ impl Host {
         self: &Arc<Self>,
         id: &str,
         handle: &RoomHandle,
+        batch: TurnBatch,
+    ) -> Result<(), String> {
+        self.run_batch_with_goal(id, handle, batch, None).await
+    }
+
+    async fn run_batch_with_goal(
+        self: &Arc<Self>,
+        id: &str,
+        handle: &RoomHandle,
         mut batch: TurnBatch,
+        goal_hook: Option<GoalBatchHook>,
     ) -> Result<(), String> {
         // The originating post owns its receipt through the last worker's save.
         let completion = batch.take_delegation_completion();
-        let result = self.run_and_checkpoint_batch(id, handle, batch).await;
+        let result = self
+            .run_and_checkpoint_batch_with_goal(id, handle, batch, goal_hook)
+            .await;
         if let Some(completion) = completion {
             let _ = completion.send(result.clone());
         }
@@ -4237,16 +4298,18 @@ impl Host {
         result
     }
 
-    async fn run_and_checkpoint_batch(
+    async fn run_and_checkpoint_batch_with_goal(
         self: &Arc<Self>,
         id: &str,
         handle: &RoomHandle,
         batch: TurnBatch,
+        goal_hook: Option<GoalBatchHook>,
     ) -> Result<(), String> {
         let _maintenance = self.maintenance.enter()?;
         let _chain = Chain::start(&self.chains);
         let client_message_id = batch.client_message_id().map(str::to_owned);
         let delegated = batch.is_delegated();
+        let batch_cancel = batch.cancel_handle();
         let error = Mutex::new(None);
         let batch = batch.with_reply_decisions(self.reply_suggestions.mode() != crate::reply_suggestions::Mode::Off)
             .with_telemetry_layer(self.telemetry_layer.mode())
@@ -4260,11 +4323,82 @@ impl Host {
                 .is_some_and(|key| key.starts_with("triage-review-"));
         // Foreground commands can wait for several turns in one task. Keep the
         // scheduler's per-turn future off the command caller's stack.
-        let descendants = Box::pin(handle.runtime.run_with_delegations(
-            batch,
-            &self.turn_sink_with_receipts(id, handle, &error, allow_receipts),
-        ))
-        .await;
+        let descendants = {
+            let base_sink = self.turn_sink_with_receipts(id, handle, &error, allow_receipts);
+            let observed = |event: RoomEvent| {
+                if let Some(ref hook) = goal_hook {
+                    match &event {
+                        RoomEvent::Changed { change, .. } => {
+                            if let Err(why) = self
+                                .runner_service
+                                .lock()
+                                .unwrap()
+                                .note_change(id, &hook.key, &change.path)
+                            {
+                                *error.lock().unwrap() = Some(why);
+                                batch_cancel.store(true, Ordering::SeqCst);
+                            }
+                        }
+                        RoomEvent::Usage {
+                            id: who,
+                            cost_micros,
+                            ..
+                        } if who == &hook.recipient => {
+                            let label =
+                                format!("delegate:{}:{}", hook.reservation_rev, who.as_str());
+                            if let Err(why) = self.runner_service.lock().unwrap().record_usage(
+                                id,
+                                &hook.key,
+                                &label,
+                                *cost_micros,
+                            ) {
+                                *error.lock().unwrap() = Some(why);
+                                batch_cancel.store(true, Ordering::SeqCst);
+                            }
+                            self.runner_changed(id);
+                        }
+                        RoomEvent::ApprovalRequested { request, .. } => {
+                            if let Err(why) = self.runner_service.lock().unwrap().waiting(
+                                id,
+                                &hook.key,
+                                Some((request.clone(), crate::runner::RunnerReason::Approval)),
+                            ) {
+                                *error.lock().unwrap() = Some(why);
+                                batch_cancel.store(true, Ordering::SeqCst);
+                            }
+                            self.runner_changed(id);
+                        }
+                        RoomEvent::QuestionRequested { request, .. } => {
+                            if let Err(why) = self.runner_service.lock().unwrap().waiting(
+                                id,
+                                &hook.key,
+                                Some((request.clone(), crate::runner::RunnerReason::Question)),
+                            ) {
+                                *error.lock().unwrap() = Some(why);
+                                batch_cancel.store(true, Ordering::SeqCst);
+                            }
+                            self.runner_changed(id);
+                        }
+                        RoomEvent::ApprovalResolved { request, .. }
+                        | RoomEvent::QuestionResolved { request, .. } => {
+                            if let Err(why) = self
+                                .runner_service
+                                .lock()
+                                .unwrap()
+                                .resolve_waiting(id, &hook.key, request)
+                            {
+                                *error.lock().unwrap() = Some(why);
+                                batch_cancel.store(true, Ordering::SeqCst);
+                            }
+                            self.runner_changed(id);
+                        }
+                        _ => {}
+                    }
+                }
+                base_sink(event);
+            };
+            Box::pin(handle.runtime.run_with_delegations(batch, &observed)).await
+        };
         if let Err(why) = descendants {
             error.lock().unwrap().get_or_insert(why);
         }
@@ -4335,6 +4469,16 @@ impl Host {
 
     /// Run `batch` in the background, reporting a failure as a chat event.
     fn run_batch_in_background(self: &Arc<Self>, id: String, handle: RoomHandle, batch: TurnBatch) {
+        self.run_batch_in_background_for_goal(id, handle, batch, None);
+    }
+
+    fn run_batch_in_background_for_goal(
+        self: &Arc<Self>,
+        id: String,
+        handle: RoomHandle,
+        batch: TurnBatch,
+        goal_hook: Option<GoalBatchHook>,
+    ) {
         let host = Arc::clone(self);
         // Stop and new messages move the revision on, so next steps are
         // only worked out for replies nothing has overtaken.
@@ -4342,7 +4486,7 @@ impl Host {
         let answers = batch.answers();
         let delegated = batch.is_delegated();
         self.runtime.spawn(async move {
-            match host.run_batch(&id, &handle, batch).await {
+            match host.run_batch_with_goal(&id, &handle, batch, goal_hook).await {
                 Err(error) => host.room_event(
                     &id,
                     RoomEvent::Failed {
@@ -4476,14 +4620,6 @@ impl Host {
         let gate = self.runner_gate(&id);
         let guard = gate.lock().await;
         let handle = self.handle(&id)?;
-        let yielded = self.runner_service.lock().unwrap().yield_to_human(&id)?;
-        if yielded.interrupted {
-            handle.runtime.stop(None);
-        }
-        if let Some(request) = &yielded.awaiting {
-            handle.approvals.withdraw(request);
-        }
-        self.runner_changed(&id);
         let batch = self
             .prepare_post_with_skills(&id, &handle, &text, skills, None, false)
             .await?
@@ -4590,14 +4726,6 @@ impl Host {
                 return Err("A selected agent is paused. Send to each agent separately.".into());
             }
         }
-        let yielded = self.runner_service.lock().unwrap().yield_to_human(&id)?;
-        if yielded.interrupted {
-            handle.runtime.stop(None);
-        }
-        if let Some(request) = &yielded.awaiting {
-            handle.approvals.withdraw(request);
-        }
-        self.runner_changed(&id);
         let batch = self
             .prepare_post_with_skills(&id, &handle, &text, skills, Some(targets), keep_default)
             .await?
@@ -4647,6 +4775,7 @@ impl Host {
             }
             let mut saved = checkpoint.clone();
             saved.snapshot.participants = participants.clone();
+            saved.snapshot.former_participants = room.former_participants().to_vec();
             saved.snapshot.agent_copies = room.agent_copies().clone();
             saved.snapshot.untagged_responders = room.untagged_responders();
             saved.snapshot.import_profiles = room.import_profiles().clone();
@@ -4830,14 +4959,6 @@ impl Host {
         };
         if !known {
             self.refuse_moved_chat(&id)?;
-            let yielded = self.runner_service.lock().unwrap().yield_to_human(&id)?;
-            if yielded.interrupted {
-                handle.runtime.stop(None);
-            }
-            if let Some(request) = &yielded.awaiting {
-                handle.approvals.withdraw(request);
-            }
-            self.runner_changed(&id);
         }
         let (targets, copies) = if known {
             (targets, Default::default())
@@ -4845,6 +4966,16 @@ impl Host {
             self.recipients_with_copies(&id, &handle, &text, targets, voice)
                 .await?
         };
+        if !known {
+            let resolved = match &targets {
+                Some(ids) => ids.clone(),
+                None => handle.runtime.targets(&text).await,
+            };
+            if let Err(why) = self.yield_runner_for_targets(&id, &handle, &resolved) {
+                self.forget_agent_copies(&id, &handle, copies).await;
+                return Err(why);
+            }
+        }
         let preferred_targets = targets.clone().unwrap_or_default();
         let added_human: Mutex<Option<apex_core::Message>> = Mutex::new(None);
         // Acceptance already committed this event. Publishing it must not do
@@ -5543,9 +5674,7 @@ impl Host {
                     .and_then(shown)
             })
     }
-    /// The names agents go by now in `thread` (falling back to former members
-    /// so kicked original workers still keep their names), for text a person or
-    /// a model reads; an id stands in only for an agent the thread never knew.
+    /// Names for text a person or model reads, including departed workers.
     pub(crate) fn agent_names(&self, thread: &str, ids: &[String]) -> Vec<String> {
         let (participants, former) = self
             .handle(thread)
@@ -5567,17 +5696,17 @@ impl Host {
             .unwrap_or_default();
         ids.iter()
             .map(|id| {
-                participants
+                let name = participants
                     .iter()
                     .find(|p| p.id.as_str() == id)
-                    .map(|p| p.display_name.clone())
+                    .map(|p| p.display_name.as_str())
                     .or_else(|| {
                         former
                             .iter()
                             .find(|p| p.id.as_str() == id)
-                            .map(|p| p.display_name.clone())
-                    })
-                    .unwrap_or_else(|| id.clone())
+                            .map(|p| p.display_name.as_str())
+                    });
+                apex_core::agent_label(id, name).to_owned()
             })
             .collect()
     }
@@ -5627,17 +5756,27 @@ impl Host {
                 return Ok(());
             }
         }
-        // Runner: Stop during countdown also pauses
-        let now_ms = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_millis() as u64)
-            .unwrap_or(0);
-        let _ = self.runner_service.lock().unwrap().pause_reason(
-            &id,
-            crate::runner::RunnerReason::Human,
-            now_ms,
-        );
-        self.runner_changed(&id);
+        // Runner: Stop pauses the runner only when stopping the whole room or
+        // one of the runner's own participants. Stopping an unrelated agent
+        // leaves the runner running.
+        let stops_runner = match participant.as_ref() {
+            None => true,
+            Some(target) => self
+                .runner_uses_worker(&id, target.as_str())
+                .unwrap_or(false),
+        };
+        if stops_runner {
+            let now_ms = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_millis() as u64)
+                .unwrap_or(0);
+            let _ = self.runner_service.lock().unwrap().pause_reason(
+                &id,
+                crate::runner::RunnerReason::Human,
+                now_ms,
+            );
+            self.runner_changed(&id);
+        }
         if let Some(entry) = self.assistant_tasks.execution(&id).map_err(|e| e.to_string())? {
             if let Some(run) = self.assistant_runs.lock().unwrap().get(&entry.task_id) {
                 run.cancel();
@@ -8680,22 +8819,53 @@ impl Host {
         {
             return Err("Task execution owns this conversation".into());
         }
-        if self
-            .runner_service
-            .lock()
-            .unwrap()
-            .state(&room)?
-            .is_some_and(|state| {
-                matches!(
-                    state.phase,
-                    crate::runner::RunnerPhase::Running
-                        | crate::runner::RunnerPhase::Waiting
-                        | crate::runner::RunnerPhase::Scheduled
-                )
-            })
-        {
-            return Err("A runner owns this thread".into());
-        }
+        let sender_id = ParticipantId::new(&bot);
+        let is_goal_turn = handle.runtime.is_runner_delegation(&sender_id, &turn);
+        let reserved_goal = if is_goal_turn {
+            let key = self
+                .runner_service
+                .lock()
+                .unwrap()
+                .state(&room)?
+                .and_then(|state| {
+                    if state.kind != crate::runner::RunnerKind::Goal
+                        || !matches!(
+                            state.phase,
+                            crate::runner::RunnerPhase::Running
+                                | crate::runner::RunnerPhase::Waiting
+                        )
+                    {
+                        return None;
+                    }
+                    let attempt_id = state.in_flight.clone()?;
+                    let current_worker = state
+                        .workers
+                        .get(state.worker_index % state.workers.len().max(1))?;
+                    if current_worker != &bot {
+                        return None;
+                    }
+                    Some(crate::runner::scheduler::RunnerAttemptKey {
+                        runner_id: state.id,
+                        generation: state.generation,
+                        attempt_id,
+                    })
+                })
+                .ok_or_else(|| "This goal is no longer running.".to_string())?;
+            let Some(reservation_rev) = self
+                .runner_service
+                .lock()
+                .unwrap()
+                .reserve_helpers(&room, &key, runner_runtime::now(), 1, true)?
+            else {
+                if !self.runner_current(&room, &key) {
+                    return Err("This goal is no longer running.".into());
+                }
+                return Err("This goal reached its call, spend, or time limit.".into());
+            };
+            Some((key, reservation_rev))
+        } else {
+            None
+        };
         let kind = handle.checkpoint.lock().unwrap().snapshot.kind;
         let here = handle
             .checkpoint
@@ -8708,10 +8878,10 @@ impl Host {
             self.build_agent_copy(&room, kind, &handle.context, here, config)
         };
         let policy = self.agent_instances.policy();
-        let batch = handle
+        let batch = match handle
             .runtime
             .begin_delegation_with_copies(
-                &ParticipantId::new(bot),
+                &sender_id,
                 &turn,
                 &target,
                 &assignment,
@@ -8721,33 +8891,75 @@ impl Host {
                     .enabled
                     .then_some((&make_copy as &apex_core::MakeCopy<'_>, policy.max_per_agent)),
             )
-            .await?;
+            .await
+        {
+            Ok(batch) => batch,
+            Err(err) => {
+                if let Some((ref key, _)) = reserved_goal {
+                    let _ = self
+                        .runner_service
+                        .lock()
+                        .unwrap()
+                        .release_helper(&room, key, 1, true);
+                    self.runner_changed(&room);
+                }
+                return Err(err);
+            }
+        };
         if let Some(batch) = batch {
             // Name the copy that took the job when the target was busy.
             let snapshot = handle.checkpoint.lock().unwrap().snapshot.clone();
-            let taken = batch
-                .recipients()
-                .into_iter()
-                .next()
-                .filter(|id| snapshot.agent_copies.contains_key(id))
+            let recipient = batch.recipients().into_iter().next();
+            let taken = recipient
+                .as_ref()
+                .filter(|id| snapshot.agent_copies.contains_key(*id))
                 .and_then(|id| {
-                    let copy = snapshot.participants.iter().find(|p| p.id == id)?;
+                    let copy = snapshot.participants.iter().find(|p| &p.id == id)?;
                     let original = snapshot
                         .participants
                         .iter()
-                        .find(|p| Some(&p.id) == snapshot.agent_copies.get(&id))?;
+                        .find(|p| Some(&p.id) == snapshot.agent_copies.get(id))?;
                     Some(format!(
                         "@{} (a copy of {})",
                         apex_core::mention_for(copy),
                         original.display_name
                     ))
                 });
-            self.run_batch_in_background(room, handle.clone(), batch);
+            if let Some((key, reservation_rev)) = reserved_goal {
+                if !self.runner_current(&room, &key) {
+                    batch.cancel_handle().store(true, Ordering::SeqCst);
+                    let _ = self
+                        .runner_service
+                        .lock()
+                        .unwrap()
+                        .release_helper(&room, &key, 1, true);
+                    self.runner_changed(&room);
+                    self.run_batch_in_background_for_goal(room, handle.clone(), batch, None);
+                    return Err("This goal is no longer running.".into());
+                }
+                self.runner_changed(&room);
+                let hook = recipient.map(|recipient| GoalBatchHook {
+                    key,
+                    reservation_rev,
+                    recipient,
+                });
+                self.run_batch_in_background_for_goal(room, handle.clone(), batch, hook);
+            } else {
+                self.run_batch_in_background(room, handle.clone(), batch);
+            }
             Ok(format!(
                 "Assignment accepted for {}. You can continue your work.",
                 taken.unwrap_or(target)
             ))
         } else {
+            if let Some((ref key, _)) = reserved_goal {
+                let _ = self
+                    .runner_service
+                    .lock()
+                    .unwrap()
+                    .release_helper(&room, key, 1, true);
+                self.runner_changed(&room);
+            }
             Ok(format!(
                 "This assignment was already accepted for {target}."
             ))
@@ -13632,6 +13844,7 @@ pub(crate) fn names_of(
 #[cfg(test)]
 mod host_tests {
     use super::*;
+    use crate::thread_git::COMPUTER;
     use apex_core::Participant;
 
     #[test]
@@ -13982,6 +14195,8 @@ mod host_tests {
             );
             let saved = host.store.room("r").unwrap().unwrap();
             assert_eq!(saved.snapshot.participants.len(), 1);
+            assert_eq!(saved.snapshot.former_participants[0].id, cast);
+            assert_eq!(state["snapshot"]["formerParticipants"][0]["display_name"], "cast");
             assert_eq!(saved.snapshot.changes.len(), 1);
             assert!(
                 !handle.runtime.targets("@cast hello").await.contains(&cast),
@@ -14993,7 +15208,7 @@ mod host_tests {
         // A renamed agent keeps its id; text names it as the thread does now.
         assert_eq!(
             host.agent_names("pane-1", &["keystone".into(), "gone".into()]),
-            vec!["Asstra".to_owned(), "gone".to_owned()]
+            vec!["Asstra".to_owned(), "Former agent".to_owned()]
         );
         // A title set only on the open pane (a phone rename) still counts.
         assert_eq!(host.thread_title("pane-1"), None);
@@ -19082,7 +19297,7 @@ done
         t.runtime
             .block_on(t.host.advance_thread_merge("r".into(), job.clone()));
         let at = job.result_oid.clone().unwrap()[..8].to_owned();
-        t.until(|| t.notes() == vec![format!("**PR #42 is merged.**\n\nThe project folder on your Mac is up to date. It's ready for you to test.\n\nMerge commit {at}")]);
+        t.until(|| t.notes() == vec![format!("**PR #42 is merged.**\n\nThe project folder on your {COMPUTER} is up to date. It's ready for you to test.\n\nMerge commit {at}")]);
         assert_eq!(
             git(t.repo.root(), &["rev-parse", "HEAD"]),
             job.result_oid.clone().unwrap(),
@@ -19129,7 +19344,7 @@ done
             .display()
             .to_string();
         let at = job.result_oid.clone().unwrap()[..8].to_owned();
-        t.until(|| t.notes() == vec![format!("**PR #42 is merged.**\n\nI didn't update the project folder on your Mac: its main has commits that aren't on GitHub. Your files there are as you left them.\n\nI kept the task folder {shown}: it has changes the pull request doesn't contain.\n\nMerge commit {at}")]);
+        t.until(|| t.notes() == vec![format!("**PR #42 is merged.**\n\nI didn't update the project folder on your {COMPUTER}: its main has commits that aren't on GitHub. Your files there are as you left them.\n\nI kept the task folder {shown}: it has changes the pull request doesn't contain.\n\nMerge commit {at}")]);
         assert!(Path::new(&job.root).is_dir());
         assert_eq!(
             t.workflow().unwrap().phase,
@@ -19162,7 +19377,7 @@ done
             .display()
             .to_string();
         let at = job.result_oid.clone().unwrap()[..8].to_owned();
-        t.until(|| t.notes() == vec![format!("**PR #42 is merged.**\n\nThe project folder on your Mac is up to date. It's ready for you to test.\n\nI kept the task folder {shown}: its agent was still working in it.\n\nMerge commit {at}")]);
+        t.until(|| t.notes() == vec![format!("**PR #42 is merged.**\n\nThe project folder on your {COMPUTER} is up to date. It's ready for you to test.\n\nI kept the task folder {shown}: its agent was still working in it.\n\nMerge commit {at}")]);
         assert!(
             Path::new(&job.root).is_dir(),
             "never deleted under a running turn"
@@ -19258,7 +19473,7 @@ done
         // worker finishes saving the note. Poll the durable transcript (not a
         // reopened room) for the same exact note, as the other merge tests do.
         let deck = apex_core::Speaker::Bot(ParticipantId::new("deck"));
-        let expected = format!("**PR #42 is merged.**\n\nThe project folder on your Mac is up to date. It's ready for you to test.\n\nMerge commit {at}");
+        let expected = format!("**PR #42 is merged.**\n\nThe project folder on your {COMPUTER} is up to date. It's ready for you to test.\n\nMerge commit {at}");
         t.until(|| {
             let saved = t.host.store.room("r").unwrap().unwrap();
             saved.snapshot.transcript.iter().any(|m| m.speaker == deck && m.text == expected)

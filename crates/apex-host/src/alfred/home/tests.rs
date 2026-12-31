@@ -116,7 +116,44 @@ fn brief_words_count_needs_and_work() {
 #[test]
 fn only_a_plain_catch_up_skips_the_model() {
     assert!(brief::asks_to_catch_up("Hey Ada, catch me up please", "Ada"));
+    assert!(brief::asks_to_catch_up("Hey Ada, status update please!", "Ada"));
+    assert!(brief::asks_to_catch_up("Could you show me my briefing?", "Ada"));
+    assert!(!brief::asks_to_catch_up("Status update on the login fix", "Ada"));
+    assert!(!brief::asks_to_catch_up("Show my briefing and hand it off", "Ada"));
     assert!(!brief::asks_to_catch_up("catch me up on the release thread", "Ada"));
+}
+
+#[test]
+fn everyday_ways_to_ask_for_the_brief_all_work() {
+    for text in [
+        "Status update", "Status update?", "status report please", "Give me a status update", "Can you give me a quick status update?",
+        "What's running?", "What’s running right now?", "whats running", "Hey Ada, what is running?", "What are you running?",
+        "Show my briefing", "Show me my briefing", "Could you show me the brief?", "Ada, my briefing please", "Briefing", "Daily brief",
+        "Morning briefing", "Read me my briefing", "Can I get an update?", "Update me", "Let’s see the briefing", "Good morning Ada, brief me",
+    ] {
+        assert!(brief::asks_to_catch_up(text, "Ada"), "{text}");
+    }
+}
+
+#[test]
+fn naming_something_or_asking_for_a_change_is_not_the_brief() {
+    for text in [
+        "Status update on the release", "What's running on port 3000?", "Update", "Please update", "Can you update the app?", "Update me when it ships",
+        "Show my threads", "Show me", "Turn off my briefing", "Stop my daily brief", "Move my briefing to 9", "Status", "Send a status update",
+        "Ask Bo for a status update", "Write a briefing", "Show my briefing and archive the old threads", "What's running? Stop it", "“Status update”",
+    ] {
+        assert!(!brief::asks_to_catch_up(text, "Ada"), "{text}");
+    }
+}
+
+#[test]
+fn only_short_noun_phrases_could_be_answers() {
+    for text in ["brief", "Brief, please", "Ok Ada, briefing", "an update", "A status report.", "the briefing"] {
+        assert!(brief::asks_to_catch_up(text, "Ada") && brief::could_be_an_answer(text, "Ada"), "{text}");
+    }
+    for text in ["Status update", "Show my briefing", "Brief me", "What's running?", "Give me an update", "Catch me up", "Anything need me"] {
+        assert!(!brief::could_be_an_answer(text, "Ada"), "{text}");
+    }
 }
 
 #[test]

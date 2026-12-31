@@ -66,11 +66,11 @@ pub(crate) fn ship_armed(transcript: &[Message], compaction: Option<&Compaction>
 /// How many file names a note lists before it only counts the rest.
 const FILES_SHOWN: usize = 3;
 
-/// Deck's note once GitHub has merged: whether the Mac's main folder now has
+/// Deck's note once GitHub has merged: whether this computer's main folder now has
 /// it, what became of the person's own edits there, the builder's task folder
 /// when it was kept (its path and why), and the merge commit.
 pub(crate) fn merged_note(pr: &str, merge_commit: Option<&str>, deferred: Option<&super::Deferral>, kept_edits: usize, kept_folder: Option<(&str, &str)>) -> String {
-    use super::Deferral;
+    use super::{Deferral, COMPUTER};
     let mut details: Vec<String> = merge_commit.map(|sha| format!("Merge commit {}", sha.get(..8).unwrap_or(sha))).into_iter().collect();
     let body = match deferred {
         None => {
@@ -79,7 +79,7 @@ pub(crate) fn merged_note(pr: &str, merge_commit: Option<&str>, deferred: Option
                 1 => ", and your 1 local change there was kept".into(),
                 n => format!(", and your {n} local changes there were kept"),
             };
-            format!("The project folder on your Mac is up to date{kept}. It's ready for you to test.")
+            format!("The project folder on your {COMPUTER} is up to date{kept}. It's ready for you to test.")
         }
         Some(Deferral::Files(files)) => {
             let mut shown = files.iter().take(FILES_SHOWN).map(|f| format!("`{f}`")).collect::<Vec<_>>().join(", ");
@@ -89,11 +89,11 @@ pub(crate) fn merged_note(pr: &str, merge_commit: Option<&str>, deferred: Option
             details.push(format!("Files: {shown}"));
             let count = if files.len() == 1 { "1 file".to_owned() } else { format!("{} files", files.len()) };
             format!(
-                "{WARN} I didn't update the project folder on your Mac. It has local changes in {count} that this merge also touches, so I left your files as they are.\n\n\
+                "{WARN} I didn't update the project folder on your {COMPUTER}. It has local changes in {count} that this merge also touches, so I left your files as they are.\n\n\
                  {NEXT} Ask an agent here to combine your local changes with the new main."
             )
         }
-        Some(why) => format!("{WARN} I didn't update the project folder on your Mac: {why}. Your files there are as you left them."),
+        Some(why) => format!("{WARN} I didn't update the project folder on your {COMPUTER}: {why}. Your files there are as you left them."),
     };
     let folder = kept_folder.map(|(path, why)| format!("\n\n{KEPT} I kept the task folder {path}: {why}.")).unwrap_or_default();
     let details = if details.is_empty() { String::new() } else { format!("\n\n{}", details.join(" · ")) };
@@ -456,18 +456,23 @@ mod tests {
         assert_eq!(no_merge("01234567", &needs_full("Jigga"), ""), "🔴 **I didn't merge commit 01234567.**\n\nHere's why: Jigga needs Full access with Plan mode off, both when its turn began and now. Nothing was merged.");
     }
 
+    /// These notes as this computer words them.
+    fn here(note: &str) -> String {
+        note.replace("your Mac", &format!("your {}", crate::thread_git::COMPUTER))
+    }
+
     #[test]
-    fn the_merge_note_leads_with_the_merge_and_says_what_happened_on_the_mac() {
+    fn the_merge_note_leads_with_the_merge_and_says_what_happened_on_this_computer() {
         let commit = &"1a2b3c4d5e6f".repeat(4)[..40];
         let done = |kept| merged_note("PR #84", Some(commit), None, kept, None);
-        assert_eq!(done(0), "🎉 **PR #84 is merged.**\n\nThe project folder on your Mac is up to date. It's ready for you to test.\n\nMerge commit 1a2b3c4d");
+        assert_eq!(done(0), here("🎉 **PR #84 is merged.**\n\nThe project folder on your Mac is up to date. It's ready for you to test.\n\nMerge commit 1a2b3c4d"));
         assert!(done(1).contains("is up to date, and your 1 local change there was kept. It's ready"));
         assert!(done(3).contains("is up to date, and your 3 local changes there were kept. It's ready"));
-        assert_eq!(merged_note("fix/x", None, None, 0, None), "🎉 **fix/x is merged.**\n\nThe project folder on your Mac is up to date. It's ready for you to test.");
+        assert_eq!(merged_note("fix/x", None, None, 0, None), here("🎉 **fix/x is merged.**\n\nThe project folder on your Mac is up to date. It's ready for you to test."));
         let why = crate::thread_git::Deferral::Reason("its main has commits that aren't on GitHub.".into());
         assert_eq!(
             merged_note("PR #84", Some(commit), Some(&why), 0, Some(("/p", "it has unsaved changes"))),
-            "🎉 **PR #84 is merged.**\n\n⚠️ I didn't update the project folder on your Mac: its main has commits that aren't on GitHub. Your files there are as you left them.\n\n📌 I kept the task folder /p: it has unsaved changes.\n\nMerge commit 1a2b3c4d"
+            here("🎉 **PR #84 is merged.**\n\n⚠️ I didn't update the project folder on your Mac: its main has commits that aren't on GitHub. Your files there are as you left them.\n\n📌 I kept the task folder /p: it has unsaved changes.\n\nMerge commit 1a2b3c4d")
         );
     }
 
@@ -477,7 +482,7 @@ mod tests {
         let note = merged_note("PR #369", Some("5b7e07d1aa"), Some(&files(35)), 0, None);
         assert_eq!(
             note,
-            "🎉 **PR #369 is merged.**\n\n⚠️ I didn't update the project folder on your Mac. It has local changes in 35 files that this merge also touches, so I left your files as they are.\n\n👉 Ask an agent here to combine your local changes with the new main.\n\nMerge commit 5b7e07d1 · Files: `src/1.ts`, `src/2.ts`, `src/3.ts` and 32 more"
+            here("🎉 **PR #369 is merged.**\n\n⚠️ I didn't update the project folder on your Mac. It has local changes in 35 files that this merge also touches, so I left your files as they are.\n\n👉 Ask an agent here to combine your local changes with the new main.\n\nMerge commit 5b7e07d1 · Files: `src/1.ts`, `src/2.ts`, `src/3.ts` and 32 more")
         );
         let one = merged_note("PR #369", None, Some(&files(1)), 0, None);
         assert!(one.contains("local changes in 1 file that") && one.ends_with("Files: `src/1.ts`"), "{one}");

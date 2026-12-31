@@ -188,6 +188,28 @@ pub(super) fn mentions_worker(text: &str, agents: &[Named]) -> bool {
     agents.iter().any(|a| phrase_occurs(&text, &fold(&a.name)) || phrase_occurs(&text, &fold(&a.id)))
 }
 
+/// The object of the handoff is an earlier topic, not a thread or a worker.
+/// This only requests a read-only interpretation. It never authorizes work.
+pub(super) fn refers_to_task(text: &str) -> bool {
+    let text = fold(text);
+    ["assign", "delegate", "hand", "pass", "send"].iter().any(|verb| {
+        text.match_indices(verb).any(|(at, matched)| {
+            if text[..at].ends_with(char::is_alphanumeric) {
+                return false;
+            }
+            let Some(rest) = text[at + matched.len()..].strip_prefix(char::is_whitespace) else {
+                return false;
+            };
+            let mut words = rest.split_whitespace().map(|w| w.trim_end_matches(['.', '!', '?', ',']));
+            matches!((*verb, words.next(), words.next()),
+                ("assign" | "delegate", Some("it" | "this" | "that"), None | Some("to"))
+                | (_, Some("it" | "this" | "that"), Some("off" | "over" | "on" | "along" | "to"))
+                | (_, Some("off" | "over"), Some("it" | "this" | "that")))
+                && !is_negated_before(&text, at)
+        })
+    })
+}
+
 /// True when verified human text contains a non-negated anaphoric back-reference
 /// to a recent thread or worker ("have him ... in that thread", "put her on it
 /// in there") so the initial-handoff interpreter can resolve it against catalog.
@@ -2533,6 +2555,16 @@ mod tests {
     fn agents() -> Vec<Named> {
         [("jigga", "Opussy"), ("mythos", "Methos"), ("forge", "Negron"), ("null", "Null"), ("thadious", "Thadious")]
             .into_iter().map(|(id, name)| Named { id: id.into(), name: name.into() }).collect()
+    }
+
+    #[test]
+    fn contextual_handoff_distinguishes_the_task_from_a_named_object() {
+        for words in ["We’ll pass that off to an agent.", "Hand this over", "Delegate it.", "Assign that to someone"] {
+            assert!(refers_to_task(words), "{words}");
+        }
+        for words in ["Don't pass that off", "Delegate this report", "Pass that test", "Reassign it to someone"] {
+            assert!(!refers_to_task(words), "{words}");
+        }
     }
 
     #[test]

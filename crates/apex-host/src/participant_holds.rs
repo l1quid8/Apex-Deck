@@ -190,9 +190,6 @@ impl Host {
             }
             accepted
         };
-        if !accepted {
-            self.yield_runner_to_work_post(&id, &handle)?;
-        }
         // The host decides who answers: a message naming a new copy
         // (`@thadious-2`) starts it and goes to it. The receipt says who got
         // the message so the client marks them busy, not the lane it used.
@@ -236,6 +233,12 @@ impl Host {
                 .await?;
             (targets.unwrap_or_else(|| vec![participant.clone()]), copies)
         };
+        if !accepted {
+            if let Err(why) = self.yield_runner_for_targets(&id, &handle, &recipients) {
+                self.forget_agent_copies(&id, &handle, copies).await;
+                return Err(why);
+            }
+        }
         let (batch, record) = match self
             .prepare_receipted_work_post(&id, &handle, recipients, &message)
             .await
@@ -264,18 +267,6 @@ impl Host {
         Ok(
             json!({"messageId": message.id, "state": record.state, "replySeqs": record.reply_seqs, "recipients": recipients}),
         )
-    }
-
-    fn yield_runner_to_work_post(&self, id: &str, handle: &RoomHandle) -> Result<(), String> {
-        let yielded = self.runner_service.lock().unwrap().yield_to_human(id)?;
-        if yielded.interrupted {
-            handle.runtime.stop(None);
-        }
-        if let Some(request) = &yielded.awaiting {
-            handle.approvals.withdraw(request);
-        }
-        self.runner_changed(id);
-        Ok(())
     }
 
     pub(crate) async fn room_hold_resume(
@@ -422,7 +413,7 @@ impl Host {
             drop(checkout);
             return Ok(Some((handle, HeldWorkPost::Busy)));
         }
-        self.yield_runner_to_work_post(id, &handle)?;
+        self.yield_runner_for_targets(id, &handle, std::slice::from_ref(participant))?;
         let work = self
             .prepare_held_work_post(id, &handle, participant, pause_id, &draft)
             .await?;

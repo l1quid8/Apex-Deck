@@ -1,3 +1,5 @@
+import { isCopyId, speakerLabel } from "./copyNames.ts";
+
 // Search Deck: one question asked of every machine, merged as each answers.
 //
 // Each machine's daemon searches its own saved history (crates/apex-host/src/search.rs).
@@ -353,12 +355,19 @@ export function queryMatches(query: Query | null, text: string): boolean {
 
 interface Said { seq: number; text: string; speaker: { kind: string; id?: string }; clientMessageId?: string | null; originSeq?: number | null }
 
+/** Older hosts and saved recent hits may supply an opaque id in place of a
+ * name. Keep the target intact for navigation, but hide the id in the row. */
+export function searchSpeaker(speaker: string): string {
+  return isCopyId(speaker) || /^agent-[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/i.test(speaker)
+    ? "Former agent" : speaker;
+}
+
 /** Transcript positions can be reused after deletion. Only saved identities can verify a hit. */
 export function resolveMessage(messages: Said[], target: MessageTarget, names?: ReadonlyMap<string, string>): { seq: number } | { changed: true } {
   const fits = (m: Said) => {
     if (m.speaker.kind === "human" || target.speaker === "You") return m.speaker.kind === "human" && target.speaker === "You";
     if (!names || m.speaker.id == null) return true;
-    return (names.get(m.speaker.id)?.trim() || m.speaker.id) === target.speaker;
+    return m.speaker.id === target.speaker || speakerLabel(m.speaker.id, names.get(m.speaker.id)) === target.speaker;
   };
   const one = (same: Said[]): { seq: number } | { changed: true } => (same.length === 1 ? { seq: same[0].seq } : { changed: true });
   if (target.clientMessageId) return one(messages.filter((m) => m.clientMessageId === target.clientMessageId && (target.originSeq == null || m.originSeq === target.originSeq) && fits(m)));
@@ -383,6 +392,14 @@ export function loadRecents(storage: Store): Recents {
     const saved = JSON.parse(storage.getItem(RECENTS_KEY) ?? "null") as Partial<Recents> | null;
     const searches = Array.isArray(saved?.searches) ? saved.searches.filter((s): s is string => typeof s === "string").slice(0, RECENT_LIMIT) : [];
     const places = Array.isArray(saved?.places) ? saved.places.filter((p) => p && typeof p.key === "string" && typeof p.title === "string" && p.target && typeof p.target.type === "string").slice(0, RECENT_LIMIT) : [];
+    // Older versions cached the rendered detail separately from the target.
+    for (const place of places) {
+      if (place.target.type !== "message" || typeof place.detail !== "string") continue;
+      const { speaker } = place.target;
+      if (typeof speaker === "string" && searchSpeaker(speaker) !== speaker) {
+        place.detail = place.detail.split(" · ").map(part => part === speaker ? searchSpeaker(part) : part).join(" · ");
+      }
+    }
     return { searches, places };
   } catch { return { searches: [], places: [] }; }
 }

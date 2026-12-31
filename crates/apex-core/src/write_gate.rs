@@ -379,7 +379,11 @@ mod tests {
             )
             .unwrap()
         });
-        std::thread::sleep(std::time::Duration::from_millis(30));
+        // A busy machine can take a while to start the thread, so wait for it to queue.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while gate.queued() == 0 && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
         assert_eq!(
             gate.queued(),
             1,

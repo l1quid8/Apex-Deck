@@ -26,7 +26,7 @@ protectedCommands.add('alfred_selection');
 // Open on the Mac. On Linux the engine refuses them from the local socket
 // (they can raise access), so the broker-launched window proves them with a
 // receipt. Keep in step with apex-host `attested_on_linux`.
-export const linuxAttestedCommands=new Set(['session_save','settings_save','folder_accept','settings_code_mode_set','monitor_watch_save','skill_save','skill_delete','settings_skills_set']);
+export const linuxAttestedCommands=new Set(['session_save','settings_save','folder_accept','settings_code_mode_set','monitor_watch_save','skill_save','skill_delete','settings_skills_set','provider_save']);
 
 // A remote host enforces its own grant boundary. Linux accepts its existing
 // local/SSH administration; a remote Mac still rejects unsigned grant changes.

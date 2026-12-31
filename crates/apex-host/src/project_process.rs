@@ -58,6 +58,9 @@ fn harden_git(cmd: &mut Command) {
         .env("GIT_ATTR_NOSYSTEM", "1")
         .args(["-c", "core.fsmonitor=false", "-c", "core.hooksPath=/dev/null",
                "-c", "core.attributesFile=", "-c", "diff.external=",
+               // Windows only: past 260 characters Git can't create or delete a
+               // file without this, and build output goes well past that.
+               "-c", "core.longpaths=true",
                // A jail sees only its own worktrees, so an automatic gc there
                // would prune every other one; `prune_worktrees` does it instead.
                "-c", "gc.worktreePruneExpire=never"]);

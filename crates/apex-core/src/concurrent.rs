@@ -4,7 +4,7 @@ mod command_turns;
 mod delegation;
 use command_turns::CommandTurns;
 use delegation::{AssignedWorkers, DelegatedAssignment, Delegations};
-pub use delegation::MakeCopy;
+pub use delegation::{AssignedWorkersHandle, DelegationCompletion, MakeCopy};
 use crate::room::{progress_event, RoomApprover};
 use crate::{
     Access, ApprovalDesk, ChangeRecord, Participant, ParticipantId, Progress, Room, RoomEvent, Speaker,
@@ -162,6 +162,20 @@ impl Drop for Ticket {
         }
     }
 }
+/// The participant stop generations at the start of a goal turn. A mention
+/// in its reply is still part of that turn, even though it runs in a new batch.
+pub struct HelperScope(HashMap<ParticipantId, u64>);
+
+impl HelperScope {
+    /// Compare generations captured at reservation, under the same slots lock
+    /// as Stop. A later Stop still invalidates the ticket at execution time.
+    pub fn admit(&self, mut batch: TurnBatch, capacity: usize) -> Option<TurnBatch> {
+        batch.tickets.retain(|ticket| self.0.get(&ticket.id) == Some(&ticket.generation));
+        batch.tickets.truncate(capacity);
+        (!batch.tickets.is_empty()).then_some(batch)
+    }
+}
+
 /// A chain owns its reservation from human-message acceptance until all hops
 /// finish. Dropping a chain also releases the room-wide busy reservation.
 pub struct TurnBatch {
@@ -191,6 +205,10 @@ pub struct TurnBatch {
     agents_open_pull_requests: bool,
     auto_compact: bool,
     runner_context: Option<(String, bool)>,
+    runner_delegation: bool,
+    /// Per-batch cancel flag so cancelling a helper batch never interrupts
+    /// an unrelated user turn sharing the same participant slot.
+    cancel: Arc<AtomicBool>,
     /// A sole human request may get one private follow-up if the reply
     /// explicitly leaves work unfinished. Kept separate from runner context.
     direct_request: Option<(ParticipantId, String, usize)>,
@@ -284,6 +302,22 @@ impl TurnBatch {
         self.sequential = true;
         self
     }
+    /// Allow this runner turn to delegate subtasks to teammates via `task delegate`.
+    pub fn with_runner_delegation(mut self) -> Self {
+        self.runner_delegation = true;
+        self
+    }
+    pub fn helper_scope(&self) -> HelperScope {
+        HelperScope(self.generations.clone())
+    }
+    /// Handle for stopping only still-running delegated children of this batch.
+    pub fn assigned_workers_handle(&self) -> AssignedWorkersHandle {
+        self.assigned_workers.handle()
+    }
+    /// Cancel only this batch without affecting earlier or later turns on its participants.
+    pub fn cancel_handle(&self) -> Arc<AtomicBool> {
+        self.cancel.clone()
+    }
     /// Whether this chain asked for interactive-answer guidance.
     pub fn answers(&self) -> bool { self.answers }
     /// Only the original post owns finalization of the client's receipt.
@@ -296,7 +330,7 @@ impl TurnBatch {
     pub fn recipients(&self) -> Vec<ParticipantId> { self.tickets.iter().map(|t| t.id.clone()).collect() }
     /// Host takes this acknowledgment before running a child and sends its
     /// persistence result. Direct core callers acknowledge on provider settlement.
-    pub fn take_delegation_completion(&mut self) -> Option<oneshot::Sender<Result<(), String>>> {
+    pub fn take_delegation_completion(&mut self) -> Option<DelegationCompletion> {
         self.assignment.as_mut()?.completion.take()
     }
 }
@@ -1012,6 +1046,8 @@ impl ConcurrentRoom {
             agents_open_pull_requests: false,
             auto_compact: false,
             runner_context: None,
+            runner_delegation: false,
+            cancel: Arc::new(AtomicBool::new(false)),
             direct_request: None,
             access_override: None,
             input_cutoff: None,
@@ -1243,10 +1279,26 @@ impl ConcurrentRoom {
     }
     async fn admit_writer(&self, ticket: &Ticket, batch: &TurnBatch, prepared: Option<Prepared>) -> Option<Prepared> {
         if self.write_gate.is_none() { return prepared; }
-        ticket.previous.clone().await;
+        let prev = ticket.previous.clone().fuse();
+        let cancelled = async {
+            while !batch.cancel.load(Ordering::SeqCst) {
+                futures_timer::Delay::new(std::time::Duration::from_millis(25)).await;
+            }
+        }
+        .fuse();
+        futures::pin_mut!(prev, cancelled);
+        futures::select_biased! {
+            _ = prev => {},
+            _ = cancelled => return prepared,
+        }
         {
             let _slots = self.slots.lock().unwrap();
-            if ticket.generation != ticket.slot.generation.load(Ordering::SeqCst) || ticket.scoped_stop().is_some_and(|stop| stop.load(Ordering::SeqCst)) { return prepared; }
+            if batch.cancel.load(Ordering::SeqCst)
+                || ticket.generation != ticket.slot.generation.load(Ordering::SeqCst)
+                || ticket.scoped_stop().is_some_and(|stop| stop.load(Ordering::SeqCst))
+            {
+                return prepared;
+            }
             ticket.activate();
         }
         // Admission uses this snapshot. `run_one` rechecks it after the gate
@@ -1276,12 +1328,27 @@ impl ConcurrentRoom {
         if ticket.review_profile.is_some() || batch.checkout.lock().unwrap().is_some() || !should_admit { return false; }
         let _admission = batch.write_admission.lock().await;
         if batch.checkout.lock().unwrap().is_some() { return true; }
+        if batch.cancel.load(Ordering::SeqCst) { return true; }
         let stop = ticket.scoped_stop().cloned().unwrap_or_else(|| ticket.slot.stop.clone());
         // Cancellation while queued removes the waiter; never reduce access to Read.
-        let acquired = if batch.retained_owner {
-            gate.acquire_retained(batch.write_owner.clone(), stop).await
-        } else {
-            gate.acquire(batch.write_owner.clone(), stop).await
+        let acquire_fut = async {
+            if batch.retained_owner {
+                gate.acquire_retained(batch.write_owner.clone(), stop).await
+            } else {
+                gate.acquire(batch.write_owner.clone(), stop).await
+            }
+        }
+        .fuse();
+        let cancelled = async {
+            while !batch.cancel.load(Ordering::SeqCst) {
+                futures_timer::Delay::new(std::time::Duration::from_millis(25)).await;
+            }
+        }
+        .fuse();
+        futures::pin_mut!(acquire_fut, cancelled);
+        let acquired = futures::select_biased! {
+            res = acquire_fut => res,
+            _ = cancelled => Err(crate::WriteWaitError::Cancelled),
         };
         match acquired {
             Ok(guard) => *batch.checkout.lock().unwrap() = Some(guard),
@@ -1331,8 +1398,22 @@ impl ConcurrentRoom {
         let prepared = if ready {
             prepared
         } else {
-            ticket.previous.clone().await;
-            None
+            let prev = ticket.previous.clone().fuse();
+            let cancelled = async {
+                while !batch.cancel.load(Ordering::SeqCst) {
+                    futures_timer::Delay::new(std::time::Duration::from_millis(25)).await;
+                }
+            }
+            .fuse();
+            futures::pin_mut!(prev, cancelled);
+            futures::select_biased! {
+                _ = prev => None,
+                _ = cancelled => {
+                    // The predecessor turn still owns this slot, so do not emit
+                    // ParticipantIdle (which would falsely mark that turn idle).
+                    return (Vec::new(), Vec::new());
+                }
+            }
         };
         // Admit the turn as the participant now in the roster. Every await in
         // this loop is a window for an access change, so after any wait the
@@ -1352,7 +1433,10 @@ impl ConcurrentRoom {
                 // Start and stop share this short critical section; a start cannot
                 // accidentally clear cancellation arriving between its checks.
                 let _slots = self.slots.lock().unwrap();
-                if ticket.generation != ticket.slot.generation.load(Ordering::SeqCst) || (ticket.scoped_stop().is_some() && request_stop.load(Ordering::SeqCst)) {
+                if batch.cancel.load(Ordering::SeqCst)
+                    || ticket.generation != ticket.slot.generation.load(Ordering::SeqCst)
+                    || (ticket.scoped_stop().is_some() && request_stop.load(Ordering::SeqCst))
+                {
                     true
                 } else {
                     ticket.activate();
@@ -1502,7 +1586,7 @@ impl ConcurrentRoom {
             if existing_active_copy.is_none() && request.access != Some(Access::Read) && !request.plan {
                 // The source may still be writing or folding. Once it finishes,
                 // reserve the shared editor without reducing the worker's access.
-                match self.reserve_assignment_editor(&ticket, assignment).await {
+                match self.reserve_assignment_editor(&ticket, assignment, &batch.cancel).await {
                     Ok(reservation) => ticket.reserved_editor = Some(reservation),
                     Err(reason) => {
                         if let Some(error) = reason {
@@ -1611,7 +1695,8 @@ impl ConcurrentRoom {
         if let Some(hook) = &self.turn_start {
             hook.before_turn(&ticket.id).await;
             // Stopped while the host worked: the turn never starts.
-            if ticket.generation != ticket.slot.generation.load(Ordering::SeqCst)
+            if batch.cancel.load(Ordering::SeqCst)
+                || ticket.generation != ticket.slot.generation.load(Ordering::SeqCst)
                 || (ticket.scoped_stop().is_some() && request_stop.load(Ordering::SeqCst))
             {
                 drop(editor);
@@ -1631,7 +1716,8 @@ impl ConcurrentRoom {
         let _turn_lease = if !ticket.uses_room_capabilities() { None } else if let Some(hook) = &self.turn_lifecycle {
             hook.start(&ticket.id, &mut request, effective_access).await
         } else { None };
-        if ticket.generation != ticket.slot.generation.load(Ordering::SeqCst)
+        if batch.cancel.load(Ordering::SeqCst)
+            || ticket.generation != ticket.slot.generation.load(Ordering::SeqCst)
             || (ticket.scoped_stop().is_some() && request_stop.load(Ordering::SeqCst))
         {
             sink(RoomEvent::ParticipantIdle { id: ticket.id.clone() });
@@ -1726,10 +1812,19 @@ impl ConcurrentRoom {
             request.plan,
             request.room_reply,
         ));
-        let mut outcome = Room::interruptible(participant.as_ref(), request, request_stop.clone(), &progress, approver).await;
+        let mut outcome = Room::interruptible_with(
+            participant.as_ref(),
+            request,
+            request_stop.clone(),
+            Some(batch.cancel.clone()),
+            &progress,
+            approver,
+        )
+        .await;
         if let (Some((system, notes, cwd, access, computer, delegation_turn, command_turn, effort_override, plan, room_reply)), Err(crate::ParticipantError::Failed(error))) = (overflow_retry, &outcome) {
             if crate::auto_compact::is_context_overflow(error)
                 && !request_stop.load(Ordering::SeqCst)
+                && !batch.cancel.load(Ordering::SeqCst)
                 && !self.retirement_pending(&ticket.id)
                 && self.auto_compact_hook.is_some()
             {
@@ -1788,7 +1883,15 @@ impl ConcurrentRoom {
                         id: ticket.id.clone(),
                         text: "Auto-compacted context — retrying…".into(),
                     });
-                    outcome = Room::interruptible(participant.as_ref(), retry_req, request_stop.clone(), &progress, approver).await;
+                    outcome = Room::interruptible_with(
+                        participant.as_ref(),
+                        retry_req,
+                        request_stop.clone(),
+                        Some(batch.cancel.clone()),
+                        &progress,
+                        approver,
+                    )
+                    .await;
                 }
             }
         }
@@ -1840,7 +1943,7 @@ impl ConcurrentRoom {
             if let Some(editor) = editor.as_mut() { editor.retain(); }
         }
         let mut room = self.room.lock().await;
-        let cancelled = request_stop.load(Ordering::SeqCst);
+        let cancelled = request_stop.load(Ordering::SeqCst) || batch.cancel.load(Ordering::SeqCst);
         desk.reject_for(&ticket.id);
         room.record_changes(changes.into_inner().unwrap());
         let reply_id = match &ticket.origin {
@@ -1869,7 +1972,15 @@ impl ConcurrentRoom {
             }
             Vec::new()
         } else {
-            room.settle(&ticket.id, shown, outcome, sink).into_iter().filter(|id| !assigned.contains_key(id)).collect()
+            room.settle(&ticket.id, shown, outcome, sink)
+                .into_iter()
+                .filter(|id| {
+                    let root = room.copy_of(id).unwrap_or(id);
+                    !assigned
+                        .keys()
+                        .any(|other| room.copy_of(other).unwrap_or(other) == root)
+                })
+                .collect()
         };
         let produced = room.transcript()[before_len..].iter().map(|m| m.seq).collect();
         room.set_reply_client_message(None);
@@ -1880,7 +1991,12 @@ impl ConcurrentRoom {
         // folding, so the next worker snapshots the latest main folder.
         if is_copy_turn {
             if let Some(copies) = &self.copies {
-                copies.turn_finished(&ticket.id, cancelled, request_stop.clone()).await;
+                let fold_stop = if batch.cancel.load(Ordering::SeqCst) {
+                    batch.cancel.clone()
+                } else {
+                    request_stop.clone()
+                };
+                copies.turn_finished(&ticket.id, cancelled, fold_stop).await;
             }
         }
         if let Some(token) = &ticket.post_stop {
@@ -1968,6 +2084,40 @@ mod tests {
             assert_eq!(bot.requests().len(), 1);
             later[0].cancel();
             assert_eq!(later[0].outcome(), Some(PostOutcome::Succeeded), "a late Stop cannot rewrite a finished turn");
+        });
+    }
+
+    #[test]
+    fn stale_mentions_skip_stopped_helpers_without_consuming_capacity_or_cancelling_a_new_post() {
+        futures::executor::block_on(async {
+            let worker = Arc::new(crate::testing::ScriptedParticipant::new("worker", &["ok"]));
+            let a = Arc::new(crate::testing::ScriptedParticipant::new("a", &["fresh"]));
+            let b = Arc::new(crate::testing::ScriptedParticipant::new("b", &["help"]));
+            let runtime = ConcurrentRoom::new(Room::new(vec![worker, a.clone(), b.clone()], RoomOptions::default()));
+            let turn = runtime.begin_turn(vec![ParticipantId::new("worker")], Some(0)).await.unwrap();
+            let scope = turn.helper_scope();
+            let aid = ParticipantId::new("a");
+            let bid = ParticipantId::new("b");
+            runtime.stop(Some(&aid));
+            let fresh = runtime.begin_post("new request", Some(vec![aid.clone()]), &|_| {}).await.unwrap();
+            let late = runtime.begin_turn(vec![aid.clone(), bid.clone()], Some(0)).await.unwrap();
+            let helpers = scope.admit(late, 1).unwrap();
+            assert_eq!(helpers.recipients(), vec![bid.clone()]);
+            runtime.run(helpers, &|_| {}).await;
+            runtime.run(fresh, &|_| {}).await;
+            assert_eq!(a.requests().len(), 1);
+            assert_eq!(b.requests().len(), 1);
+            let next = runtime.begin_turn(vec![aid.clone()], Some(0)).await.unwrap();
+            assert!(scope.admit(next, 1).is_none());
+            let later = runtime.begin_turn(vec![aid.clone()], Some(0)).await.unwrap();
+            let current = later.helper_scope();
+            let follow_up = runtime.begin_turn(vec![aid.clone(), bid], Some(0)).await.unwrap();
+            let allowed = current.admit(follow_up, 1).unwrap();
+            assert_eq!(allowed.recipients(), vec![aid.clone()]);
+            drop(later);
+            runtime.stop(Some(&aid));
+            runtime.run(allowed, &|_| {}).await;
+            assert_eq!(a.requests().len(), 1);
         });
     }
 

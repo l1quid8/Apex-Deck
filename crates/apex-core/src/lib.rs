@@ -43,7 +43,7 @@ pub mod work_steps;
 pub mod plan_steps;
 pub use plan_steps::{plan_steps, PlanRun, PlanRunState, PlanRunStep, PlanStep, PlanStepState};
 
-pub use concurrent::{copy_turn_line, read_only_line, shared_folder_line, task_turn_line, AutoCompactHook, ConcurrentRoom, CopyGrant, CopyProvider, MakeCopy, TurnBatch, TurnStartHook, TurnLifecycleHook};
+pub use concurrent::{copy_turn_line, read_only_line, shared_folder_line, task_turn_line, AssignedWorkersHandle, AutoCompactHook, ConcurrentRoom, CopyGrant, CopyProvider, DelegationCompletion, MakeCopy, TurnBatch, TurnStartHook, TurnLifecycleHook};
 pub use approval::{ActionKind, AllowedRule, ApprovalDesk, Approver, Decision, FileChange, NoApprover, PlanAnswer, ProposedAction};
 pub use mention::{mention_clash, mention_for, mentioned_words, mentions_handle, names, parse_mentions, MentionTarget};
 pub use participant::{
@@ -58,7 +58,7 @@ pub use types::{
     PlanWindow, ResetCredit, ResetCredits, Speaker, TokenTotals,
 };
 pub use view::{render_conversation, render_follow_up, render_prompt, render_view, render_view_after, set_user_identity, system_prompt, user_identity, Role, ViewTurn, ANTIGRAVITY_PROGRESS_INSTRUCTIONS, PASS_TOKEN};
-pub use view::{ClientCapabilities, GeneratedUiClientCapability, GeneratedUiCapability};
+pub use view::{agent_label, ClientCapabilities, GeneratedUiClientCapability, GeneratedUiCapability};
 
 pub mod deck_skills;
 pub mod server_request;

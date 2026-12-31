@@ -5,10 +5,11 @@ import { useAlfred } from "../useAlfred.tsx";
 import "./Toast.css";
 
 export default function Toast() {
-  const { toast, hold, release, dismiss } = useAlfred();
+  const { toast, hold, release, dismiss, phone } = useAlfred();
   const root = useRef<HTMLDivElement>(null), box = useRef<HTMLDivElement>(null), tapped = useRef<HTMLElement | null>(null), trail = useRef<HTMLElement[]>([]);
   // If it sits on the question or row just used, scroll that up above it (the page keeps room for this).
   const keepClear = () => {
+    if (phone) return; // Inline on phones, so the message never covers a row.
     const el = tapped.current, ask = document.activeElement?.closest<HTMLElement>(".al-confirm");
     const row = el?.isConnected ? el.closest<HTMLElement>(".al-row") : null;
     const near = ask ?? (row && row.offsetHeight < 200 ? row : el);
@@ -21,7 +22,7 @@ export default function Toast() {
   useEffect(() => {
     let frame = 0;
     const note = (e: Event) => {
-      const el = e.target as HTMLElement, page = root.current?.closest(".al-settings");
+      const el = e.target as HTMLElement, page = root.current?.closest(".al-settings, .al-screen, .al-sheet");
       if (!page?.contains(el) || root.current!.contains(el)) return;
       if ((e as KeyboardEvent).key === "Tab") return; // tabbing over to the message is not using a control
       tapped.current = el;
@@ -41,7 +42,7 @@ export default function Toast() {
     // Next frame, so the page has redrawn. What was used may be gone or remade (a removed row, then Undo).
     if (had) requestAnimationFrame(() => {
       const el = tapped.current, label = el?.getAttribute("aria-label");
-      const same = el?.isConnected ? el : label ? root.current?.closest(".al-settings")?.querySelector<HTMLElement>(`[aria-label="${CSS.escape(label)}"]`) : null;
+      const same = el?.isConnected ? el : label ? root.current?.closest(".al-settings, .al-screen, .al-sheet")?.querySelector<HTMLElement>(`[aria-label="${CSS.escape(label)}"]`) : null;
       const near = () => trail.current.find((up) => up.isConnected)?.querySelector<HTMLElement>("button:enabled,input:enabled,select:enabled,textarea:enabled");
       (same ?? near())?.focus({ preventScroll: true });
     });

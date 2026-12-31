@@ -194,9 +194,7 @@ fn running_post_owns_the_id_against_claims_and_concurrent_replays() {
     std::fs::remove_dir_all(path).unwrap();
 }
 
-fn assert_recovered_boundary(runtime: &tokio::runtime::Runtime, saved: SavedRoom, expected_state: &str, reply_seqs: &[usize], suffix: &str) {
-    let path = std::env::temp_dir().join(format!("apex-chat-boundary-{suffix}-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&path);
+fn assert_recovered_boundary(runtime: &tokio::runtime::Runtime, saved: SavedRoom, expected_state: &str, reply_seqs: &[usize], path: PathBuf) {
     Store::new(path.join("saved-chats-v1")).save_room("r", &saved).unwrap();
     let recovered = Host::new(HostPaths { data: path.clone(), downloads: None }, runtime.handle().clone());
     // Startup recovery is already on disk, before any room has been opened.
@@ -216,8 +214,6 @@ fn assert_recovered_boundary(runtime: &tokio::runtime::Runtime, saved: SavedRoom
         assert_eq!(retry.transcript.iter().filter(|message| matches!(message.speaker, apex_core::Speaker::Human)).count(), 2);
         assert_eq!(retry.client_messages["retry-new-id"].state, apex_core::ClientMessageState::Done);
     });
-    drop(recovered);
-    std::fs::remove_dir_all(path).unwrap();
 }
 
 #[test]
@@ -253,15 +249,20 @@ fn restart_at_each_two_bot_durable_boundary_never_resumes_an_old_id() {
         assert_eq!(both.snapshot.client_messages["m"].state, apex_core::ClientMessageState::Running);
         (accepted, first, both)
     });
-    assert_recovered_boundary(&runtime, accepted, "interrupted", &[], "accepted");
-    assert_recovered_boundary(&runtime, first, "interrupted", &[1], "first");
-    assert_recovered_boundary(&runtime, both, "interrupted", &[1, 2], "both");
+    let recovery = tempfile::tempdir().unwrap();
+    assert_recovered_boundary(&runtime, accepted, "interrupted", &[], recovery.path().join("accepted"));
+    assert_recovered_boundary(&runtime, first, "interrupted", &[1], recovery.path().join("first"));
+    assert_recovered_boundary(&runtime, both, "interrupted", &[1, 2], recovery.path().join("both"));
     runtime.block_on(async {
         host.handle("r").unwrap().room.lock().await.finish_client_message("m");
         host.save_room("r").await.unwrap();
     });
-    assert_recovered_boundary(&runtime, host.store.room("r").unwrap().unwrap(), "done", &[1, 2], "done");
+    assert_recovered_boundary(&runtime, host.store.room("r").unwrap().unwrap(), "done", &[1, 2], recovery.path().join("done"));
+    // The retry receipt can reach disk before the turn's final save finishes.
+    // Join the shared runtime before removing any of the recovered data folders.
     drop(host);
+    drop(runtime);
+    recovery.close().unwrap();
     std::fs::remove_dir_all(path).unwrap();
 }
 

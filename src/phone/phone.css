@@ -653,6 +653,7 @@
 .ph-send:disabled { color: var(--muted); }
 .ph-send svg { position: relative; }
 .ph-caption { font-size: 11px; color: var(--muted); margin: 6px 2px 8px !important; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.phone-frame > .ph-caption.warn { padding-inline: calc(14px + env(safe-area-inset-left)) calc(14px + env(safe-area-inset-right)); }
 .ph-caption.warn { color: var(--amber); white-space: normal; }
 
 /* The visible tab row already clears the home indicator. */
@@ -717,6 +718,8 @@
   font-size: 13px;
   line-height: 1.45;
 }
+/* Alfred and Code Review supply their own headers inside the content. */
+.phone-frame > .ph-feedback:first-child { padding-top: env(safe-area-inset-top); }
 .ph-feedback > span {
   flex: 1;
   min-width: 0;
@@ -1251,13 +1254,6 @@
 .ph-arch-row strong { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 16px; font-weight: 500; }
 .ph-arch-row small { display: block; margin-top: 2px; color: var(--muted); font-size: 13px; overflow-wrap: anywhere; }
 
-/* What Deck did, or will do, with an expiring reset. It stays until answered, so it keeps off open threads. */
-.ph-auto-resets { position: absolute; left: max(calc(14px + env(safe-area-inset-left)), calc(50% - 260px)); right: max(calc(14px + env(safe-area-inset-right)), calc(50% - 260px)); bottom: calc(76px + env(safe-area-inset-bottom)); z-index: 10; display: grid; gap: 8px; }
-.ph-auto-reset { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 0 8px; padding: 12px 14px 4px; background: var(--panel-2); border: 1px solid var(--line); border-radius: 14px; box-shadow: 0 7px 24px #0008; font-size: 13px; line-height: 1.45; }
-.ph-auto-reset > span { flex: 1 0 100%; }
-.ph-auto-reset > span > :is(strong, small) { display: block; }
-.ph-auto-reset small { color: var(--muted); }
-.ph-auto-reset button { background: transparent; border: 0; color: var(--mint); font-weight: 600; min-height: 44px; padding: 0 8px !important; }
 .ph-undo button { background: transparent; border: 0; color: var(--mint); font-weight: 600; min-height: 44px; padding: 0 12px !important; }
 /* The desktop's action buttons, with only Reply/Quote and Copy exposed until opened.
    Keep the compact clock and all expanded tools on one line, yours mirrored at the right.
@@ -1383,7 +1379,7 @@
 .ph-app .apex-agent-sources-save button { min-height: 48px; font-size: 16px; }
 .ph-app .apex-agent-sources-done { border: 1px solid var(--line); border-radius: 10px; background: none; color: var(--text); }
 .ph-app .apex-agent-sources-save button:active { opacity: .7; }
-.ph-app .apex-agent-sources-save .apex-agent-sources-notice { text-align: center; font-size: 13px; }
+.ph-app .apex-agent-sources-notice { padding-inline: 16px; font-size: 13px; }
 .ph-app .assistant-tasks { max-height: 52%; padding-inline: 12px; }
 
 /* ApexAgent conversation and task views: compact controls with room for the chat. */
@@ -1657,7 +1653,7 @@
 .ph-term-sheet h4 { margin: 14px 2px 5px; color: var(--muted); font-size: 11px; font-weight: 600; }
 .ph-term-action { display: block; width: 100%; min-height: 48px; padding: 12px 3px; border: 0; border-bottom: 1px solid var(--line); background: transparent; color: var(--text); text-align: left; font: inherit; }
 .ph-term-action.danger { color: #ef6363; }
-.ph-term-notice { padding: 8px; border: 0; border-radius: 8px; background: var(--panel-2); color: var(--text); }
+.ph-term-notice { flex: none; min-height: 44px; max-height: 20dvh; overflow: auto; overflow-wrap: anywhere; padding: 8px; border: 0; border-radius: 8px; background: var(--panel-2); color: var(--text); }
 .ph-term-root .ph-term-row { cursor: pointer; }
 .ph-term-root .ph-term-row.disabled { cursor: default; }
 .ph-term-sheet .ph-term-row { cursor: pointer; }
@@ -1953,7 +1949,7 @@
   /* An open terminal: title and project share one line, the keys sit beside the command box, and
      the terminal takes whatever height is left. Rows are placed by number so hidden ones (the title
      while typing, keys when the shell has ended) don't shift the terminal out of its 1fr row. */
-  .ph-term-root.viewing:not([hidden]) { display: grid; grid-template-columns: auto minmax(0, 1fr); grid-template-rows: auto auto auto minmax(0, 1fr) auto auto; gap: 6px 12px; }
+  .ph-term-root.viewing:not([hidden]) { display: grid; grid-template-columns: auto minmax(0, 1fr); grid-template-rows: auto auto auto minmax(0, 1fr) auto; gap: 6px 12px; }
   .ph-term-root.viewing > .ph-term-title-row { grid-row: 1; grid-column: 1; gap: 4px; }
   .ph-term-root.viewing > .ph-term-project-button { grid-row: 1; grid-column: 2; align-self: center; justify-self: start; min-height: 32px; margin-left: 0; }
   .ph-term-root.viewing > .ph-term-strip { grid-row: 2; grid-column: 1 / -1; min-height: 28px; }
@@ -1961,15 +1957,13 @@
   .ph-term-root.viewing > .ph-term-swipe { grid-row: 4; grid-column: 1 / -1; min-height: 72px; height: auto; }
   .ph-term-root.viewing > .ph-term-keys { grid-row: 5; grid-column: 1; justify-content: flex-start; }
   .ph-term-root.viewing > .ph-term-command { grid-row: 5; grid-column: 2; }
-  .ph-term-root.viewing > .ph-term-notice { grid-row: 6; grid-column: 1 / -1; }
   .ph-term-root.viewing .ph-term-title { font-size: 17px; letter-spacing: -.02em; }
   .ph-term-root.viewing .ph-term-title-row button { min-height: 32px; }
   /* Too narrow for the keys beside the command box (a desktop browser's 440px frame): stack them. */
   @container (max-width: 599px) {
-    .ph-term-root.viewing:not([hidden]) { grid-template-rows: auto auto auto minmax(0, 1fr) auto auto auto; }
+    .ph-term-root.viewing:not([hidden]) { grid-template-rows: auto auto auto minmax(0, 1fr) auto auto; }
     .ph-term-root.viewing > .ph-term-keys { grid-column: 1 / -1; justify-content: space-between; }
     .ph-term-root.viewing > .ph-term-command { grid-row: 6; grid-column: 1 / -1; }
-    .ph-term-root.viewing > .ph-term-notice { grid-row: 7; }
   }
 }
 

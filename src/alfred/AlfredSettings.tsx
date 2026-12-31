@@ -96,7 +96,7 @@ function Body({ phone }: { phone?: boolean }) {
       {readOnly && <p className="al-group-note">{readOnly}</p>}
       <Part name={page} key={page} readOnly={readOnly}><Sub /></Part>
     </div> : <Main />}
-    <Part name="Toast"><Toast /></Part>
+    {!phone && <Part name="Toast"><Toast /></Part>}
   </div>;
 }
 /** Desktop: sits in Alfred's own workspace. */
@@ -110,6 +110,7 @@ function Screen({ onClose }: { onClose: () => void }) {
   useEffect(() => { const el = dialog.current; if (el && !el.open) { el.showModal(); el.querySelector<HTMLElement>("[data-page-title]")?.focus({ preventScroll: true }); } return () => { if (el?.open) el.close(); }; }, []);
   return <dialog ref={dialog} className="al-screen" aria-label={title} onCancel={(e) => { e.preventDefault(); leave(); }} onKeyDown={(e) => { if (e.key === "Escape") e.stopPropagation(); }}>
     <header className="alfred-memory-header"><button type="button" className="alfred-memory-back" aria-label="Back" onClick={leave}><ArrowLeft size={20} /></button><h1 tabIndex={-1} data-page-title>{title}</h1><span /></header>
+    <Part name="Toast"><Toast /></Part>
     <div className="al-scroll"><Body phone /></div>
   </dialog>;
 }

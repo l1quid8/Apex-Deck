@@ -240,7 +240,7 @@ impl LiveSessionCoordinator {
                     let (agents, targets) = agents::load_driver_agents(
                         &saved,
                         &records,
-                        |k| apex_adapters::keys::lookup(k).is_some(),
+                        |k| apex_adapters::keys::present(k),
                     );
                     (list, agents, targets)
                 })

@@ -945,7 +945,7 @@ pub fn protected(name: &str) -> bool {
             // receipt because they can raise access (apex-host
             // `attested_on_linux`). Keyed by a fresh delivery id like rooms.
             | "session_save" | "settings_save" | "folder_accept"
-            | "settings_code_mode_set" | "settings_agent_copies_set" | "settings_skills_set" | "skill_save" | "skill_delete" | "monitor_watch_save"
+            | "settings_code_mode_set" | "settings_agent_copies_set" | "settings_skills_set" | "skill_save" | "skill_delete" | "monitor_watch_save" | "provider_save"
     )
 }
 /// Commands that only read. Code Review sends the first one every 15 seconds to

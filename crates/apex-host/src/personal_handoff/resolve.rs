@@ -398,6 +398,14 @@ impl crate::Host {
         let route = language::routing_words(authored);
         let seen_outside = seen_outside || authored != text.trim();
         let work = intent::requests_work(&route);
+        // No verified plan consumed this answer. A fresh model proposal
+        // cannot turn a bare yes into another request to confirm itself.
+        if assistant.pending_handoffs.is_empty() && intent::confirms(authored) {
+            return Ok(HandoffResolution::Refuse("I don’t have a handoff plan to confirm. What should the agent work on?".into()));
+        }
+        if interpretation.is_none() && intent::refers_to_task(&route) {
+            return Ok(HandoffResolution::Refuse("I couldn’t verify the earlier request. What should the agent work on?".into()));
+        }
         if !work && interpretation.is_none() && (!hold && proposal.is_none() || intent::clearly_not_work(authored)) {
             return Ok(HandoffResolution::Refuse("I haven’t started any work. Did you want me to hand this off or just talk it through?".into()));
         }
@@ -419,7 +427,7 @@ impl crate::Host {
             intent::negated_projects(&project_route, &disabled_project_names);
         let excluded_workers = intent::negated_workers(&route, &choices.agent_names());
         if seen_outside && interpretation.is_none() && !work && named_thread == ThreadTarget::Absent && intent::named_workers(&route, &choices.agent_names(), false).is_empty() {
-            return Ok(HandoffResolution::Refuse("I haven’t started anything. Were you asking me to hand this off?".into()));
+            return Ok(HandoffResolution::Refuse("I haven’t started anything. What should the agent work on?".into()));
         }
         let target = language::project(&project_route, &choices.projects, &all_project_names, false);
         let disabled_named = if matches!(target, Target::Absent) && !disabled_project_names.is_empty() {

@@ -106,7 +106,7 @@ pub async fn write(writer: ParticipantConfig, idea: String, taken: Vec<String>) 
     writer_ok(&writer)?;
     if let Backend::OpenAiCompatible { base_url, model, api_key_env } = &writer.backend {
         if let Some(name) = api_key_env {
-            if apex_adapters::keys::lookup(name).is_none() {
+            if !apex_adapters::keys::present(name) {
                 return Err("That AI's API key is missing on this machine.".into());
             }
         }

@@ -13,7 +13,7 @@ pub(crate) async fn reply(config: ParticipantConfig, request: TurnRequest, attac
     apex_adapters::assistant_profile_ok(&config)?;
     if let Backend::OpenAiCompatible { base_url, model, api_key_env } = &config.backend {
         if let Some(name)=api_key_env {
-            if apex_adapters::keys::lookup(name).is_none() { return Err("This assistant’s provider credential is missing on this machine. Connect it in Settings.".into()); }
+            if !apex_adapters::keys::present(name) { return Err("This assistant’s provider credential is missing on this machine. Connect it in Settings.".into()); }
         }
         if apex_adapters::api_model(base_url,api_key_env.as_deref(),model).await.is_some_and(|model|model.kind!=apex_adapters::ModelKind::Text) {
             return Err("Choose a text model for this assistant.".into());

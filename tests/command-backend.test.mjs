@@ -203,6 +203,13 @@ const COMMANDS = [
   ['usagePlanReset', ['claude_code', 'cr-1', 'attempt-1'], 'usage_plan_reset', { tool: 'claude_code', credit: 'cr-1', key: 'attempt-1' }],
   ['usagePlanReset', ['claude_code', 'cr-1', 'attempt-2', 'mark'], 'usage_plan_reset', { tool: 'claude_code', credit: 'cr-1', key: 'attempt-2', account: 'mark' }],
   ['usagePlanReset', ['claude_code', 'cr-1', 'attempt-3', ''], 'usage_plan_reset', { tool: 'claude_code', credit: 'cr-1', key: 'attempt-3', account: '' }],
+  ['providerList', [], 'provider_list', {}],
+  ['providerSave', [{ name: 'Lab', baseUrl: 'https://lab.example/v1', needsKey: true }], 'provider_save', { name: 'Lab', baseUrl: 'https://lab.example/v1', needsKey: true }],
+  ['providerSave', [{ id: 'p-1', name: 'Lab', baseUrl: 'https://lab.example/v1', needsKey: false }], 'provider_save', { id: 'p-1', name: 'Lab', baseUrl: 'https://lab.example/v1', needsKey: false }],
+  ['providerRemove', ['p-1'], 'provider_remove', { id: 'p-1', anyway: false }],
+  ['providerKeySet', ['p-1', 'https://lab.example/v1', 'k'], 'provider_key_set', { id: 'p-1', baseUrl: 'https://lab.example/v1', key: 'k' }],
+  ['providerKeyRemove', ['p-1'], 'provider_key_remove', { id: 'p-1' }],
+  ['providerModels', ['p-1'], 'provider_models', { id: 'p-1' }],
   ['autoResetsGet', [], 'auto_resets_get', {}],
   ['autoResetsSet', [false], 'auto_resets_set', { enabled: false }],
   ['autoResetsSeen', [true, ['r1']], 'auto_resets_seen', { notice: true, results: ['r1'] }],
@@ -358,7 +365,7 @@ test('settings changes reach subscribers without altering their payload', async 
 test('every method is accounted for in this file', () => {
   const backend = commandBackend(recording(), stubShell());
   const known = new Set([...COMMANDS.map(c => c[0]), ...SHELL_KEYS, 'onPtyData', 'onPtyExit', 'onRoomEvent', 'onRoomRunnerChanged', 'onSessionChanged', 'onSettingsChanged', 'onThreadCatalogChanged', 'onAssistantTasksChanged',
-    'onAssistantNavigate', 'onAssistantStream', 'onAssistantChanged', 'onFinanceChanged', 'onSkillsChanged', 'onAutoResetsChanged',
+    'onAssistantNavigate', 'onAssistantStream', 'onAssistantChanged', 'onFinanceChanged', 'onSkillsChanged', 'onAutoResetsChanged', 'onProvidersChanged',
     'saveAttachment', 'readAttachment', 'call', 'demo', 'supports', 'quitStopsWork', 'apiModels', 'apiBalance', 'apiQuote', 'modelMetrics', 'roomBotModels', 'agentBotModels', 'roomBotBalance', 'roomPlanReset', 'ptyList', 'ptyAttach', 'ptyRename', 'onPtyRenamed', 'phone', 'roomRunnersList']);
   assert.deepEqual(Object.keys(backend).filter(k => !known.has(k)), []);
 });

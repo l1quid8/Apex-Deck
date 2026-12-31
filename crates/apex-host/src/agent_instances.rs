@@ -329,6 +329,7 @@ mod tests {
         let reply = snapshot.transcript.iter().find(|m| matches!(&m.speaker, apex_core::Speaker::Bot(id) if id.as_str().starts_with("jigga-copy2-"))).expect("the copy replied");
         assert_eq!(reply.text, "original here", "the copy runs the original's settings");
         assert_eq!(roster(&host, "r"), vec!["jigga", "null"], "a copy with no open work is removed");
+        assert_eq!(snapshot.former_participants[0].display_name, "jigga 2");
         assert!(snapshot.agent_copies.is_empty());
         host.shutdown(); drop(host); drop(runtime);
         let _ = std::fs::remove_dir_all(data);

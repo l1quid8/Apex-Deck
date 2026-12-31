@@ -37,7 +37,35 @@ export type PtySnapshot = { id: string; output: string; cursor: number; state: "
 
 /** Where an API key comes from: saved by Deck, set in the environment, or missing. */
 export type KeyState = "saved" | "environment" | "missing";
+/** One API provider set up on a machine. Says whether it has a key, never what it is. `key` is null when none is needed (no `keyName`) or it isn't told. */
+export type ProviderConnection = Omit<import("./generated/protocol").ProviderConnection, "key" | "keyName"> & { key: KeyState | null; keyName: string | null };
 const demoKeys = new Set<string>();
+
+/** Providers for the preview, kept only while the page is open. */
+function demoProviders(): Pick<Backend, "providerList" | "providerSave" | "providerRemove" | "providerKeySet" | "providerKeyRemove" | "providerModels" | "onProvidersChanged"> {
+  let list: ProviderConnection[] = [];
+  let next = 1;
+  const heard = new Set<() => void>();
+  const change = (id: string, patch: Partial<ProviderConnection>) => {
+    list = list.map((item) => (item.id === id ? { ...item, ...patch } : item));
+    heard.forEach((cb) => cb());
+    return list.find((item) => item.id === id)!;
+  };
+  return {
+    providerList: async () => list,
+    providerSave: async ({ id, name, baseUrl, needsKey }) => {
+      const made = id ?? `demo-${next++}`;
+      if (!id) list = [...list, { id: made, name, baseUrl, agents: [], key: null, keyName: null }];
+      const before = list.find((item) => item.id === made)!;
+      return change(made, { name, baseUrl, keyName: needsKey ? `${made.toUpperCase().replace("-", "_")}_API_KEY` : null, key: needsKey ? before.key ?? "missing" : null });
+    },
+    providerRemove: async (id) => { list = list.filter((item) => item.id !== id); heard.forEach((cb) => cb()); },
+    providerKeySet: async (id) => change(id, { key: "saved" }),
+    providerKeyRemove: async (id) => change(id, { key: "missing" }),
+    providerModels: async () => [],
+    onProvidersChanged: async (cb) => { heard.add(cb); return () => { heard.delete(cb); }; },
+  };
+}
 
 /** A picture kept in the Library: `room` is the thread it was made in, `by` the bot. */
 /** `bytes` is the file's size, when the host could read it. */
@@ -97,6 +125,18 @@ export interface Backend extends ArtifactUpdateStore {
   apiKeySave(name: string, key: string): Promise<void>;
   /** Forget a key Deck saved. One in the environment stays. */
   apiKeyRemove(name: string): Promise<void>;
+  /** The API providers on this machine, those its older agents already use included. */
+  providerList?(): Promise<ProviderConnection[]>;
+  /** Add a provider, or change the one called `id`. Its agents follow; a new host asks for the key again. */
+  providerSave?(provider: { id?: string; name: string; baseUrl: string; needsKey: boolean }): Promise<ProviderConnection>;
+  /** Refused while a saved agent uses it, and while a thread does unless `anyway`. */
+  providerRemove?(id: string, anyway?: boolean): Promise<void>;
+  /** File a provider's key on this machine. It goes only to that provider's address, `baseUrl` as the person was shown it. */
+  providerKeySet?(id: string, baseUrl: string, key: string): Promise<ProviderConnection>;
+  providerKeyRemove?(id: string): Promise<ProviderConnection>;
+  /** The models a provider offers, which also shows that its key works. */
+  providerModels?(id: string): Promise<ApiModel[]>;
+  onProvidersChanged?(cb: () => void): Promise<Unlisten>;
   /** Look at a web address before the Preview pane loads it: does anything answer, and may it be framed. */
   previewProbe(address: string): Promise<PreviewProbe>;
 
@@ -823,6 +863,7 @@ function demoBackend(): Backend {
     apiKeyStatus: async (names) => names.map((name) => demoKeys.has(name) ? "saved" : "missing"),
     apiKeySave: async (name) => { demoKeys.add(name); },
     apiKeyRemove: async (name) => { demoKeys.delete(name); },
+    ...demoProviders(),
 
     ptySpawn: async ({ id, agent }) => {
       const what = agent ? `${agent} (browser demo)` : "shell (browser demo)";

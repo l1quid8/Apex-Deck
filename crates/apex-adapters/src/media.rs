@@ -555,7 +555,7 @@ pub async fn quote(base_url: &str, api_key_env: Option<&str>, model: &str, setti
     }
     let resolved = resolve(info.kind, info.media.as_ref().unwrap_or(&MediaSpec::default()), settings);
     let client = reqwest::Client::new();
-    let job = Job { client: &client, base_url, key: api_key_env.filter(|n| !n.is_empty()).and_then(crate::keys::lookup), model: &info, settings, dir: Path::new(""), attachment_roots: &[], poll: Duration::ZERO, approver: &apex_core::NoApprover, bot: &quote_bot() };
+    let job = Job { client: &client, base_url, key: api_key_env.filter(|n| !n.is_empty()).and_then(|name| crate::keys::lookup_for(name, base_url)), model: &info, settings, dir: Path::new(""), attachment_roots: &[], poll: Duration::ZERO, approver: &apex_core::NoApprover, bot: &quote_bot() };
     let response = job.send("video/quote", &job.video_body(model, &resolved, false)).await.map_err(|e| e.to_string())?;
     let answer: Value = response.json().await.map_err(|e| e.to_string())?;
     Ok(answer["quote"].as_f64())
@@ -997,7 +997,7 @@ mod tests {
 /// credential lookup, defaults and pricing as media turns; callers own approval,
 /// durable dispatch intent and cost accounting. No retries after dispatch.
 pub async fn generate_image_bytes(base_url:&str,key_env:Option<&str>,model:&str,prompt:&str)->Result<Vec<u8>,String>{
-    let key=key_env.and_then(crate::keys::lookup).ok_or("The image provider needs a saved credential.")?;
+    let key=key_env.and_then(|name|crate::keys::lookup_for(name,base_url)).ok_or("The image provider needs a saved credential.")?;
     let offered=crate::list_models(base_url,key_env).await?;
     let model=offered.iter().find(|m|m.id==model&&m.kind==ModelKind::Image).ok_or("The provider no longer offers this image model.")?;
     let spec=model.media.as_ref().ok_or("The image model has no supported generation specification.")?;
