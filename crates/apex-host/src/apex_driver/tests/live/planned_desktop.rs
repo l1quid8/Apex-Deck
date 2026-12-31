@@ -93,6 +93,15 @@ impl Mac {
     fn answer(&mut self, method: &str, p: &Value) -> Option<Value> {
         if self.escapes_during == Some(method) { (self.escapes_during, self.escaped_at) = (None, Some(std::time::Instant::now())) }
         Some(match method {
+            // An open request can first be checked against installed apps.
+            // Unknown names go back to the ordinary desktop planner.
+            "driver/resolve_app" => {
+                let name = p["name"].as_str().unwrap_or_default();
+                match WINDOWS.iter().find(|w| w.0.eq_ignore_ascii_case(name)) {
+                    Some(w) => json!({"app": w.0, "bundle_id": w.1}),
+                    None => json!({"__error": "app_not_found"}),
+                }
+            }
             "driver/desktop" => {
                 let count = if self.keys.iter().any(|(key, _)| key == "cmd+down") { self.documents } else { 0 };
                 let windows: Vec<Value> = WINDOWS.iter().take(SIBLING + count).enumerate()
@@ -349,7 +358,9 @@ async fn document_handoff_also_applies_to_the_finder_shortcut() {
         _ => vec![done()],
     }).await;
     goal(&mut r.app, "Please open the selected report in Finder").await;
-    ends_once(&mut r).await;
+    let events = r.app.goal_over().await;
+    assert!(events.iter().any(is_end), "{events:?}");
+    assert_eq!(r.count("driver/resolve_app"), 1);
     let mac = mac.lock().unwrap();
     assert!(mac.clicked.is_empty());
     assert_eq!(mac.keys.len(), 1);
