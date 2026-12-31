@@ -8,6 +8,7 @@ use apex_provenance::alfred_membership::roster::{
     Replica,
 };
 use iroh::endpoint::Connection;
+use sha2::{Digest, Sha256};
 
 mod delivery;
 mod reader;
@@ -17,6 +18,19 @@ pub use reader::{CatchupCursor, Reader};
 pub const ALPN: &[u8] = b"apex-deck/alfred-read/1";
 const LABEL: &[u8] = b"EXPORTER-apex-deck-alfred-read-v1";
 const MAX_PROOF_BYTES: usize = 8 * 1024;
+
+// A regular page or single exchange must never replace a full checkpoint,
+// even if it happens to contain well-formed pairs or no rows at all.
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CatchupHeader {
+    assistant: [u8; 32],
+    rows: usize,
+}
+
+fn assistant_key(id: &str) -> [u8; 32] {
+    Sha256::digest(id.as_bytes()).into()
+}
 
 /// Both native peers derive this independently. No identity or binding
 /// claimed in a request can substitute for the authenticated connection.

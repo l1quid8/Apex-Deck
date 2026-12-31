@@ -1,7 +1,10 @@
 //! A locally selected archive page on one server-initiated stream. The reader
 //! answers the length-prefixed challenge with exactly one JSON proof and FIN.
-//! Only quoted history and memory lines follow. A reset discards the page.
-use super::{Connection, Gate, Item, Pending, Read, Replica, MAX_PROOF_BYTES};
+//! A catch-up stream prefixes its quotes with the complete page header.
+//! A reset discards the page.
+use super::{
+    assistant_key, CatchupHeader, Connection, Gate, Pending, Read, Replica, MAX_PROOF_BYTES,
+};
 use crate::alfred_link::WAIT;
 use apex_host::{
     one_alfred::handoff::{catchup_page, exchange_page, page, History, MessageRef},
@@ -58,6 +61,11 @@ enum Selection {
     History { from: usize, size: usize },
     Exchange(MessageRef),
     Catchup,
+}
+
+enum Frame<'a> {
+    Catchup(CatchupHeader),
+    Row(&'a History),
 }
 
 // A plain SendStream implicitly finishes on drop, even after a partial
@@ -184,13 +192,23 @@ impl<F: FnMut(&mut Journal) -> Result<(), String>> Home<'_, F> {
             Ok(history)
         })?;
 
-        for row in history.quotes.iter().chain(&history.memories) {
-            let item = match row {
-                History::Quote { text, .. } | History::SavedReply { text, .. } => Item::Chat(text),
-                History::Memory { text, .. } => Item::Memory(text),
-                _ => return Err("Unexpected Alfred history row".into()),
-            };
-            let mut frame = serde_json::to_vec(row).map_err(|_| "Invalid Alfred history")?;
+        let header = matches!(selection, Selection::Catchup).then(|| {
+            Frame::Catchup(CatchupHeader {
+                assistant: assistant_key(id),
+                rows: history.quotes.len(),
+            })
+        });
+        let rows = history
+            .quotes
+            .iter()
+            .chain(&history.memories)
+            .map(Frame::Row);
+        for entry in header.into_iter().chain(rows) {
+            let mut frame = match &entry {
+                Frame::Catchup(header) => serde_json::to_vec(header),
+                Frame::Row(row) => serde_json::to_vec(row),
+            }
+            .map_err(|_| "Invalid Alfred history")?;
             frame.push(b'\n');
             // One synchronous transport poll under both guards. Pending
             // installs only a waker. Every wake and every short write must
@@ -199,8 +217,18 @@ impl<F: FnMut(&mut Journal) -> Result<(), String>> Home<'_, F> {
                 let mut progress = Poll::Pending;
                 history.with_current(host, id, || {
                     self.access(|roster| {
-                        gate.dispatch(roster, item, |_, _| {
-                            check_expiry(row, crate::devices::now_ms())?;
+                        let read = match &entry {
+                            Frame::Catchup(_)
+                            | Frame::Row(History::Quote { .. } | History::SavedReply { .. }) => {
+                                Read::Chat
+                            }
+                            Frame::Row(History::Memory { .. }) => Read::Memory,
+                            _ => return Err("Unexpected Alfred history row".into()),
+                        };
+                        gate.checked(roster, read, |_| {
+                            if let Frame::Row(row) = &entry {
+                                check_expiry(row, crate::devices::now_ms())?;
+                            }
                             progress = match Pin::new(&mut output.stream).poll_write(cx, bytes) {
                                 Poll::Ready(Err(_) | Ok(0)) => {
                                     return Err("Alfred write failed".into())

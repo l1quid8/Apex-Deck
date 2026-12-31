@@ -406,7 +406,7 @@ async fn exercise_signed(case: Scenario) -> Result<(), String> {
         local: phone,
         store: &phone_store,
     };
-    let mut cursor = reads::CatchupCursor::open(phone, None)?;
+    let mut cursor = reads::CatchupCursor::open(phone, &owner, None)?;
     let (out, incoming) = dial(&mobile, &server, reads::ALPN).await;
     let (sent, read) = tokio::join!(
         publisher.deliver_catchup(incoming, &hub, &owner),

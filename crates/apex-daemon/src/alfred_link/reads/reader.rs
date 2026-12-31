@@ -1,6 +1,9 @@
 //! One home-initiated page. Nothing reaches the caller until a clean FIN,
 //! validation of the entire page, and a final check in the reader's journal.
-use super::{evidence, now_ms, Connection, Evidence, ReadChallenge, Replica, MAX_PROOF_BYTES};
+use super::{
+    assistant_key, evidence, now_ms, CatchupHeader, Connection, Evidence, ReadChallenge, Replica,
+    MAX_PROOF_BYTES,
+};
 use crate::alfred_link::WAIT;
 use apex_host::one_alfred::handoff::{History, MAX_CATCHUP_EXCHANGES};
 use apex_provenance::{
@@ -36,9 +39,10 @@ pub struct Reader<'a, F> {
 }
 
 /// Reader-local presentation state. Only stable signed-message IDs and an
-/// installation binding survive a restart. This never travels to the home.
+/// installation and assistant binding survive a restart. This stays local.
 pub struct CatchupCursor {
     scope: [u8; 32],
+    assistant: [u8; 32],
     presented: BTreeSet<String>,
 }
 
@@ -50,9 +54,10 @@ fn message_id(value: &str) -> bool {
 }
 
 impl CatchupCursor {
-    fn scope(local: Installation<'_>) -> Result<[u8; 32], String> {
+    fn scope(local: Installation<'_>, assistant: [u8; 32]) -> Result<[u8; 32], String> {
         let identity = (
-            "apex.alfred.catchup.v1",
+            "apex.alfred.catchup.v2",
+            assistant,
             local.uid,
             local.folder,
             local.roots,
@@ -62,10 +67,14 @@ impl CatchupCursor {
         Ok(Sha256::digest(serde_json::to_vec(&identity).map_err(|_| BAD_CURSOR)?).into())
     }
 
-    /// Restore only the protected local checkpoint for this installation.
+    /// Keep one protected checkpoint per assistant on this installation.
     /// An unrelated membership revision does not change its identity.
-    pub fn open(local: Installation<'_>, saved: Option<&[u8]>) -> Result<Self, String> {
-        let scope = Self::scope(local)?;
+    pub fn open(local: Installation<'_>, id: &str, saved: Option<&[u8]>) -> Result<Self, String> {
+        if id.trim().is_empty() {
+            return Err(BAD_CURSOR.into());
+        }
+        let assistant = assistant_key(id);
+        let scope = Self::scope(local, assistant)?;
         let presented = match saved {
             None => BTreeSet::new(),
             Some(bytes) => {
@@ -83,7 +92,11 @@ impl CatchupCursor {
                 ids
             }
         };
-        Ok(Self { scope, presented })
+        Ok(Self {
+            scope,
+            assistant,
+            presented,
+        })
     }
 
     pub fn checkpoint(&self) -> Result<Vec<u8>, String> {
@@ -127,10 +140,9 @@ impl CatchupCursor {
         if questions != replies {
             return Err(INVALID.into());
         }
-        replies.extend(self.presented.iter().cloned());
-        if replies.len() > MAX_CATCHUP_EXCHANGES {
-            return Err(INVALID.into());
-        }
+        // This stream represents the entire terminal set. A home restored
+        // from backup can replace a row even when both snapshots are full.
+        // Keep exactly the IDs on this snapshot after successful display.
         Ok(replies)
     }
 }
@@ -258,7 +270,7 @@ impl<F: FnMut(&mut Journal) -> Result<(), String>> Reader<'_, F> {
         connection: Connection,
         present: impl FnOnce(&[History]) -> Result<(), String>,
     ) -> Result<usize, String> {
-        self.receive_page(connection, |rows| validate(rows), present)
+        self.receive_page(connection, None, |rows| validate(rows), present)
             .await
     }
 
@@ -271,13 +283,14 @@ impl<F: FnMut(&mut Journal) -> Result<(), String>> Reader<'_, F> {
         cursor: &mut CatchupCursor,
         present: impl FnOnce(&[History]) -> Result<(), String>,
     ) -> Result<usize, String> {
-        if cursor.scope != CatchupCursor::scope(self.local)? {
+        if cursor.scope != CatchupCursor::scope(self.local, cursor.assistant)? {
             return Err(BAD_CURSOR.into());
         }
         let mut next = BTreeSet::new();
         let count = self
             .receive_page(
                 connection,
+                Some(cursor.assistant),
                 |rows| {
                     next = cursor.select(rows)?;
                     Ok(None)
@@ -298,6 +311,7 @@ impl<F: FnMut(&mut Journal) -> Result<(), String>> Reader<'_, F> {
     async fn receive_page(
         &self,
         connection: Connection,
+        assistant: Option<[u8; 32]>,
         prepare: impl FnOnce(&mut Vec<History>) -> Result<Option<u64>, String>,
         present: impl FnOnce(&[History]) -> Result<(), String>,
     ) -> Result<usize, String> {
@@ -307,7 +321,9 @@ impl<F: FnMut(&mut Journal) -> Result<(), String>> Reader<'_, F> {
         let deadline = Instant::now() + WAIT;
         let mut rows = timeout_at(
             deadline,
-            read_page(input, || self.access(|roster| session.check(roster))),
+            read_page(input, assistant, || {
+                self.access(|roster| session.check(roster))
+            }),
         )
         .await
         .map_err(|_| "Alfred history read timed out")??;
@@ -325,11 +341,13 @@ impl<F: FnMut(&mut Journal) -> Result<(), String>> Reader<'_, F> {
 
 async fn read_page(
     input: impl tokio::io::AsyncRead + Unpin,
+    mut expected: Option<[u8; 32]>,
     mut check: impl FnMut() -> Result<u64, String>,
 ) -> Result<Vec<History>, String> {
     // Read one byte beyond the budget so exhaustion cannot simulate FIN.
     let mut input = BufReader::new(input.take(PAGE_BYTES as u64 + 1));
     let mut remaining = PAGE_BYTES;
+    let mut declared = None;
     let mut rows = Vec::new();
     let mut line = Vec::new();
     loop {
@@ -339,6 +357,9 @@ async fn read_page(
             .await
             .map_err(|_| "Incomplete Alfred history")?;
         if n == 0 {
+            if expected.is_some() || declared.is_some_and(|total| rows.len() != total) {
+                return Err(INVALID.into());
+            }
             return Ok(rows);
         }
         remaining = remaining.checked_sub(n).ok_or(INVALID)?;
@@ -346,6 +367,20 @@ async fn read_page(
             return Err(INVALID.into());
         }
         let now = check()?;
+        if let Some(assistant) = expected.take() {
+            let header: CatchupHeader = serde_json::from_slice(&line).map_err(|_| INVALID)?;
+            if header.assistant != assistant
+                || header.rows > MAX_CATCHUP_EXCHANGES * 2
+                || header.rows % 2 != 0
+            {
+                return Err(INVALID.into());
+            }
+            declared = Some(header.rows);
+            continue;
+        }
+        if declared == Some(rows.len()) {
+            return Err(INVALID.into());
+        }
         let row = serde_json::from_slice(&line).map_err(|_| INVALID)?;
         if matches!(&row, History::Memory { expires: Some(end), .. } if now >= *end) {
             return Err("Expired Alfred memory".into());
