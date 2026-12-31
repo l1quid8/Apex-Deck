@@ -3858,9 +3858,10 @@ fn saved_reply_fixture(reply: &str) -> crate::personal::PreparedPersonalReply {
 #[tokio::test]
 async fn task_record_contains_no_saved_reply_payload() {
     const PRIVATE: &str = "PRIVATE_REPLY_ENVELOPE_7f26c5b4";
+    const REQUEST: &str = "Please have Jigga inspect the project";
     let f = Fixture::new();
     let project = f.project_chat(crate::personal_workspace::ProjectTools::Ask);
-    let accepted = f.host.personal_send(&f.id, "private-handoff", "Please inspect the project").unwrap();
+    let accepted = f.host.personal_send(&f.id, "private-handoff", REQUEST).unwrap();
     f.host.change_assistant(&f.id, |assistant| {
         assistant.events.iter_mut().find(|event| event.id == accepted.event_id).unwrap().state = EventState::Processing;
         Ok(())
@@ -3877,7 +3878,7 @@ async fn task_record_contains_no_saved_reply_payload() {
         }]
     }).to_string());
     f.host.commit_reply(
-        &Fake::new(true).tools(), &f.id, &accepted.event_id, "Please inspect the project",
+        &Fake::new(true).tools(), &f.id, &accepted.event_id, REQUEST,
         reply, saved_reply_fixture("unused").cost, context::Seen {screen: false, report: false}, false, Default::default(),
     ).unwrap();
 
