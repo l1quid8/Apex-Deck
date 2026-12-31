@@ -18,6 +18,8 @@ pub(super) struct Win {
     pub pid: u32,
     pub window: u32,
     pub title: String,
+    /// A clipped or cleaned title can be displayed, but cannot identify a document.
+    complete_title: bool,
     pub minimized: bool,
     pub bound: bool,
 }
@@ -62,12 +64,22 @@ impl Desk {
         self.windows.iter().find(|w| w.id == id)
     }
 
-    /// The window named after the item `name` that wasn't there in `was`.
+    /// Only follow a single new window. Some apps hide the last extension, but
+    /// stripping extensions from both names would also match a different file.
     pub(super) fn shows(&self, name: &str, was: &Desk) -> Option<Win> {
-        let stem = |s: &str| s.trim().rsplit_once('.').map_or(s.trim(), |(stem, _)| stem).to_lowercase();
-        let new = |w: &&Win| was.windows.iter().all(|x| (x.pid, x.window) != (w.pid, w.window));
-        let name = stem(name);
-        self.windows.iter().filter(new).find(|w| !name.is_empty() && (stem(&w.title) == name || w.title.to_lowercase().starts_with(&name))).cloned()
+        if name.is_empty() || name.chars().count() >= MAX_TITLE {
+            return None;
+        }
+        let stem = name.rsplit_once('.')
+            .filter(|(base, ext)| !base.is_empty() && !ext.is_empty())
+            .map(|(base, _)| base);
+        let mut matches = self.windows.iter().filter(|w| {
+            w.complete_title && !w.minimized
+                && (w.title == name || Some(w.title.as_str()) == stem)
+                && was.windows.iter().all(|x| (x.pid, x.window) != (w.pid, w.window))
+        });
+        let one = matches.next()?;
+        matches.next().is_none().then(|| one.clone())
     }
 
     /// The text list for the planner. No pid, bundle or window number: it can't name what it isn't given.
@@ -104,13 +116,16 @@ fn win(v: &Value) -> Option<Win> {
     let bundle =
         text("bundle_id").filter(|b| !b.is_empty() && b.len() <= MAX_BUNDLE && !b.chars().any(char::is_control))?;
     let app = Some(clean(text("app")?, MAX_NAME)).filter(|a| !a.is_empty())?;
+    let raw = text("title")?;
+    let title = clean(raw, MAX_TITLE);
     Some(Win {
         id: id.into(),
         app,
         bundle: bundle.into(),
         pid: number("pid")?,
         window: number("window")?,
-        title: clean(text("title")?, MAX_TITLE),
+        complete_title: title == raw && title.chars().count() < MAX_TITLE,
+        title,
         minimized: flag("minimized")?,
         bound: flag("bound")?,
     })
@@ -254,6 +269,38 @@ mod tests {
             json!({"windows": [{"id": "w1", "app": "Finder", "title": "Finder test", "minimized": false, "here": true}],
         "apps": ["Finder", "Mail"]})
         );
+    }
+
+    #[test]
+    fn document_handoff_needs_one_new_matching_title() {
+        let was = desk(vec![entry("w1", 456)]);
+        let follow = |name: &str, titles: &[&str]| {
+            let mut now = was.clone();
+            for (i, title) in titles.iter().enumerate() {
+                now.windows.push(Win {
+                    id: format!("w{}", i + 2),
+                    window: 500 + i as u32,
+                    title: title.to_string(),
+                    bound: false,
+                    ..was.windows[0].clone()
+                });
+            }
+            now.shows(name, &was).map(|w| w.window)
+        };
+        let name = "Report Final.pdf";
+        assert_eq!(follow(name, &["Report Final 2.pdf", name]), Some(501));
+        assert_eq!(follow(name, &["Report Final 2.pdf"]), None);
+        assert_eq!(follow(name, &["Report Final.txt"]), None);
+        assert_eq!(follow(name, &[name, name]), None);
+        assert_eq!(follow(name, &["Report Final", name]), None);
+        assert_eq!(follow(name, &["Report Final"]), Some(500));
+        assert_eq!(follow("Notes.v2.txt", &["Notes.v2"]), Some(500));
+        assert_eq!(follow("Finder test", &[]), None);
+        assert_eq!(follow(".env", &[".env.local"]), None);
+        for title in ["Report\" Final.pdf".to_string(), "a".repeat(MAX_TITLE)] {
+            let now = desk(vec![with("title", json!(title))]);
+            assert!(now.shows(&now.windows[0].title, &desk(vec![])).is_none());
+        }
     }
 
     #[test]
