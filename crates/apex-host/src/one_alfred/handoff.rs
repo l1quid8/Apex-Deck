@@ -101,6 +101,12 @@ enum State {
         until: u64,
     },
     Sealed(Manifest),
+    // A removal was acknowledged while sharing was restricted. This is
+    // neither a grant to join nor permission to replace the original seal.
+    Restricted {
+        manifest: Manifest,
+        withdrawn: BTreeSet<u32>,
+    },
     Joined {
         manifest: Manifest,
         delivered: Option<Cursor>,

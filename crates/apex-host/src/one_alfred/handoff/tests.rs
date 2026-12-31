@@ -666,6 +666,89 @@ async fn lost_commit_recovers_without_resending_or_republishing_a_forgotten_fact
 }
 
 #[tokio::test]
+async fn a_restricted_removal_suppresses_retries_without_transferring_ownership() {
+    for committed in [true, false] {
+        let (source, sdir, s) = delivery_machine("restricted-withdrawal");
+        let (home, hdir, h) = delivery_machine("restricted-receipt");
+        let service = new_key().unwrap();
+        let key = new_key().unwrap();
+        let mut path = route(&s, &h, 2);
+        path.pins.source = signing_identity(&service);
+        path.pins.home = signing_identity(&key);
+        let from_source = |doc: &_| sign(&service, doc);
+        let from_home = |doc: &_| sign(&key, doc);
+        let mut c = Channel::fixture([8; 32], |_, _, _| Ok(()));
+        source.personal_memory_add(&s, "obsolete words").unwrap();
+        let id = source
+            .personal_get(&s)
+            .unwrap()
+            .facts
+            .last()
+            .unwrap()
+            .id
+            .clone();
+        let original = path
+            .prepare_next(&source, false, &mut c, from_source)
+            .unwrap()
+            .unwrap();
+        if committed {
+            let bytes = original
+                .with_current(&source, &mut c, |b| Ok(b.to_vec()))
+                .unwrap();
+            path.receive(&home, &bytes, &mut c, from_home).unwrap();
+        }
+        source
+            .change_assistant(&s, |a| {
+                a.privacy.local_only = true;
+                Ok(())
+            })
+            .unwrap();
+        source.personal_memory_forget(&s, &id).unwrap();
+        let exchange = |source: &Host, c: &mut Channel<'_>| {
+            let next = path
+                .prepare_next(source, false, c, from_source)
+                .unwrap()
+                .unwrap();
+            let bytes = next.with_current(source, c, |b| Ok(b.to_vec())).unwrap();
+            assert!(!std::str::from_utf8(&bytes)
+                .unwrap()
+                .contains("obsolete words"));
+            let ack = path.receive(&home, &bytes, c, from_home).unwrap();
+            next.confirm(&path, source, &ack, c).unwrap();
+        };
+        exchange(&source, &mut c);
+        drop(source);
+        let source = reopen(&sdir);
+        let mut c = Channel::fixture([9; 32], |_, _, _| Ok(()));
+        assert!(path
+            .prepare_next(&source, false, &mut c, |_| panic!("repeated removal"))
+            .is_err());
+        source
+            .change_assistant(&s, |a| {
+                a.privacy.local_only = false;
+                Ok(())
+            })
+            .unwrap();
+        assert!(joined_route(&source.personal_get(&s).unwrap()).is_err());
+        assert!(path.begin(&source, &mut c).is_err());
+        exchange(&source, &mut c);
+        let current = source.personal_get(&s).unwrap();
+        assert!(quiet(&current));
+        if committed {
+            assert_eq!(joined_route(&current).unwrap(), path.pins);
+        } else {
+            assert!(matches!(
+                state(&current).unwrap(),
+                Some(State::Leaving { .. })
+            ));
+        }
+        drop((source, home));
+        std::fs::remove_dir_all(sdir).unwrap();
+        std::fs::remove_dir_all(hdir).unwrap();
+    }
+}
+
+#[tokio::test]
 async fn next_withdraws_before_chat_then_recovers_the_pending_cursor_once() {
     let (source, sdir, s) = delivery_machine("auto-withdraw");
     let (home, hdir, h) = delivery_machine("auto-recover");

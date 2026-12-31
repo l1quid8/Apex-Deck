@@ -188,6 +188,9 @@ impl<'a> Home<'a> {
             {
                 return Err("Changed Alfred request or agreement".into());
             }
+            // A caller retrying an uncertain enqueue must not receive a
+            // ticket merely because a failed rename is currently visible.
+            self.save(&ledger)?;
             return Ok(Some(e.ticket));
         }
         if ledger.entries.len() >= MAX_JOBS || !(1..=MAX_THREAD).contains(&thread.len()) {
@@ -238,10 +241,11 @@ impl<'a> Home<'a> {
         let mut ledger = self.load(false)?;
         let i = ledger.index(ticket)?;
         let e = &mut ledger.entries[i];
-        e.state = match e.state {
-            State::Queued | State::Sent | State::Accepted => State::Stopping,
-            _ => return Ok(()),
-        };
+        if matches!(e.state, State::Queued | State::Sent | State::Accepted) {
+            e.state = State::Stopping;
+        }
+        // Preserve an existing expiry or signed outcome. Retry the sync even
+        // when a previous cancellation has already become visible.
         self.save(&ledger)
     }
 

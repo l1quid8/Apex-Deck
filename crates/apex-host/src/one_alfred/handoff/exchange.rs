@@ -314,7 +314,12 @@ impl Handoff {
         sign: impl FnOnce(&Value) -> Result<Signed, String>,
     ) -> Result<Prepared, String> {
         let current = |a: &PersonalAssistant| -> Result<Reconcile, String> {
-            let Some(State::Sealed(m) | State::Joined { manifest: m, .. }) = state(a)? else {
+            let Some(
+                State::Sealed(m)
+                | State::Restricted { manifest: m, .. }
+                | State::Joined { manifest: m, .. },
+            ) = state(a)?
+            else {
                 return Err("Alfred has no sealed history".into());
             };
             if m.route != self.pins {
@@ -393,6 +398,20 @@ impl Handoff {
         let urgent = source.change_assistant(&self.pins.source_id, |a| {
             let (m, acknowledged) = match state(a)? {
                 Some(State::Sealed(m)) => (m, BTreeSet::new()),
+                Some(State::Restricted {
+                    manifest,
+                    withdrawn,
+                }) => {
+                    // Changes to privacy never turn a previous removal receipt
+                    // into ownership. Require a fresh check on restoration.
+                    if manifest.route != self.pins {
+                        return Err("Changed Alfred handoff".into());
+                    }
+                    if check_source(a).is_ok() && a.privacy.allowed_endpoints == manifest.allowed {
+                        return Ok(true);
+                    }
+                    (manifest, withdrawn)
+                }
                 Some(State::Joined {
                     manifest,
                     withdrawn,
@@ -572,6 +591,10 @@ impl Handoff {
         source.change_assistant(&self.pins.source_id, |a| {
             let (manifest, delivered, pending, mut withdrawn, sealed) = match state(a)? {
                 Some(State::Sealed(m)) => (m, None, None, BTreeSet::new(), true),
+                Some(State::Restricted {
+                    manifest,
+                    withdrawn,
+                }) if proof.get("withdrawn").is_some() => (manifest, None, None, withdrawn, true),
                 Some(State::Joined {
                     manifest,
                     delivered,
@@ -597,16 +620,28 @@ impl Handoff {
                     if restricted && check.withdrawn.is_empty() {
                         return Err("Changed Alfred handoff".into());
                     }
-                    if sealed
+                    let retired = sealed
                         && !check.withdrawn.is_empty()
-                        && proof == self.check_document(RETIRED, channel.binding, &check)
-                    {
+                        && proof == self.check_document(RETIRED, channel.binding, &check);
+                    if !retired && proof != self.check_document(COMMIT, channel.binding, &check) {
+                        return Err("Stale Alfred recovery receipt".into());
+                    }
+                    // An exact removal can be recorded under stricter privacy.
+                    // Do not advance ownership until a future authorized check.
+                    if restricted && sealed {
+                        channel.authorize(Side::Source, &self.pins)?;
+                        return save(
+                            a,
+                            State::Restricted {
+                                manifest,
+                                withdrawn: check.withdrawn,
+                            },
+                        );
+                    }
+                    if retired {
                         // Home has durably barred this exact old seal. Permit
                         // a fresh snapshot, never restart local reasoning.
                         channel.authorize(Side::Source, &self.pins)?;
-                        if restricted {
-                            return Ok(());
-                        }
                         return save(
                             a,
                             State::Leaving {
@@ -615,14 +650,6 @@ impl Handoff {
                                 until: 0,
                             },
                         );
-                    }
-                    if proof != self.check_document(COMMIT, channel.binding, &check) {
-                        return Err("Stale Alfred recovery receipt".into());
-                    }
-                    // Finish a removal without granting a restricted source
-                    // a joined route. Preserve any outstanding chat cursor.
-                    if restricted && sealed {
-                        return channel.authorize(Side::Source, &self.pins);
                     }
                     withdrawn = check.withdrawn;
                 } else if !check.withdrawn.is_empty() {

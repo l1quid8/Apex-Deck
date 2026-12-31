@@ -367,6 +367,45 @@ async fn expiry_after_send_or_accept_still_requires_a_fresh_request() -> Result<
 }
 
 #[tokio::test]
+async fn repeated_enqueue_and_offline_stop_confirm_the_save_after_reopening() -> Result<(), String>
+{
+    trial("home-stop-sync", |host, id, session, keys, _, _| {
+        let queue = Home::open(keys.hub, session.home, keys.home, true)?;
+        let mut worker = Worker::open(host, id, keys.service, session, true, NOW)?;
+        let offer = worker.offer(session, THREAD, NOW)?;
+        queue.fail_after_publish.set(true);
+        assert!(queue
+            .enqueue(session.home, [2; 16], &[offer], THREAD, NOW, NOW)
+            .is_err());
+        let queue = Home::open(keys.hub, session.home, keys.home, false)?;
+        queue.fail_after_publish.set(true);
+        assert!(queue
+            .enqueue(session.home, [2; 16], &[], THREAD, NOW, NOW)
+            .is_err());
+        queue.fail_after_publish.set(false);
+        let ticket = queue
+            .enqueue(session.home, [2; 16], &[], THREAD, NOW, NOW)?
+            .unwrap();
+        queue.advance(ticket, &mut worker, session, NOW)?;
+        queue.fail_after_publish.set(true);
+        assert!(queue.cancel(ticket).is_err());
+        let retry = Home::open(keys.hub, session.home, keys.home, false)?;
+        retry.fail_after_publish.set(true);
+        assert!(retry.cancel(ticket).is_err());
+        retry.fail_after_publish.set(false);
+        retry.cancel(ticket)?;
+        let restored = Home::open(keys.hub, session.home, keys.home, false)?;
+        assert_eq!(restored.advance(ticket, &mut worker, session, NOW)?, None);
+        assert_eq!(
+            restored.advance(ticket, &mut worker, session, NOW)?,
+            Some(Outcome::Stopped)
+        );
+        assert!(worker.target.book.rows[0].used.is_none());
+        Ok(())
+    })
+}
+
+#[tokio::test]
 async fn a_visible_result_needs_a_successful_save_before_acknowledgement() -> Result<(), String> {
     trial("home-result-sync", |host, id, session, keys, _, _| {
         let queue = Home::open(keys.hub, session.home, keys.home, true)?;

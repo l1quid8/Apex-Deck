@@ -111,11 +111,17 @@ impl Reconcile {
         m: &Manifest,
     ) -> Result<Self, String> {
         let mut check = Archive::open(source)?.staged(m)?.visit_memories(a, now())?;
-        if let Some(State::Joined {
-            manifest,
-            withdrawn,
-            ..
-        }) = state(a)?
+        if let Some(
+            State::Restricted {
+                manifest,
+                withdrawn,
+            }
+            | State::Joined {
+                manifest,
+                withdrawn,
+                ..
+            },
+        ) = state(a)?
         {
             if manifest != *m {
                 return Err("Changed Alfred history".into());
