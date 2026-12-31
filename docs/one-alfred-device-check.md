@@ -1,0 +1,44 @@
+# One Alfred device check
+
+## What works in this change
+
+On a computer, open Settings → Machines → Phones → Pair a phone. Scan the invitation with Deck on a phone. Both screens show the Apex Deck computer, Alfred on the phone and the six digits from the existing pairing protocol. Compare both screens before pressing Approve. If the numbers differ, press Deny. The approval screen still warns about a previously removed device.
+
+Ordinary pairing keeps its existing access rules. It cannot create a One Alfred membership. No chat, memory, work, credentials or notifications move in this change.
+
+## Existing computers
+
+The separate number match for devices paired before the update is under test. Its React views and the protected journal transitions are available to tests. There is no production broker operation, remote command or settings switch to activate sharing yet.
+
+1. The installed service starts one attempt per protected scope. Both clients independently check the pinned identities, list revision and list digest. A saved host, transport key, QR label, operating system hint or SSH connection alone cannot supply these pins.
+2. Each side commits to its own random value before learning the other value. The number covers the same attempt, both devices, protected service, Alfred, home, link identity and device list. The phone shows three choices. It must retain the same choices through a redraw.
+3. Choosing the matching number produces a phone selection. A wrong answer, **None of these**, **Later** or cancellation ends that check. Only a verified selection can prepare **Was that you?** on the computer. That question names the phone and explains that approval shares chat and permits work on this computer.
+4. The service checks both signed decisions against the pending attempt and local clock. The attempt expires after ten minutes. A signed match alone cannot open a session.
+5. For this initial implementation a current list requires the main phone and every other computer with removal rights to confirm the exact list and original issue time. A sleeping computer can delay renewal. The deadline stays 24 hours from issuance even when a message is delayed or relayed. Any list or identity change invalidates this evidence.
+6. Local Off invalidates a match without a network connection. Persist before acknowledging. Display removal as pending until the main phone confirms that exact removal. An older device list cannot re-enable it. Rejoining requires a newer list and a fresh agreement.
+
+## How the machines agree
+
+The staged backend has three roles. The main phone orders changes, the home relays them, and each computer has its own protected service. Every replica verifies the same history starting with independently pinned Alfred, phone and home identities. The home cannot enroll a computer, renew access or acknowledge delivery on another computer's behalf.
+
+- **Join.** The two decisions cover the proposed computer and the previous list. The phone commits one successor. A replica checks each decision and the phone's commitment, then retains the original agreement across unrelated changes. A duplicate is harmless. A gap needs the missing entries. Two different signed successors suspend the replica until the conflict is resolved.
+- **Leave.** A local Off survives loss of the network and the private link key. If a join is still in flight, the phone can retire its proposed revision without admitting the computer. If the join won the race, the computer remains off and requests removal of that exact agreement. A new agreement needs a fresh link key. Removing the main phone or home stops this list.
+- **Confirm delivery.** Any verified pending removal suspends new links and existing links on that replica. The phone's signed removal resolves the change. Each computer and the home must separately acknowledge the exact revision. The waiting set includes a removed computer until its own receipt arrives.
+- **Renew.** A new revision requires a new set of signatures. The phone and every listed computer must sign the same revision and issue time. A sleeping computer can hold up renewal. A stale list stops working within 24 hours of issuance even if the home withholds a removal. This trades availability for a bounded period of stale access.
+- **Connect.** The daemon adapter uses a dedicated iroh protocol. Both sides check the authenticated peer. The home challenges the computer to prove possession of the service key and a separate link key on that exact connection. A new connection needs a new proof. The link carries membership updates only. No production listener advertises it.
+
+The protected journal owns both the local decision and the replicated history. Commit the entire journal change before sending any answer, including a conflict or a clock invalidation. Retry a failed transmission from the last verified revision. Never replace the journal with a peer's snapshot. The current bounds are 32 active computers and 128 join or withdrawal slots per list. Reaching the limit blocks additions and leaves removal available.
+
+## What must precede activation
+
+- Obtain installed service and native phone identities independently of the screen presenting a number. Wire the native signing paths to the exact displayed action. Authenticate a server separately. An unsigned renderer, a developer preview and an old phone grant must never become a signer.
+- Connect the native stores and broker to the replication protocol, including durable writes, retry scheduling, key disposal, and trusted time. Exercise recovery from a lost main phone, a changed installation key, a restored backup and divergent signed histories. The trial uses disposable identities and has no recovery UI.
+- Close unauthorized live sessions and subscriptions before the first copy. Cover reads, search, streaming, files, terminals, agents and notifications. Clear cached shared data and queued work locally when leaving.
+- Keep a single chat owner. Finish or fence in-flight replies before transferring the final revision. Preserve attempted deliveries. After a lost completion receipt, keep the source paused even on local Off until ownership is reconciled.
+- Exercise cancellation before arrival, restart recovery and unknown job outcomes on disposable hosts. Verify the full join, removal and offline paths on actual phones, desktops and a server before enabling the shared experience.
+
+## Local checks
+
+- `cargo test --locked -p apex-provenance --lib alfred_membership` exercises the protected transitions, independent replicas, delayed delivery, key changes and restart.
+- `cargo test --locked -p apex-daemon --lib --features remote alfred_link` uses two local iroh endpoints with relays disabled. It exercises list delivery, link setup, reconnect, Off and receipt delivery.
+- `node --experimental-strip-types --test tests/alfred-device-match.test.mjs tests/pair-sheet-component.test.mjs tests/phone-pairing-sheet.test.mjs` checks the matching controls and existing pairing sheets.

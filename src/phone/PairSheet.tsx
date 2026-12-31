@@ -2,6 +2,7 @@
 
 import { useEffect, useRef, useState } from "react";
 
+import { PairingArt } from "../PairingArt";
 import { startPairing, type Paired, type PairState } from "./pairing";
 import type { RemotePlugin } from "./remotePlugin";
 
@@ -10,9 +11,11 @@ import type { RemotePlugin } from "./remotePlugin";
  * out the 6-digit code itself; the person checks it matches the machine's.
  * Closing the sheet cancels the attempt.
  */
-export function PairSheet({ plugin, link, label, customRelay, nameForEndpoint, ready, onPaired, onFailed, onClose }: {
+export function PairSheet({ plugin, link, os, label, customRelay, nameForEndpoint, ready, onPaired, onFailed, onClose }: {
   plugin: RemotePlugin;
   link: string;
+  /** Decorative hint from the preview. It confers no trust. */
+  os: string;
   label: string;
   /** Non-official self-hosted relay URL carried by the link; requires explicit confirmation before dialing. */
   customRelay?: string;
@@ -25,6 +28,7 @@ export function PairSheet({ plugin, link, label, customRelay, nameForEndpoint, r
   /** "done" is the success button. "failed" is the error button. Anything else is a cancel. */
   onClose(why: "cancelled" | "failed" | "done"): void;
 }) {
+  const machine = os === "windows" || os === "linux" ? "pc" : "mac";
   const [confirmedRelay, setConfirmedRelay] = useState(!customRelay);
   const [state, setState] = useState<PairState>({ kind: "dialing" });
   const paired = useRef(onPaired);
@@ -74,13 +78,16 @@ export function PairSheet({ plugin, link, label, customRelay, nameForEndpoint, r
 
   if (state.kind === "dialing") return (
     <>
-      <p className="ph-sheet-text">Reaching the machine…</p>
+      <PairingArt machine={machine} phase="dialing" caption="Connect" />
+      <p className="ph-sheet-text" role="status">Reaching the machine…</p>
       <button type="button" className="ph-plain ph-wide" onClick={() => onClose("cancelled")}>Cancel</button>
     </>
   );
   if (state.kind === "code") return (
     <>
-      <p className="ph-sheet-text">Check that {state.hostName} shows this code, then press Approve there.</p>
+      <PairingArt machine={machine} phase="pair" caption="Device check" />
+      <h3 className="ph-pair-title">Compare the numbers</h3>
+      <p className="ph-sheet-text">Check that <bdi>{state.hostName}</bdi> shows this code, then press <strong>Approve</strong> there.</p>
       <p className="ph-pair-code" aria-label={`Code ${state.code.split("").join(" ")}`}>{state.code}</p>
       <p className="ph-muted">If the codes don't match, press Deny on the machine.</p>
       <button type="button" className="ph-plain ph-wide" onClick={() => onClose("cancelled")}>Cancel</button>
@@ -90,7 +97,8 @@ export function PairSheet({ plugin, link, label, customRelay, nameForEndpoint, r
     const savedName = nameForEndpoint(state.paired.hostEndpointId);
     return (
       <>
-        {savedName ? <p className="ph-sheet-text">Paired with {savedName}.</p>
+        {savedName && <PairingArt machine={machine} phase="paired" caption="Connect" />}
+        {savedName ? <p className="ph-sheet-text">Paired with <bdi>{savedName}</bdi>.</p>
           : <p className="ph-sheet-text ph-red" role="alert">This machine is missing from your saved list. Check Machines before pairing again.</p>}
         <button type="button" className="primary ph-wide" onClick={() => onClose("done")}>Done</button>
       </>
