@@ -1,5 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
 import { ALREADY_PAIRING, createPairingGate, holdCamera, listenerFailure, openIncomingLinks, reserveLocal, routePairingLink, shouldAutoScan, takeScan } from "../src/phone/incomingLinks.ts";
 import { RELAY } from "../src/phone/pairing.ts";
 
@@ -292,4 +293,85 @@ test("an apexdeck-nightly:// cold-start and warm link starts pairing cleanly", a
   assert.equal(launch, nightlyUrl);
   assert.deepEqual(run.started, [nightlyUrl]);
   assert.deepEqual(run.invalid, []);
+});
+
+test("Alfred launcher links open only local review or chat, deduplicate cold launch and allow another tap", async () => {
+  const app = fakeApp();
+  const launch = app.holdLaunch();
+  const seen = [];
+  const rejected = [];
+  const opened = openIncomingLinks(app, () => assert.fail("unexpected pairing"), {
+    refuse: assert.fail, invalid: message => rejected.push(message), onAlfred: route => seen.push(route),
+  });
+  const url = "apexdeck-dev://alfred/actions";
+  app.emit(url);
+  launch({ url });
+  assert.equal(await opened.launch, url);
+  assert.equal(shouldAutoScan(url, 0, true), false);
+  assert.deepEqual(seen, ["actions"]);
+  app.emit(url);
+  app.emit("apexdeck-nightly://alfred");
+  app.emit("apexdeck://alfred");
+  for (const invalid of ["apexdeck://alfred/actions?title=external", "apexdeck://alfred/save", "other://alfred/actions", "apexdeck://user@alfred"]) app.emit(invalid);
+  assert.deepEqual(seen, ["actions", "actions", "alfred", "alfred"]);
+  assert.equal(rejected.length, 4);
+  opened.close();
+  app.emit(url);
+  assert.equal(seen.length, 4);
+});
+
+test("a covered Alfred launch leaves the review alone and closing it shows feedback without navigating", () => {
+  const source = readFileSync(new URL("../src/phone/PhoneApp.tsx", import.meta.url), "utf8");
+  const effect = source.match(/useEffect\(\(\) => \{\s+if \(!phoneLaunch\) return;[\s\S]*?\}, \[phoneLaunch,[^\]]+\]\);/);
+  assert.ok(effect);
+  const run = new Function("useEffect", "phoneLaunch", "setPhoneLaunch", "covered", "alfredEditor", "replyingToWorker",
+    "phoneActionsOpen", "openAlfred", "setPhoneActionsOpen", "notice", "setNotice", effect[0]);
+  for (const route of ["alfred", "actions"]) {
+    const events = [];
+    let pending = route;
+    const render = (covered = false, editor = null, notice = "", reviewing = false, worker = false) => run(fn => fn(), pending,
+      value => pending = value, covered, editor, worker, reviewing, () => events.push("open"), () => events.push("actions"),
+      notice, text => events.push(text));
+    render(route === "alfred", route === "actions" ? {} : null);
+    render(true);
+    render(false, null, "Check the saved event before retrying.");
+    assert.deepEqual(events, []);
+    render();
+    render();
+    assert.equal(events.length, 1);
+    assert.match(events[0], /again/);
+    assert.equal(pending, null);
+    pending = route;
+    render(false, null, "", false, true);
+    assert.equal(pending, "blocked");
+    pending = "actions";
+    render(true, null, "", true);
+    render();
+    assert.equal(events.length, 1);
+    pending = route;
+    render();
+    assert.deepEqual(events.slice(1), route === "actions" ? ["open", "actions"] : ["open"]);
+  }
+});
+
+test("an unsupported Alfred shortcut explains the iPhone requirement without opening pairing or the scanner", async () => {
+  const app = fakeApp();
+  const launch = app.holdLaunch();
+  const refused = [], invalid = [];
+  const opened = openIncomingLinks(app, () => assert.fail("unexpected pairing"), {
+    refuse: message => refused.push(message), invalid: message => invalid.push(message),
+  });
+  const url = "apexdeck://alfred/actions";
+  app.emit(url);
+  launch({ url });
+  assert.equal(await opened.launch, url);
+  assert.equal(shouldAutoScan(url, 0, true), false);
+  assert.equal(refused.length, 1);
+  assert.match(refused[0], /iPhone/);
+  app.emit("apexdeck-nightly://alfred");
+  assert.equal(refused.length, 2);
+  assert.deepEqual(invalid, []);
+  app.emit(url + "?title=external");
+  assert.equal(invalid.length, 1);
+  opened.close();
 });

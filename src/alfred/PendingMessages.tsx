@@ -1,6 +1,7 @@
 import { useState } from "react";
 import { copyText } from "../copyText.ts";
-import { deliveryLabels, type DeliveryControls } from "./delivery.ts";
+import { transferText } from "./transferDraft.ts";
+import { deliveryLabels, type DeliveryControls, type TransferReview } from "./delivery.ts";
 import "./pendingMessages.css";
 
 const shareRemoval = {
@@ -9,7 +10,10 @@ const shareRemoval = {
   accepted: "The machine already accepted this message. Removing the local copy clears the shared items from Deck’s inbox without sending them again.",
 };
 
-export function PendingMessages({ delivery, offline }: { delivery: DeliveryControls; offline: boolean }) {
+export function PendingMessages({ delivery, offline, onAppend }: {
+  delivery: DeliveryControls | TransferReview; offline: boolean; onAppend?: (text: string) => void;
+}) {
+  const held = "owner" in delivery;
   const [confirm, setConfirm] = useState("");
   const [problem, setProblem] = useState("");
   const [copied, setCopied] = useState("");
@@ -20,13 +24,19 @@ export function PendingMessages({ delivery, offline }: { delivery: DeliveryContr
   };
   const act = (id: string, action: "discard" | "retry") => {
     setProblem("");
-    try { delivery[action](id); setConfirm(""); }
+    try {
+      if (action === "discard") delivery.discard(id);
+      else if (!held) delivery.retry(id);
+      setConfirm("");
+    }
     catch { setProblem("Couldn’t update this device’s queue. Check available storage."); }
   };
-  return <section className="al-delivery" aria-label="Outgoing messages">
-    {delivery.pending.map(({id, text, state, problem, shareOnRemove}, index) =>
-      <article key={id}>
-        <p>{text}</p>
+  return <section className="al-delivery" aria-label={held ? "Messages held after a move" : "Outgoing messages"}>
+    {delivery.pending.map(({id, text, state, problem, shareOnRemove}, index) => {
+      const { body, files } = held ? transferText(text) : { body: text, files: [] };
+      return <article key={id}>
+        {body && <p>{body}</p>}
+        {files.length > 0 && <span>Reattach {files.join(", ")} on this machine.</span>}
         <strong role="status">{deliveryLabels[state]}</strong>
         {problem && <span>{problem}</span>}
         {state === "queued" && <span>{offline ? "Open Deck when this machine is back online to send." : index > 0 ? "Waiting for the earlier message." : "Waiting for the machine."}</span>}
@@ -38,12 +48,13 @@ export function PendingMessages({ delivery, offline }: { delivery: DeliveryContr
             <button type="button" onClick={() => act(id, "discard")}>Remove from queue</button>
           </div> :
           <div>
-            {!offline && !index && state !== "queued" && <button type="button" onClick={() => act(id, "retry")}>Retry same request</button>}
-            <button type="button" onClick={() => void copy(id, text)}>{copied === id ? "Copied" : "Copy text"}</button>
+            {!held && !offline && !index && state !== "queued" && <button type="button" onClick={() => act(id, "retry")}>Retry same request</button>}
+            {held && body && onAppend && <button type="button" onClick={() => onAppend(body)}>Append to draft</button>}
+            {body && <button type="button" onClick={() => void copy(id, body)}>{copied === id ? "Copied" : "Copy text"}</button>}
             <button type="button" onClick={() => setConfirm(id)}>Remove…</button>
           </div>)}
-      </article>
-    )}
+      </article>;
+    })}
     {problem && <span role="alert">{problem}</span>}
   </section>;
 }

@@ -54,6 +54,25 @@ class SourceCompatibilityTests(unittest.TestCase):
             self.compat.prepare_source(self.source)
         self.assertEqual(self.command.read_bytes(), modified)
 
+    def test_native_paired_route_requires_its_reviewed_decoder(self):
+        self.stage_native()
+        current = self.command.read_text()
+        direct = "room_add_participant_from(id, participant, true, &authorize)"
+        previous = "room_add_participant_checked(id, participant, &authorize)"
+        self.assertEqual(current.count(direct), 1)
+        for addition in (previous, direct):
+            with self.subTest(addition=addition):
+                source = current.replace(direct, addition)
+                self.command.write_text(source)
+                self.assertTrue(self.compat.prepare_source(self.source, native_only=True)["native_maintenance"])
+                self.assertEqual(self.command.read_text(), source)
+                changed = source.replace("*endpoint = Some(peer.to_owned());", "", 1)
+                self.assertNotEqual(changed, source)
+                self.command.write_text(changed)
+                with self.assertRaisesRegex(self.compat.CompatibilityError, "paired device command decoder"):
+                    self.compat.prepare_source(self.source, native_only=True)
+                self.assertEqual(self.command.read_text(), changed)
+
     def test_native_retired_full_access_route_remains_read_only(self):
         self.stage_native()
         previous = (ROOT / "tests/fixtures/vps-update/37c401e-routing.rs.txt").read_text()
@@ -72,6 +91,10 @@ class SourceCompatibilityTests(unittest.TestCase):
             "missing confined authorization": (
                 "        check()?;\n        match command {",
                 "        match command {",
+            ),
+            "missing participant authorization at mutation": (
+                "let authorize = || { check()?; Ok(None) };",
+                "let authorize = || Ok(None);",
             ),
             "missing raw receipt gate": (
                 "command if needs_receipt(&command)? => return Err(",

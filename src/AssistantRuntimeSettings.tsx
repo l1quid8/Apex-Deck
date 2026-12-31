@@ -49,12 +49,13 @@ export function AssistantRuntimeSettings({ lane, backend, anchor = null, inline 
     let active = true;
     setChecking(true); setOfferedModels([]); setReason('Checking this machine’s runtime capabilities…');
     if (lane.offline) { setChecking(false); setReason('Reconnect the owning machine before changing this runtime.'); return; }
-    if (!lane.configureWorkspace) { setChecking(false); setReason('Update this host to change assistant runtime settings.'); return; }
+    if (lane.settingsReadOnly || !lane.configureWorkspace) { setChecking(false); setReason(lane.settingsReadOnly || 'Update this host to change assistant runtime settings.'); return; }
     void assistantRuntimeModels(backend, config).then(models => { if (active) { setOfferedModels(models); setReason(''); setChecking(false); } }, cause => { if (active) { setReason(cause instanceof Error ? cause.message : String(cause)); setChecking(false); } });
     return () => { active = false; };
-  }, [backend, currentProvider, lane.offline, !!lane.configureWorkspace]);
+  }, [backend, currentProvider, lane.offline, lane.settingsReadOnly, !!lane.configureWorkspace]);
 
   const save = async (next: ParticipantConfig, base: ParticipantConfig) => {
+    if (lane.settingsReadOnly) throw new Error(lane.settingsReadOnly);
     if (lane.offline || !lane.configureWorkspace) throw new Error(reason || 'This assistant’s runtime cannot be changed on this host.');
     if(next.backend.kind==='agent'&&next.backend.model==='')next={...next,backend:{...next.backend,model:null}};
     const offered = await assistantRuntimeModels(backend, next);
@@ -90,7 +91,7 @@ export function AssistantRuntimeSettings({ lane, backend, anchor = null, inline 
     if (accept) pending?.resolve(); else pending?.reject(new Error('Full access was not changed.'));
   };
   const provider = <div className="assistant-runtime-provider">
-    <label>Provider<select aria-label="Assistant runtime provider" disabled={checking || providerBusy || lane.offline || !lane.configureWorkspace || !!confirmation} value={selected} onChange={event => void switchProvider(Number(event.target.value))}>
+    <label>Provider<select aria-label="Assistant runtime provider" disabled={checking || providerBusy || lane.offline || !!lane.settingsReadOnly || !lane.configureWorkspace || !!confirmation} value={selected} onChange={event => void switchProvider(Number(event.target.value))}>
       {selected < 0 && <option value={-1}>{providerForConfig(config)} (saved runtime)</option>}
       {providers.map((profile, index) => <option key={profile.id} value={index}>{profile.display_name} · {providerForConfig(profile)}</option>)}
     </select></label>
@@ -106,7 +107,7 @@ export function AssistantRuntimeSettings({ lane, backend, anchor = null, inline 
     <p className="muted">{config.access==='full'?'Full access acts without assistant approval prompts within existing access. Saved approval rules apply again when you switch to Ask first.':config.access==='read'?'Read only keeps actions that change things unavailable.':'Ask first uses your saved approval settings. Routine checks and reversible thread changes you request can run without extra approval.'}</p>
   </div>;
   return <BotSettings key={currentProvider} config={config} anchor={anchor} inline={inline} backend={backend} loadCurrent={session.loadCurrent} save={save} close={close} provider={provider}
-    disabledReason={providerBusy ? 'Saving provider…' : confirmation ? 'Confirm Full access above before applying this change.' : reason || undefined} textOnly allowManualModel={false} allowDefaultModel={offeredModels.some(model=>model.id==='')} offeredModels={offeredModels}
+    disabledReason={lane.settingsReadOnly || (providerBusy ? 'Saving provider…' : confirmation ? 'Confirm Full access above before applying this change.' : reason || undefined)} textOnly allowManualModel={false} allowDefaultModel={offeredModels.some(model=>model.id==='')} offeredModels={offeredModels}
     meters={<span className="assistant-runtime-meters"><span>{meters.context}</span><span>{meters.tokens}</span></span>}
     resets={<div className="assistant-runtime-resets"><p className="muted">{meters.resets}</p><button type="button" disabled title="This assistant host does not expose conversation compaction.">Compact unavailable</button><button type="button" disabled title="This assistant host does not expose conversation reset.">Reset unavailable</button></div>} />;
 }

@@ -21,6 +21,8 @@ pub struct ProjectEntry {
 struct Lifecycle {
     #[serde(default)] projects: BTreeMap<String, ProjectEntry>,
     #[serde(default)] deleted_threads: BTreeSet<String>,
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    added_worktrees: BTreeSet<String>,
 }
 
 fn folder_name(path: &str) -> String {
@@ -42,6 +44,36 @@ fn merge_project(projects: &mut BTreeMap<String,ProjectEntry>, mut row: ProjectE
 }
 fn local(workspace: &Value) -> bool {
     workspace["hostId"].as_str().is_none_or(|id| id == "local")
+}
+
+fn discovered(row: &ProjectEntry, added_worktrees: &BTreeSet<String>) -> bool {
+    !row.removed && row.revision == 1 && row.aliases.is_empty()
+        && row.name == folder_name(&row.path) && !added_worktrees.contains(&row.path)
+}
+
+fn private_worktrees(rooms: &[super::ChatListEntry]) -> BTreeSet<&str> {
+    let mut private = BTreeSet::new();
+    for room in rooms {
+        if room.assistant_task.as_ref().is_some_and(|t| t.assistant_task_mode == crate::assistant_tasks::TaskMode::Isolated) {
+            if let Some(path) = room.cwd.as_deref() { private.insert(path); }
+        }
+    }
+    for room in rooms {
+        if let Some(path) = room.project_cwd.as_deref() { private.remove(path); }
+        if room.assistant_task.is_none() {
+            if let Some(path) = room.cwd.as_deref() { private.remove(path); }
+        }
+    }
+    private
+}
+
+impl Lifecycle {
+    fn catalog_projects(&mut self, rooms: &[super::ChatListEntry]) -> Vec<ProjectEntry> {
+        let private = private_worktrees(rooms);
+        std::mem::take(&mut self.projects).into_values()
+            .filter(|row| !private.contains(row.path.as_str()) || !discovered(row, &self.added_worktrees))
+            .collect()
+    }
 }
 
 impl Store {
@@ -99,11 +131,19 @@ impl Store {
     pub(crate) fn projects_on_record(&self) -> Result<Vec<ProjectEntry>, String> {
         Ok(self.lifecycle()?.projects.into_values().collect())
     }
+    pub(crate) fn project_discovery(&self) -> Result<Vec<(ProjectEntry, bool)>, String> {
+        let state = self.lifecycle()?;
+        Ok(state.projects.into_values().map(|row| {
+            let implicit = discovered(&row, &state.added_worktrees);
+            (row, implicit)
+        }).collect())
+    }
     /// Use the same local catalog as the sidebar without persisting a migration on refresh.
     pub(crate) fn worktree_projects(&self) -> Result<Vec<std::path::PathBuf>, String> {
         let _guard = self.writes.lock().unwrap();
-        let state = self.seeded_lifecycle(&self.chat_list()?)?;
-        Ok(state.projects.into_values().filter(|p| !p.removed && !p.path.is_empty())
+        let rooms = self.chat_list()?;
+        let mut state = self.seeded_lifecycle(&rooms)?;
+        Ok(state.catalog_projects(&rooms).into_iter().filter(|p| !p.removed && !p.path.is_empty())
             .map(|p| std::path::PathBuf::from(p.path)).collect())
     }
     pub fn project_list(&self) -> Result<Vec<ProjectEntry>, String> {
@@ -114,7 +154,7 @@ impl Store {
         // concurrent deletion cannot return its old room with a new tombstone.
         let _guard = self.writes.lock().unwrap();
         let mut rooms = self.chat_list()?;
-        let state = self.seeded_lifecycle(&rooms)?;
+        let mut state = self.seeded_lifecycle(&rooms)?;
         if state != self.lifecycle()? { self.write_held(&self.root.join("lifecycle-v1.json"), &state)?; }
         for room in &mut rooms {
             if let Some(path) = &room.project_cwd {
@@ -122,13 +162,14 @@ impl Store {
                 room.project_cwd = Some(state.projects.values().find(|p|p.path==canonical||p.aliases.contains(path)).map(|p|p.path.clone()).unwrap_or(canonical));
             }
         }
-        Ok(json!({"rooms":rooms,"projects":state.projects.into_values().collect::<Vec<_>>(),"deletedThreads":state.deleted_threads}))
+        let projects = state.catalog_projects(&rooms);
+        Ok(json!({"rooms":rooms,"projects":projects,"deletedThreads":state.deleted_threads}))
     }
     pub fn project_list_with_rooms(&self, rooms: &[super::ChatListEntry]) -> Result<Vec<ProjectEntry>, String> {
         let _guard = self.writes.lock().unwrap();
-        let state = self.seeded_lifecycle(rooms)?;
+        let mut state = self.seeded_lifecycle(rooms)?;
         if state != self.lifecycle()? { self.write_held(&self.root.join("lifecycle-v1.json"), &state)?; }
-        Ok(state.projects.into_values().collect())
+        Ok(state.catalog_projects(rooms))
     }
     /// `add` is the only action allowed to restore an explicitly removed folder.
     pub fn change_project(&self, path: String, name: Option<String>, action: &str) -> Result<ProjectEntry, String> {
@@ -147,7 +188,8 @@ impl Store {
         let name = name.map(|s|s.trim().to_owned());
         if name.as_ref().is_some_and(|s|s.is_empty()) { return Err("Project name cannot be blank.".into()); }
         let _guard = self.writes.lock().unwrap();
-        let mut state = self.seeded_lifecycle(&self.chat_list()?)?;
+        let rooms = self.chat_list()?;
+        let mut state = self.seeded_lifecycle(&rooms)?;
         let previous = state.projects.get(&path).cloned();
         if expected_revision.is_some_and(|expected| previous.as_ref().map(|p| p.revision) != Some(expected)) {
             return Err("Project changed after this action".into());
@@ -162,6 +204,9 @@ impl Store {
             }
         }
         if action == "rename" && !state.projects.contains_key(&path) { return Err("Project no longer exists. Add it first.".into()); }
+        if action == "add" && previous.is_none() && private_worktrees(&rooms).contains(path.as_str()) {
+            state.added_worktrees.insert(path.clone());
+        }
         let row = state.projects.entry(path.clone()).or_insert_with(||ProjectEntry {name:folder_name(&path),path,removed:false,revision:0,aliases:vec![]});
         if action == "rename" && row.removed { return Err("Project was removed. Add it before renaming.".into()); }
         if let Some(name) = name { row.name = name; }

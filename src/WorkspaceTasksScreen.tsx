@@ -16,6 +16,7 @@ function readCollapsed(): Set<string> {
 }
 export function WorkspaceTasks({ rows, problems = [], renderDetail, backendForRow, personalSources = [], profiles = [], profilesForHost, delegationTargets = [], onCreateWorkerThread, hideTitle = false }: { rows: readonly WorkspaceTaskRow[]; problems?: readonly string[]; renderDetail: (row: WorkspaceTaskRow) => ReactNode; backendForRow?: (row: WorkspaceTaskRow) => Backend | null; personalSources?: readonly PersonalTaskSource[]; profiles?: readonly ParticipantConfig[]; profilesForHost?: (id: string) => ParticipantConfig[]; delegationTargets?: readonly TaskDelegationTarget[]; onCreateWorkerThread?: TaskWorkerThreadCreator; hideTitle?: boolean }) {
   const [addText, setAddText] = useState('');
+  const [sentTo, setSentTo] = useState<{ owner: string; message: string } | null>(null);
   const [addAssistant, setAddAssistant] = useState('');
   const [addProject, setAddProject] = useState('');
   const [taskMode, setTaskMode] = useState<'read_only' | 'isolated'>('read_only');
@@ -75,7 +76,7 @@ export function WorkspaceTasks({ rows, problems = [], renderDetail, backendForRo
   }, []);
   const optimisticRows = addedRows.filter(row => row.source === 'project' ? !rows.some(saved => saved.key === row.key) : !personalSources.some(source => row.assistant && assistantIdentityKey(source.assistant) === assistantIdentityKey(row.assistant) && source.revision != null && row.assistantRevision != null && source.revision >= row.assistantRevision));
   const remaining = [...new Map([...optimisticRows, ...rows].map(row => [row.key, row])).values()].filter(row => !purged.has(row.key));
-  const targets = personalSources.length ? personalSources : [...new Map(remaining.filter(row => row.assistant).map(row => [assistantIdentityKey(row.assistant!), { assistant: row.assistant!, name: row.assistantName, hostName: row.machineName, revision: row.assistantRevision, tasks: [], offline: row.offline, observedAt: row.observedAt, routeHostId: row.routeHostId }])).values()];
+  const targets: readonly PersonalTaskSource[] = personalSources.length ? personalSources : [...new Map(remaining.filter(row => row.assistant).map(row => [assistantIdentityKey(row.assistant!), { assistant: row.assistant!, name: row.assistantName, hostName: row.machineName, revision: row.assistantRevision, tasks: [], offline: row.offline, observedAt: row.observedAt, routeHostId: row.routeHostId }])).values()];
   const target = targets.find(source => assistantIdentityKey(source.assistant) === addAssistant) ?? targets[0];
   const targetProfiles = target && profilesForHost ? profilesForHost(target.routeHostId ?? target.assistant.hostId) : profiles;
   let parsed: ReturnType<typeof parseTaskQuickAdd> | null = null;
@@ -91,6 +92,9 @@ export function WorkspaceTasks({ rows, problems = [], renderDetail, backendForRo
     try {
       const command = parseTaskQuickAdd(addText, targetProfiles);
       if (addBackend.supports?.('assistant_task_purge_v1') !== true) throw new Error('Update the owning machine before adding tasks.');
+      if (command.kind === 'assistant' && target.conversationOnly && target.routeHostId && target.routeHostId !== 'local') {
+        throw new Error(`Open the conversation with ${target.name} on ${target.hostName || 'the paired machine'} to send this message.`);
+      }
       if (command.kind === 'worker') {
         if (!workerProject || !addRow) throw new Error('Choose an assigned project for this worker task.');
         const key = JSON.stringify([assistantIdentityKey(target.assistant), projectIdentityKey(workerProject.project), command.profile, command.text, taskMode]);
@@ -105,7 +109,13 @@ export function WorkspaceTasks({ rows, problems = [], renderDetail, backendForRo
       const record = await guarded.call<PersonalAssistantRecord>('personal_get', { assistantId: target.assistant.assistantId });
       if (record.id !== target.assistant.assistantId || record.hostId !== target.assistant.hostId) throw new Error('The assistant owner changed.');
       if (command.kind === 'assistant') {
-        await guarded.call('personal_send', { assistantId: record.id, requestId: crypto.randomUUID(), text: command.text });
+        const receipt = await guarded.call<{eventId: string}>('personal_send', { assistantId: record.id, requestId: crypto.randomUUID(), text: command.text });
+        if (target.conversationOnly) {
+          if (!receipt?.eventId) throw new Error(`Check the conversation with ${target.name} before trying again. Delivery couldn't be confirmed.`);
+          setSentTo({owner: assistantIdentityKey(target.assistant), message: `Sent to ${target.name}. Follow the reply in your conversation.`});
+          setAddText(''); setDueAt(''); setRemindAt('');
+          return;
+        }
       } else {
         await guarded.call('personal_todo', { assistantId: record.id, expectedRevision: record.revision, action: 'add', text: addText.trim(), ...(dueAt ? { dueAt: new Date(dueAt).getTime() } : {}), ...(remindAt ? { remindAt: new Date(remindAt).getTime() } : {}) });
       }
@@ -160,9 +170,10 @@ export function WorkspaceTasks({ rows, problems = [], renderDetail, backendForRo
       </div> : <p role="status">This task is no longer available in its saved assignment.</p>}
     </> : <>
       {!selecting && target && <form className="workspace-tasks-add" onSubmit={event => { event.preventDefault(); void add(); }}>
-        <div><span aria-hidden="true">＋</span><input aria-label="Add a to-do or hand off a task" placeholder="Add a to-do, @alfred or @worker" value={addText} disabled={!addBackend || busy} onChange={event => setAddText(event.target.value)} /><button type="submit" disabled={!addBackend || busy || !addText.trim() || !!parseError || (parsed?.kind === 'worker' && !workerProject)}>{parsed?.kind === 'worker' ? 'Review plan' : 'Add'}</button></div>
+        <div><span aria-hidden="true">＋</span><input aria-label="Add a to-do or hand off a task" placeholder="Add a to-do, @alfred or @worker" value={addText} disabled={!addBackend || busy} onChange={event => { setSentTo(null); setAddText(event.target.value); }} /><button type="submit" disabled={!addBackend || busy || !addText.trim() || !!parseError || (parsed?.kind === 'worker' && !workerProject)}>{parsed?.kind === 'worker' ? 'Review plan' : 'Add'}</button></div>
         {(!!addText || targets.length > 1) && <div className="workspace-tasks-add-options">{targets.length > 1 && <select aria-label="Owning assistant" value={assistantIdentityKey(target.assistant)} onChange={event => setAddAssistant(event.target.value)}>{targets.map(source => <option key={assistantIdentityKey(source.assistant)} value={assistantIdentityKey(source.assistant)}>{source.name}</option>)}</select>}{parsed?.kind === 'worker' && <><label>Project<select aria-label="Worker task project" value={addProject} disabled={busy} onChange={event => setAddProject(event.target.value)}><option value="">Choose an assigned project</option>{workerProjects.map(item => <option key={projectIdentityKey(item.project)} value={projectIdentityKey(item.project)}>{item.name}</option>)}</select></label><label>Task access<select aria-label="Worker task access" value={taskMode} disabled={busy} onChange={event => setTaskMode(event.target.value as 'read_only' | 'isolated')}><option value="read_only">Read only</option><option value="isolated">Separate copy</option></select></label><span>Creates a proposal for your approval.</span></>}{parsed?.kind === 'todo' && <><label>Due<input type="datetime-local" value={dueAt} onChange={event => setDueAt(event.target.value)} /></label><label>Remind me<input type="datetime-local" value={remindAt} onChange={event => setRemindAt(event.target.value)} /></label></>}</div>}
         {parseError && <p role="status">{parseError}</p>}
+        {!addText && sentTo?.owner === assistantIdentityKey(target.assistant) && <p role="status">{sentTo.message}</p>}
       </form>}
       <header className="workspace-tasks-toolbar">{(!hideTitle || selecting) && <h2>{selecting ? 'Select tasks' : 'Tasks'}</h2>}<button type="button" aria-label="Search tasks" aria-pressed={searchOpen} onClick={() => setSearchOpen(!searchOpen)}>Search</button><button type="button" aria-label="Filter tasks" aria-pressed={filtersOpen} onClick={() => setFiltersOpen(!filtersOpen)}>Filter</button><button type="button" aria-label="Select tasks" aria-pressed={selecting} onClick={() => { setSelecting(!selecting); setPicks(new Set()); }}>Select</button></header>
       <div className="workspace-tasks-filters" hidden={!filtersOpen && !searchOpen}>

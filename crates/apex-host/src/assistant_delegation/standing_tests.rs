@@ -451,7 +451,7 @@ fn job_that_needs_setup_is_reported() {
     let said = reports(&f, &held.id);
     assert_eq!(said.len(), 1, "{said:?}");
     assert!(said[0].contains("needs you before it can start. "), "{said:?}");
-    assert!(said[0].ends_with(" Open the task to continue."), "{said:?}");
+    assert!(said[0].ends_with(" Once that’s resolved, ask me to try again."), "{said:?}");
 }
 
 #[test]
@@ -1076,7 +1076,7 @@ fn a_start_problem_ends_as_a_sentence() {
         ("Which one?", "Which one?"),
         ("Git said \"no.\"", "Git said \"no.\""),
     ] {
-        assert_eq!(said(reason), format!("**Please fix login in this project** needs you before it can start. {shown} Open the task to continue."));
+        assert_eq!(said(reason), format!("**Please fix login in this project** needs you before it can start. {shown} Once that’s resolved, ask me to try again."));
     }
 }
 

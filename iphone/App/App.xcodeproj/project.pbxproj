@@ -20,6 +20,8 @@
 		A11CE0412FF0000100A11CE0 /* GeneratedWidgetStore.swift in Sources */ = {isa = PBXBuildFile; fileRef = A11CE0422FF0000100A11CE0 /* GeneratedWidgetStore.swift */; };
 		A11CE0712FF0000100A11CE0 /* GeneratedWidgetBridge.swift in Sources */ = {isa = PBXBuildFile; fileRef = A11CE0722FF0000100A11CE0 /* GeneratedWidgetBridge.swift */; };
 		A11CE0112FF0000100A11CE0 /* CallScreenPlugin.swift in Sources */ = {isa = PBXBuildFile; fileRef = A11CE0122FF0000100A11CE0 /* CallScreenPlugin.swift */; };
+		A11DA6212FF0000100A11CE0 /* AlfredShortcuts.swift in Sources */ = {isa = PBXBuildFile; fileRef = A11DA6312FF0000100A11CE0 /* AlfredShortcuts.swift */; };
+		A11DA6202FF0000100A11CE0 /* PhoneActions.swift in Sources */ = {isa = PBXBuildFile; fileRef = A11DA6302FF0000100A11CE0 /* PhoneActions.swift */; };
 		504EC30D1FED79650016851F /* Main.storyboard in Resources */ = {isa = PBXBuildFile; fileRef = 504EC30B1FED79650016851F /* Main.storyboard */; };
 		504EC30F1FED79650016851F /* Assets.xcassets in Resources */ = {isa = PBXBuildFile; fileRef = 504EC30E1FED79650016851F /* Assets.xcassets */; };
 		504EC3121FED79650016851F /* LaunchScreen.storyboard in Resources */ = {isa = PBXBuildFile; fileRef = 504EC3101FED79650016851F /* LaunchScreen.storyboard */; };
@@ -30,9 +32,11 @@
 		A11CE5032FF0000100A11CE0 /* ShareInboxPlugin.swift in Sources */ = {isa = PBXBuildFile; fileRef = A11CE5042FF0000100A11CE0 /* ShareInboxPlugin.swift */; };
 		A11CE5052FF0000100A11CE0 /* ShareInboxStore.swift in Sources */ = {isa = PBXBuildFile; fileRef = A11CE5022FF0000100A11CE0 /* ShareInboxStore.swift */; };
 		A11CE5062FF0000100A11CE0 /* ActionViewController.swift in Sources */ = {isa = PBXBuildFile; fileRef = A11CE5072FF0000100A11CE0 /* ActionViewController.swift */; };
+		A11DA6062FF0000100A11CE0 /* AlfredWidget.swift in Sources */ = {isa = PBXBuildFile; fileRef = A11DA6072FF0000100A11CE0 /* AlfredWidget.swift */; };
 		A11CE5082FF0000100A11CE0 /* SharePayloadExtractor.swift in Sources */ = {isa = PBXBuildFile; fileRef = A11CE5092FF0000100A11CE0 /* SharePayloadExtractor.swift */; };
 		A11CE50A2FF0000100A11CE0 /* Assets.xcassets in Resources */ = {isa = PBXBuildFile; fileRef = A11CE50B2FF0000100A11CE0 /* Assets.xcassets */; };
 		A11CE50F2FF0000100A11CE0 /* AskApexDeck.appex in Embed Foundation Extensions */ = {isa = PBXBuildFile; fileRef = A11CE50E2FF0000100A11CE0 /* AskApexDeck.appex */; settings = {ATTRIBUTES = (RemoveHeadersOnCopy, ); }; };
+		A11DA60F2FF0000100A11CE0 /* AlfredWidget.appex in Embed Foundation Extensions */ = {isa = PBXBuildFile; fileRef = A11DA60E2FF0000100A11CE0 /* AlfredWidget.appex */; settings = {ATTRIBUTES = (RemoveHeadersOnCopy, ); }; };
 /* End PBXBuildFile section */
 
 /* Begin PBXContainerItemProxy section */
@@ -42,6 +46,13 @@
 			proxyType = 1;
 			remoteGlobalIDString = A11CE5122FF0000100A11CE0;
 			remoteInfo = AskApexDeck;
+		};
+		A11DA6172FF0000100A11CE0 /* PBXContainerItemProxy */ = {
+			isa = PBXContainerItemProxy;
+			containerPortal = 504EC2FC1FED79650016851F /* Project object */;
+			proxyType = 1;
+			remoteGlobalIDString = A11DA6122FF0000100A11CE0;
+			remoteInfo = AlfredWidget;
 		};
 /* End PBXContainerItemProxy section */
 
@@ -53,6 +64,7 @@
 			dstSubfolderSpec = 13;
 			files = (
 				A11CE50F2FF0000100A11CE0 /* AskApexDeck.appex in Embed Foundation Extensions */,
+				A11DA60F2FF0000100A11CE0 /* AlfredWidget.appex in Embed Foundation Extensions */,
 			);
 			name = "Embed Foundation Extensions";
 			runOnlyForDeploymentPostprocessing = 0;
@@ -73,6 +85,8 @@
 		A11CE0422FF0000100A11CE0 /* GeneratedWidgetStore.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = GeneratedWidgetStore.swift; sourceTree = "<group>"; };
 		A11CE0722FF0000100A11CE0 /* GeneratedWidgetBridge.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = GeneratedWidgetBridge.swift; sourceTree = "<group>"; };
 		A11CE0122FF0000100A11CE0 /* CallScreenPlugin.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CallScreenPlugin.swift; sourceTree = "<group>"; };
+		A11DA6312FF0000100A11CE0 /* AlfredShortcuts.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AlfredShortcuts.swift; sourceTree = "<group>"; };
+		A11DA6302FF0000100A11CE0 /* PhoneActions.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PhoneActions.swift; sourceTree = "<group>"; };
 		504EC30C1FED79650016851F /* Base */ = {isa = PBXFileReference; lastKnownFileType = file.storyboard; name = Base; path = Base.lproj/Main.storyboard; sourceTree = "<group>"; };
 		504EC30E1FED79650016851F /* Assets.xcassets */ = {isa = PBXFileReference; lastKnownFileType = folder.assetcatalog; path = Assets.xcassets; sourceTree = "<group>"; };
 		504EC3111FED79650016851F /* Base */ = {isa = PBXFileReference; lastKnownFileType = file.storyboard; name = Base; path = Base.lproj/LaunchScreen.storyboard; sourceTree = "<group>"; };
@@ -84,11 +98,14 @@
 		A11CE5022FF0000100A11CE0 /* ShareInboxStore.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ShareInboxStore.swift; sourceTree = "<group>"; };
 		A11CE5042FF0000100A11CE0 /* ShareInboxPlugin.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ShareInboxPlugin.swift; sourceTree = "<group>"; };
 		A11CE5072FF0000100A11CE0 /* ActionViewController.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ActionViewController.swift; sourceTree = "<group>"; };
+		A11DA6072FF0000100A11CE0 /* AlfredWidget.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AlfredWidget.swift; sourceTree = "<group>"; };
 		A11CE5092FF0000100A11CE0 /* SharePayloadExtractor.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SharePayloadExtractor.swift; sourceTree = "<group>"; };
 		A11CE50B2FF0000100A11CE0 /* Assets.xcassets */ = {isa = PBXFileReference; lastKnownFileType = folder.assetcatalog; path = Assets.xcassets; sourceTree = "<group>"; };
 		A11CE50C2FF0000100A11CE0 /* Info.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist.xml; path = Info.plist; sourceTree = "<group>"; };
+		A11DA60C2FF0000100A11CE0 /* Info.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist.xml; path = Info.plist; sourceTree = "<group>"; };
 		A11CE50D2FF0000100A11CE0 /* AskApexDeck.entitlements */ = {isa = PBXFileReference; lastKnownFileType = text.plist.entitlements; path = AskApexDeck.entitlements; sourceTree = "<group>"; };
 		A11CE50E2FF0000100A11CE0 /* AskApexDeck.appex */ = {isa = PBXFileReference; explicitFileType = "wrapper.app-extension"; includeInIndex = 0; path = AskApexDeck.appex; sourceTree = BUILT_PRODUCTS_DIR; };
+		A11DA60E2FF0000100A11CE0 /* AlfredWidget.appex */ = {isa = PBXFileReference; explicitFileType = "wrapper.app-extension"; includeInIndex = 0; path = AlfredWidget.appex; sourceTree = BUILT_PRODUCTS_DIR; };
 /* End PBXFileReference section */
 
 /* Begin PBXFrameworksBuildPhase section */
@@ -108,6 +125,13 @@
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
+		A11DA6142FF0000100A11CE0 /* Frameworks */ = {
+			isa = PBXFrameworksBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
 /* End PBXFrameworksBuildPhase section */
 
 /* Begin PBXGroup section */
@@ -119,6 +143,7 @@
 				504EC3061FED79650016851F /* App */,
 				A11CE5102FF0000100A11CE0 /* Shared */,
 				A11CE5112FF0000100A11CE0 /* AskApexDeck */,
+				A11DA6112FF0000100A11CE0 /* AlfredWidget */,
 				504EC3051FED79650016851F /* Products */,
 			);
 			sourceTree = "<group>";
@@ -128,6 +153,7 @@
 			children = (
 				504EC3041FED79650016851F /* App.app */,
 				A11CE50E2FF0000100A11CE0 /* AskApexDeck.appex */,
+				A11DA60E2FF0000100A11CE0 /* AlfredWidget.appex */,
 			);
 			name = Products;
 			sourceTree = "<group>";
@@ -152,6 +178,15 @@
 			path = AskApexDeck;
 			sourceTree = "<group>";
 		};
+		A11DA6112FF0000100A11CE0 /* AlfredWidget */ = {
+			isa = PBXGroup;
+			children = (
+				A11DA6072FF0000100A11CE0 /* AlfredWidget.swift */,
+				A11DA60C2FF0000100A11CE0 /* Info.plist */,
+			);
+			path = AlfredWidget;
+			sourceTree = "<group>";
+		};
 		504EC3061FED79650016851F /* App */ = {
 			isa = PBXGroup;
 			children = (
@@ -168,6 +203,8 @@
 				504EC3071FED79650016851F /* AppDelegate.swift */,
 				A11CE0022FF0000100A11CE0 /* SpeechPlugin.swift */,
 				A11CE0122FF0000100A11CE0 /* CallScreenPlugin.swift */,
+				A11DA6312FF0000100A11CE0 /* AlfredShortcuts.swift */,
+				A11DA6302FF0000100A11CE0 /* PhoneActions.swift */,
 				504EC30B1FED79650016851F /* Main.storyboard */,
 				504EC30E1FED79650016851F /* Assets.xcassets */,
 				504EC3101FED79650016851F /* LaunchScreen.storyboard */,
@@ -195,6 +232,7 @@
 			);
 			dependencies = (
 				A11CE5182FF0000100A11CE0 /* PBXTargetDependency */,
+				A11DA6182FF0000100A11CE0 /* PBXTargetDependency */,
 			);
 			name = App;
 			packageProductDependencies = (
@@ -222,6 +260,23 @@
 			productReference = A11CE50E2FF0000100A11CE0 /* AskApexDeck.appex */;
 			productType = "com.apple.product-type.app-extension";
 		};
+		A11DA6122FF0000100A11CE0 /* AlfredWidget */ = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = A11DA6192FF0000100A11CE0 /* Build configuration list for PBXNativeTarget "AlfredWidget" */;
+			buildPhases = (
+				A11DA6132FF0000100A11CE0 /* Sources */,
+				A11DA6142FF0000100A11CE0 /* Frameworks */,
+				A11DA6152FF0000100A11CE0 /* Resources */,
+			);
+			buildRules = (
+			);
+			dependencies = (
+			);
+			name = AlfredWidget;
+			productName = AlfredWidget;
+			productReference = A11DA60E2FF0000100A11CE0 /* AlfredWidget.appex */;
+			productType = "com.apple.product-type.app-extension";
+		};
 /* End PBXNativeTarget section */
 
 /* Begin PBXProject section */
@@ -237,6 +292,10 @@
 						ProvisioningStyle = Automatic;
 					};
 					A11CE5122FF0000100A11CE0 = {
+						CreatedOnToolsVersion = 16.0;
+						ProvisioningStyle = Automatic;
+					};
+					A11DA6122FF0000100A11CE0 = {
 						CreatedOnToolsVersion = 16.0;
 						ProvisioningStyle = Automatic;
 					};
@@ -261,6 +320,7 @@
 			targets = (
 				504EC3031FED79650016851F /* App */,
 				A11CE5122FF0000100A11CE0 /* AskApexDeck */,
+				A11DA6122FF0000100A11CE0 /* AlfredWidget */,
 			);
 		};
 /* End PBXProject section */
@@ -285,6 +345,13 @@
 			buildActionMask = 2147483647;
 			files = (
 				A11CE50A2FF0000100A11CE0 /* Assets.xcassets in Resources */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		A11DA6152FF0000100A11CE0 /* Resources */ = {
+			isa = PBXResourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -320,6 +387,8 @@
 				504EC3081FED79650016851F /* AppDelegate.swift in Sources */,
 				A11CE0012FF0000100A11CE0 /* SpeechPlugin.swift in Sources */,
 				A11CE0112FF0000100A11CE0 /* CallScreenPlugin.swift in Sources */,
+				A11DA6212FF0000100A11CE0 /* AlfredShortcuts.swift in Sources */,
+				A11DA6202FF0000100A11CE0 /* PhoneActions.swift in Sources */,
 				9582B6832FE993A70072D4E8 /* SceneDelegate.swift in Sources */,
 				5DCB179A27E7477F95819C45 /* AlfredQuestionNotifications.swift in Sources */,
 				A11CE0212FF0000100A11CE0 /* AppLock.swift in Sources */,
@@ -342,6 +411,14 @@
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
+		A11DA6132FF0000100A11CE0 /* Sources */ = {
+			isa = PBXSourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				A11DA6062FF0000100A11CE0 /* AlfredWidget.swift in Sources */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
 /* End PBXSourcesBuildPhase section */
 
 /* Begin PBXTargetDependency section */
@@ -349,6 +426,11 @@
 			isa = PBXTargetDependency;
 			target = A11CE5122FF0000100A11CE0 /* AskApexDeck */;
 			targetProxy = A11CE5172FF0000100A11CE0 /* PBXContainerItemProxy */;
+		};
+		A11DA6182FF0000100A11CE0 /* PBXTargetDependency */ = {
+			isa = PBXTargetDependency;
+			target = A11DA6122FF0000100A11CE0 /* AlfredWidget */;
+			targetProxy = A11DA6172FF0000100A11CE0 /* PBXContainerItemProxy */;
 		};
 /* End PBXTargetDependency section */
 
@@ -500,7 +582,7 @@
 					"$(inherited)",
 					"@executable_path/Frameworks",
 				);
-				MARKETING_VERSION = 1.1;
+				MARKETING_VERSION = 1.2.0;
 				OTHER_SWIFT_FLAGS = "$(inherited) \"-D\" \"COCOAPODS\" \"-DDEBUG\"";
 				PRODUCT_BUNDLE_IDENTIFIER = dev.apexdeck.phone;
 				DEVELOPMENT_TEAM = 75N5HW62JH;
@@ -530,7 +612,7 @@
 					"$(inherited)",
 					"@executable_path/Frameworks",
 				);
-				MARKETING_VERSION = 1.1;
+				MARKETING_VERSION = 1.2.0;
 				PRODUCT_BUNDLE_IDENTIFIER = dev.apexdeck.phone;
 				DEVELOPMENT_TEAM = 75N5HW62JH;
 				PRODUCT_NAME = "$(TARGET_NAME)";
@@ -670,7 +752,7 @@
 					"$(inherited)",
 					"@executable_path/Frameworks",
 				);
-				MARKETING_VERSION = 1.1;
+				MARKETING_VERSION = 1.2.0;
 				OTHER_SWIFT_FLAGS = "$(inherited) \"-D\" \"COCOAPODS\" \"-DDEBUG\" \"-DAPEX_NIGHTLY\"";
 				PRODUCT_BUNDLE_IDENTIFIER = dev.apexdeck.phone.nightly;
 				DEVELOPMENT_TEAM = 75N5HW62JH;
@@ -700,7 +782,7 @@
 					"$(inherited)",
 					"@executable_path/Frameworks",
 				);
-				MARKETING_VERSION = 1.1;
+				MARKETING_VERSION = 1.2.0;
 				PRODUCT_BUNDLE_IDENTIFIER = dev.apexdeck.phone.nightly;
 				DEVELOPMENT_TEAM = 75N5HW62JH;
 				PRODUCT_NAME = "$(TARGET_NAME)";
@@ -731,8 +813,36 @@
 					"@executable_path/Frameworks",
 					"@executable_path/../../Frameworks",
 				);
-				MARKETING_VERSION = 1.1;
+				MARKETING_VERSION = 1.2.0;
 				PRODUCT_BUNDLE_IDENTIFIER = dev.apexdeck.phone.share;
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				SKIP_INSTALL = YES;
+				SWIFT_ACTIVE_COMPILATION_CONDITIONS = DEBUG;
+				SWIFT_VERSION = 5.0;
+				TARGETED_DEVICE_FAMILY = "1,2";
+			};
+			name = Debug;
+		};
+		A11DA61A2FF0000100A11CE0 /* Debug */ = {
+			isa = XCBuildConfiguration;
+			baseConfigurationReference = 958DCC722DB07C7200EA8C5F /* debug.xcconfig */;
+			buildSettings = {
+				APEX_BUNDLE_SUFFIX = .widget;
+				APPLICATION_EXTENSION_API_ONLY = YES;
+				APP_CHANNEL = stable;
+				APP_DISPLAY_NAME = "Apex Deck";
+				APP_URL_SCHEME = apexdeck;
+				CODE_SIGN_STYLE = Automatic;
+				DEVELOPMENT_TEAM = 75N5HW62JH;
+				INFOPLIST_FILE = AlfredWidget/Info.plist;
+				IPHONEOS_DEPLOYMENT_TARGET = 17.0;
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/Frameworks",
+					"@executable_path/../../Frameworks",
+				);
+				MARKETING_VERSION = 1.2.0;
+				PRODUCT_BUNDLE_IDENTIFIER = dev.apexdeck.phone.widget;
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				SKIP_INSTALL = YES;
 				SWIFT_ACTIVE_COMPILATION_CONDITIONS = DEBUG;
@@ -762,8 +872,36 @@
 					"@executable_path/Frameworks",
 					"@executable_path/../../Frameworks",
 				);
-				MARKETING_VERSION = 1.1;
+				MARKETING_VERSION = 1.2.0;
 				PRODUCT_BUNDLE_IDENTIFIER = dev.apexdeck.phone.share;
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				SKIP_INSTALL = YES;
+				SWIFT_ACTIVE_COMPILATION_CONDITIONS = "";
+				SWIFT_VERSION = 5.0;
+				TARGETED_DEVICE_FAMILY = "1,2";
+			};
+			name = Release;
+		};
+		A11DA61B2FF0000100A11CE0 /* Release */ = {
+			isa = XCBuildConfiguration;
+			baseConfigurationReference = AF61B01D0000000000000001 /* build-version.xcconfig */;
+			buildSettings = {
+				APEX_BUNDLE_SUFFIX = .widget;
+				APPLICATION_EXTENSION_API_ONLY = YES;
+				APP_CHANNEL = stable;
+				APP_DISPLAY_NAME = "Apex Deck";
+				APP_URL_SCHEME = apexdeck;
+				CODE_SIGN_STYLE = Automatic;
+				DEVELOPMENT_TEAM = 75N5HW62JH;
+				INFOPLIST_FILE = AlfredWidget/Info.plist;
+				IPHONEOS_DEPLOYMENT_TARGET = 17.0;
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/Frameworks",
+					"@executable_path/../../Frameworks",
+				);
+				MARKETING_VERSION = 1.2.0;
+				PRODUCT_BUNDLE_IDENTIFIER = dev.apexdeck.phone.widget;
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				SKIP_INSTALL = YES;
 				SWIFT_ACTIVE_COMPILATION_CONDITIONS = "";
@@ -794,8 +932,37 @@
 					"@executable_path/Frameworks",
 					"@executable_path/../../Frameworks",
 				);
-				MARKETING_VERSION = 1.1;
+				MARKETING_VERSION = 1.2.0;
 				PRODUCT_BUNDLE_IDENTIFIER = dev.apexdeck.phone.nightly.share;
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				SKIP_INSTALL = YES;
+				SWIFT_ACTIVE_COMPILATION_CONDITIONS = "DEBUG APEX_NIGHTLY";
+				SWIFT_VERSION = 5.0;
+				TARGETED_DEVICE_FAMILY = "1,2";
+			};
+			name = "Debug-Nightly";
+		};
+		A11DA61C2FF0000100A11CE0 /* Debug-Nightly */ = {
+			isa = XCBuildConfiguration;
+			baseConfigurationReference = 958DCC722DB07C7200EA8C5F /* debug.xcconfig */;
+			buildSettings = {
+				APEX_BUNDLE_SUFFIX = .widget;
+				APPLICATION_EXTENSION_API_ONLY = YES;
+				APP_CHANNEL = nightly;
+				APP_DISPLAY_NAME = "Deck Nightly";
+				APP_URL_SCHEME = "apexdeck-nightly";
+				CODE_SIGN_STYLE = Automatic;
+				CURRENT_PROJECT_VERSION = 44;
+				DEVELOPMENT_TEAM = 75N5HW62JH;
+				INFOPLIST_FILE = AlfredWidget/Info.plist;
+				IPHONEOS_DEPLOYMENT_TARGET = 17.0;
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/Frameworks",
+					"@executable_path/../../Frameworks",
+				);
+				MARKETING_VERSION = 1.2.0;
+				PRODUCT_BUNDLE_IDENTIFIER = dev.apexdeck.phone.nightly.widget;
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				SKIP_INSTALL = YES;
 				SWIFT_ACTIVE_COMPILATION_CONDITIONS = "DEBUG APEX_NIGHTLY";
@@ -825,8 +992,36 @@
 					"@executable_path/Frameworks",
 					"@executable_path/../../Frameworks",
 				);
-				MARKETING_VERSION = 1.1;
+				MARKETING_VERSION = 1.2.0;
 				PRODUCT_BUNDLE_IDENTIFIER = dev.apexdeck.phone.nightly.share;
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				SKIP_INSTALL = YES;
+				SWIFT_ACTIVE_COMPILATION_CONDITIONS = APEX_NIGHTLY;
+				SWIFT_VERSION = 5.0;
+				TARGETED_DEVICE_FAMILY = "1,2";
+			};
+			name = "Release-Nightly";
+		};
+		A11DA61D2FF0000100A11CE0 /* Release-Nightly */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				APEX_BUNDLE_SUFFIX = .widget;
+				APPLICATION_EXTENSION_API_ONLY = YES;
+				APP_CHANNEL = nightly;
+				APP_DISPLAY_NAME = "Deck Nightly";
+				APP_URL_SCHEME = "apexdeck-nightly";
+				CODE_SIGN_STYLE = Automatic;
+				CURRENT_PROJECT_VERSION = 44;
+				DEVELOPMENT_TEAM = 75N5HW62JH;
+				INFOPLIST_FILE = AlfredWidget/Info.plist;
+				IPHONEOS_DEPLOYMENT_TARGET = 17.0;
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/Frameworks",
+					"@executable_path/../../Frameworks",
+				);
+				MARKETING_VERSION = 1.2.0;
+				PRODUCT_BUNDLE_IDENTIFIER = dev.apexdeck.phone.nightly.widget;
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				SKIP_INSTALL = YES;
 				SWIFT_ACTIVE_COMPILATION_CONDITIONS = APEX_NIGHTLY;
@@ -867,6 +1062,17 @@
 				A11CE51B2FF0000100A11CE0 /* Release */,
 				A11CE51C2FF0000100A11CE0 /* Debug-Nightly */,
 				A11CE51D2FF0000100A11CE0 /* Release-Nightly */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Release;
+		};
+		A11DA6192FF0000100A11CE0 /* Build configuration list for PBXNativeTarget "AlfredWidget" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				A11DA61A2FF0000100A11CE0 /* Debug */,
+				A11DA61B2FF0000100A11CE0 /* Release */,
+				A11DA61C2FF0000100A11CE0 /* Debug-Nightly */,
+				A11DA61D2FF0000100A11CE0 /* Release-Nightly */,
 			);
 			defaultConfigurationIsVisible = 0;
 			defaultConfigurationName = Release;

@@ -12,6 +12,21 @@ import { workspaceFixture, eventually, readAssistant, ref, configure } from './w
 const repo = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../..');
 const bin = process.env.APEX_DAEMON_BIN ?? path.join(repo, 'target/debug/apex-daemon');
 const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
+const readClaudePrompt = `while :; do
+  IFS= read -r prompt || exit 23
+  response=$(printf '%s' "$prompt" | '${process.execPath}' -e '
+    const frame = JSON.parse(require("node:fs").readFileSync(0, "utf8"));
+    if (frame.type === "user") process.exit(0);
+    if (frame.type !== "control_request" || frame.request.subtype !== "mcp_set_servers") process.exit(23);
+    const added = Object.keys(frame.request.servers);
+    console.log(JSON.stringify({ type: "control_response", response: {
+      subtype: "success", request_id: frame.request_id, response: { added, errors: {} }
+    } }));
+  ') || exit 23
+  [ -n "$response" ] || break
+  printf '%s\\n' "$response"
+done`;
+
 async function until(label, read, timeout = 20_000) {
   const deadline = Date.now() + timeout;
   do { const value = await read(); if (value) return value; await sleep(25); } while (Date.now() < deadline);
@@ -49,7 +64,7 @@ case "$*" in
   *--version*) echo '0.0.0 (Claude Code fixture)'; exit 0;;
 esac
 case "$*" in *bypassPermissions*) exit 22;; esac
-IFS= read -r prompt
+${readClaudePrompt}
 case "$prompt" in *TASK_0*) task=0;; *TASK_1*) task=1;; *TASK_2*) task=2;; *) echo unknown-assignment >&2; exit 23;; esac
 printf '%s' "$prompt" > '${f.root}/prompt-'"$task"
 echo '{"type":"system","subtype":"init"}'
@@ -98,6 +113,13 @@ cat >/dev/null
   const waiting = await Promise.all(projects.map(p => eventually(`project ${p.index} human approval`, async () => { const task = await p.read(); return task.status === 'needs_you' && task.resultData.pendingApprovals?.length ? task : false; })));
   assert.equal(new Set(waiting.map(task => task.resultData.executionPath)).size, 3);
   for (const p of projects) {
+    const catalog = await p.host.client.call('chat_list', {});
+    const task = waiting.find(t => t.workspaceId === p.workspaceId && t.owner.cwd === p.owner.cwd);
+    const child = catalog.rooms.find(r => r.id === task.executionThreadId);
+    assert.equal(child.assistantTaskHidden, true, 'the private fork stays out of the normal thread list');
+    assert.equal(child.cwd, task.resultData.executionPath);
+    assert.equal(child.projectCwd, fs.realpathSync(p.cwd));
+    assert.ok(!catalog.projects.some(row => row.path === child.cwd));
     const prompt = fs.readFileSync(path.join(f.root, `prompt-${p.index}`), 'utf8');
     assert.match(prompt, new RegExp(`PROJECT_${p.index}_ONLY`));
     assert.doesNotMatch(prompt, /PRIVATE_Alpha_ONLY|PRIVATE_Beta_ONLY/);
@@ -215,7 +237,7 @@ test('natural named-worker read-only tasks keep questions human-owned and persis
   fs.writeFileSync(path.join(cwd, 'README.md'), 'Human project without Git.\n');
   fs.writeFileSync(path.join(tools, 'claude'), `#!/bin/sh
 case "$*" in *'--disallowedTools Edit,Write,NotebookEdit,Bash'*) ;; *) echo 'missing enforced read-only flags' >&2; exit 9;; esac
-IFS= read -r prompt
+${readClaudePrompt}
 echo '{"type":"system","subtype":"init"}'
 case "$prompt" in *'Resume the original task'*) ;; *)
 echo '{"type":"control_request","request_id":"scope-question","request":{"subtype":"can_use_tool","tool_name":"AskUserQuestion","input":{"questions":[{"header":"Scope","question":"Which chats should I review?","options":[{"label":"Open only","description":"Leave archived chats alone"},{"label":"All chats"}],"multiSelect":false},{"header":"Location","question":"Which project?","options":[{"label":"This project"},{"label":"All projects"}],"multiSelect":false}]}}}'
@@ -369,7 +391,7 @@ test('two isolated workers keep approvals human-owned and integrate sequentially
   fs.writeFileSync(path.join(tools, 'claude'), `#!/bin/sh
 case "$*" in *--help*) echo 'The workspace trust dialog is skipped when stdout is not a TTY.'; exit 0;; esac
 case "$*" in *bypassPermissions*) echo 'approval policy was broadened' >&2; exit 2;; esac
-IFS= read -r prompt
+${readClaudePrompt}
 case "$prompt" in *'task two'*) file=task-two.txt;; *) file=task-one.txt;; esac
 echo '{"type":"system","subtype":"init"}'
 printf '{"type":"control_request","request_id":"write-file","request":{"subtype":"can_use_tool","tool_name":"Write","input":{"file_path":"%s/%s","content":"worker result"}}}\\n' "$PWD" "$file"
@@ -399,7 +421,7 @@ cat >/dev/null
   const owner = { workspaceId: 'project', cwd, hostId: 'local', conversationId: monitor.conversationId };
   await desktop.call('monitor_pause', { ...owner, paused: true });
   const worker = { id: 'claude', display_name: 'Claude fixture', access: 'ask', backend: { kind: 'agent', tool: 'claude_code', model: null } };
-  const request = (word, filename) => ({ ...owner, requestId: `isolated-${word}`, text: `Please create the file for task ${word}`, destination: { threadId: null, newThread: true, workers: ['claude'] }, newWorkerProfiles: [worker], threadLabels: [], mode: 'isolated', checks: [['sh', '-c', `test -f ${filename}`]] });
+  const request = (word, filename) => ({ ...owner, requestId: `isolated-${word}`, text: `Please create the file for task ${word}`, destination: { threadId: null, newThread: true, newThreadTitle: `Plan v2.0 and task ${word}`, workers: ['claude'] }, newWorkerProfiles: [worker], threadLabels: [], mode: 'isolated', checks: [['sh', '-c', `test -f ${filename}`]] });
   const [first, second] = await Promise.all([
     desktop.call('assistant_message', request('one', 'task-one.txt')),
     desktop.call('assistant_message', request('two', 'task-two.txt')),
@@ -410,7 +432,30 @@ cat >/dev/null
     return tasks.length === 2 && tasks.every(task => task.status === 'needs_you' && task.resultData.pendingApprovals?.length) ? tasks : null;
   }).catch(async error => { error.message += `: ${JSON.stringify(await list())}`; throw error; });
   assert.notEqual(waiting[0].resultData.executionPath, waiting[1].resultData.executionPath);
+  const catalog = await phone.call('chat_list', {});
+  const projects = await desktop.call('project_list', {});
+  const { executions } = await desktop.call('assistant_tasks_list', { owner });
   for (const task of waiting) {
+    const initial = task.id === first.task.id ? first : second;
+    const title = task.id === first.task.id ? 'Plan v2.0 and task one' : 'Plan v2.0 and task two';
+    assert.equal(initial.pane.title, title);
+    const room = catalog.rooms.find(r => r.id === task.executionThreadId);
+    assert.equal(room.title, title);
+    assert.equal(room.titleExplicit, true);
+    assert.equal(room.assistantTaskHidden, undefined);
+    assert.equal(room.assistantTaskId, task.id);
+    assert.equal(room.assistantTaskMode, 'isolated');
+    assert.equal(room.assistantTaskStatus, 'needs_you');
+    assert.deepEqual(room.assistantTaskWorkers, ['claude']);
+    assert.equal(room.cwd, task.resultData.executionPath);
+    assert.equal(room.projectCwd, cwd);
+    assert.equal(room.folderName, path.basename(cwd));
+    assert.ok(catalog.projects.some(p => p.path === cwd));
+    assert.ok(!projects.projects.some(p => p.path === room.cwd));
+    const pane = executions.find(e => e.threadId === room.id).pane;
+    assert.equal(pane.executionPath, room.cwd);
+    assert.equal(pane.workspaceId, owner.workspaceId);
+    assert.equal(pane.title, title);
     assert.equal(task.mode, 'isolated'); assert.equal(task.resultData.leaseHeld, false);
     assert.notEqual(task.resultData.executionPath, cwd);
     assert.equal(fs.existsSync(path.join(cwd, 'task-one.txt')), false);
@@ -453,7 +498,7 @@ case "$*" in
   *--help*) echo 'The workspace trust dialog is skipped when stdout is not a TTY.'; exit 0;;
   *--version*) echo '0.0.0 (Claude Code fixture)'; exit 0;;
 esac
-IFS= read -r prompt
+${readClaudePrompt}
 case "$prompt" in *'project 0'*) number=0;; *'project 1'*) number=1;; *) echo unknown-assignment >&2; exit 23;; esac
 echo run >> '${base}/executions-'"$number"
 echo '{"type":"system","subtype":"init"}'
@@ -573,16 +618,29 @@ test('round 1 conversational handoff new thread, paused answers, Stop and cold r
   const startupProof=path.join(f.root,'announcement-checked');
   const personalFile=path.join(h.data,'saved-chats-v1','personal-assistants.json.protected-fixture');
   const proofScript=path.join(f.root,'verify-announcement.cjs');
-  fs.writeFileSync(proofScript,`const fs=require('node:fs');const d=JSON.parse(fs.readFileSync(${JSON.stringify(personalFile)},'utf8'));if(!d.assistants.some(a=>a.messages.some(m=>m.role==='assistant'&&m.text.includes('Handing this to Hyke'))))process.exit(31);`);
+  const brief='Inspect the project and ask before continuing.';
+  fs.writeFileSync(proofScript,`
+    const fs=require('node:fs');
+    const prompt=JSON.parse(fs.readFileSync(0,'utf8'));
+    if(prompt.type!=='user'||!prompt.message.content.includes(${JSON.stringify(brief)}))process.exit(30);
+    const saved=JSON.parse(fs.readFileSync(${JSON.stringify(personalFile)},'utf8'));
+    const announcements=saved.assistants.flatMap(a=>{
+      const source=a.events.find(e=>e.requestId==='round1-source');
+      return source ? Object.values(a.announcementReceipts??{}).filter(r=>
+        r.taskId && a.messages.some(m=>m.role==='assistant' && m.eventId===source.id &&
+          m.taskId===r.taskId && m.id===r.messageId && m.text.trim())) : [];
+    });
+    if(announcements.length!==1)process.exit(31);
+    fs.appendFileSync(${JSON.stringify(startupProof)},announcements[0].taskId+'\\n');
+  `);
   fs.writeFileSync(path.join(f.tools,'claude'),`#!/bin/sh
 case "$*" in
  *--help*) echo 'The workspace trust dialog is skipped when stdout is not a TTY.'; exit 0;;
  *--version*) echo '0.0.0 (Claude Code fixture)'; exit 0;;
 esac
-IFS= read -r prompt
-'${process.execPath}' '${proofScript}' || exit 31
-printf 'saved before start\\n' >> '${startupProof}'
 echo run >> '${runLog}'
+${readClaudePrompt}
+printf '%s' "$prompt" | '${process.execPath}' '${proofScript}' || exit 31
 echo '{"type":"system","subtype":"init"}'
 echo '{"type":"control_request","request_id":"keep-going","request":{"subtype":"can_use_tool","tool_name":"AskUserQuestion","input":{"questions":[{"header":"Continue","question":"Should I keep going?","options":[{"label":"Keep going"},{"label":"Stop here"}],"multiSelect":false}]}}}'
 IFS= read -r answer
@@ -595,7 +653,7 @@ while :; do sleep 0.05; done
     for await (const chunk of req) {void chunk;}
     if(req.method!=='POST'){res.end('{"data":[{"id":"fixture-text","object":"model"}]}');return;}
     calls++;
-    const reply=calls===1?{reply:"Handing this to Hyke. I'll keep an eye on it.",delegations:[{project,brief:'Inspect the project and ask before continuing.',destination:{threadId:null,workers:['Hyke'],newThread:true,newThreadTitle:'Round one'},mode:'read_only',reviewCriteria:[]}]}:{reply:'Hyke is waiting for your answer.'};
+    const reply=calls===1?{reply:"Handing this to Hyke. I'll keep an eye on it.",delegations:[{project,brief,destination:{threadId:null,workers:['Hyke'],newThread:true,newThreadTitle:'Round one'},mode:'read_only',reviewCriteria:[]}]}:{reply:'Hyke is waiting for your answer.'};
     res.setHeader('Content-Type','text/event-stream');
     res.end(`data: ${JSON.stringify({choices:[{delta:{content:JSON.stringify(reply)}}],usage:{prompt_tokens:1,completion_tokens:1}})}\n\ndata: [DONE]\n\n`);
   });
@@ -609,10 +667,28 @@ while :; do sleep 0.05; done
   const source=await h.client.call('personal_send',{assistantId:assistant.id,requestId:'round1-source',text:'Please inspect the project with Hyke in a new thread named Round one.'});
   const monitor=await until('auto monitor',()=>h.client.call('monitor_get',{workspaceId:'project'}));
   const owner={workspaceId:'project',cwd,hostId:monitor.hostId,conversationId:monitor.conversationId};
-  const read=async()=> (await h.client.call('assistant_tasks_list',{owner})).tasks.find(job=>job.lineage?.sourceEventId===source.eventId);
+  const read=async()=>{
+    const jobs=(await h.client.call('assistant_tasks_list',{owner})).tasks.filter(job=>job.lineage?.sourceEventId===source.eventId);
+    assert.ok(jobs.length<=1,'one task per delegated source');
+    return jobs[0];
+  };
   const waiting=await until('real worker waiting',async()=>{const job=await read();return job?.status==='needs_you'&&job.resultData?.pendingQuestions?.length?job:null;});
+  const assertThread = async job => {
+    const { rooms } = await h.client.call('chat_list', {});
+    const room = rooms.find(r => r.id === job.executionThreadId);
+    assert.equal(room.title, 'Round one');
+    assert.equal(room.assistantTaskHidden, undefined);
+    assert.equal(room.assistantTaskId, job.id);
+    assert.equal(room.assistantTaskStatus, job.status);
+    assert.equal(room.assistantTaskMode, 'read_only');
+    assert.equal(room.cwd, cwd);
+    assert.equal(room.projectCwd, fs.realpathSync(cwd));
+    const { executions } = await h.client.call('assistant_tasks_list', { owner });
+    assert.equal(executions.find(e => e.taskId === job.id).pane.title, room.title);
+  };
+  await assertThread(waiting);
   assert.deepEqual(waiting.workers,['Hyke']);
-  assert.ok(fs.existsSync(startupProof),'worker saw durable announcement before starting');
+  assert.equal(fs.readFileSync(startupProof,'utf8'),waiting.id+'\n','worker saw its durable announcement before starting');
   assert.equal(fs.readFileSync(runLog,'utf8'),'run\n');
   assert.ok(waiting.announcementGate.releasedAtMs);
   const publicAssistant=await readAssistant(h);
@@ -623,19 +699,49 @@ while :; do sleep 0.05; done
     assert.equal((await read()).status,'needs_you',text);
     assert.equal(fs.existsSync(marker),false,text);
   }
-  await h.client.call('personal_send',{assistantId:assistant.id,requestId:'plain-yes',text:'keep going'});
-  await until('explicit yes reaches worker',()=>fs.existsSync(marker));
-  const current=await read();
-  const stopped=await h.client.call('personal_handoff_control',{assistantId:assistant.id,requestId:'stop-worker',taskId:current.id,expectedTaskRevision:current.revision,action:'stop'});
-  assert.ok(['stopping','stopped'].includes(stopped.outcome));
+  const offer = await h.client.call('personal_send',{assistantId:assistant.id,requestId:'plain-yes',text:'keep going'});
+  const pending = await until('keep going asks which worker to continue',async()=>{
+    const a = await readAssistant(h);
+    return a.events.some(e=>e.id===offer.eventId && e.state==='done') ? a : null;
+  });
+  assert.equal(fs.existsSync(marker),false);
+  assert.equal((await read()).status,'needs_you');
+  const ask = pending.handoffControlConfirmations.find(c=>c.eventId===offer.eventId);
+  assert.equal(ask.questionText,'Should I keep going?');
+  assert.equal(ask.binding.taskId,waiting.id);
+  assert.equal(ask.action,'continue');
+  assert.equal(pending.messages.at(-1).text,'Keep Hyke going in “Round one”?');
+  const confirmation = {assistantId:assistant.id,expectedHostId:h.hostId,requestId:'confirm-worker',text:'continue this worker',
+    expectedAfterEvent:pending.counters.event,expectedAfterMessage:pending.counters.message,target:{kind:'handoff',eventId:ask.eventId}};
+  await assert.rejects(h.client.call('personal_chat_reply_checked',{...confirmation,expectedAfterMessage:pending.counters.message-1}));
+  assert.equal(fs.existsSync(marker),false);
+  const accepted = await h.client.call('personal_chat_reply_checked',confirmation);
+  await until('checked confirmation reaches worker',()=>fs.existsSync(marker));
+  const again = await h.client.call('personal_chat_reply_checked',confirmation);
+  assert.equal(again.eventId,accepted.eventId);
+  assert.equal(again.duplicate,true);
+  assert.equal(fs.readFileSync(marker,'utf8'),'continued\n');
+  const stop = await h.client.call('personal_send',{assistantId:assistant.id,requestId:'ask-stop-worker',text:'stop'});
+  const stopping = await until('Alfred asks before stopping a worker',async()=>{
+    const a = await readAssistant(h);
+    return a.events.some(e=>e.id===stop.eventId && e.state==='done') ? a : null;
+  });
+  assert.match(stopping.messages.at(-1).text,/Stop .*\?/i);
+  assert.ok(!(await read()).attempts.at(-1).finishedAtMs);
+  await h.client.call('personal_chat_reply_checked',{assistantId:assistant.id,expectedHostId:h.hostId,requestId:'confirm-stop',
+    text:'yes',expectedAfterEvent:stopping.counters.event,expectedAfterMessage:stopping.counters.message,
+    target:{kind:'handoff',eventId:stop.eventId}});
   const settled=await until('worker stop settles',async()=>{const job=await read();return job.status==='cancelled'&&job.attempts.at(-1).finishedAtMs?job:null;});
   assert.equal(settled.attempts.length,1);
   await h.client.call('personal_pause',{assistantId:assistant.id,requestId:'pause-before-restart',paused:true});
   await h.stop(); await h.start();
   const restored=await read();
   assert.equal(restored.status,'cancelled');assert.equal(restored.id,settled.id);
+  await assertThread(restored);
   assert.equal(restored.executionThreadId,settled.executionThreadId);assert.equal(restored.attempts.length,1);
   assert.equal(fs.readFileSync(runLog,'utf8'),'run\n','cold relaunch never reruns the worker');
   const replay=await h.client.call('personal_send',{assistantId:assistant.id,requestId:'round1-source',text:'Please inspect the project with Hyke in a new thread named Round one.'});
   assert.equal(replay.eventId,source.eventId);
+  assert.equal((await read()).id,settled.id);
+  assert.equal(fs.readFileSync(runLog,'utf8'),'run\n','replay never reruns the worker');
 });

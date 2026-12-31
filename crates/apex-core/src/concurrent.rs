@@ -116,6 +116,7 @@ pub struct TurnBatch {
     human_dispatch: bool,
     assignment: Option<DelegatedAssignment>,
     assigned_workers: AssignedWorkers,
+    hop_targets: Option<Vec<ParticipantId>>,
     sequential: bool,
     limit: Option<usize>,
     pending: Arc<AtomicUsize>,
@@ -145,6 +146,13 @@ pub struct TurnBatch {
     hop_seqs: Vec<usize>,
 }
 impl TurnBatch {
+    pub fn input_cutoff(&self) -> Option<usize> { self.input_cutoff }
+
+    pub fn limit_hops_to_recipients(mut self) -> Self {
+        self.hop_targets = Some(self.recipients());
+        self
+    }
+
     /// A client capability belongs to this chain, including queued turns and
     /// bot-to-bot hops. A concurrent client cannot overwrite it.
     pub fn with_answer_guidance(mut self, answers: Option<bool>, generated_ui: GeneratedUiCapability) -> Self {
@@ -911,6 +919,7 @@ impl ConcurrentRoom {
             human_dispatch: false,
             assignment: None,
             assigned_workers: AssignedWorkers::default(),
+            hop_targets: None,
             sequential,
             limit,
             pending: self.pending.clone(),
@@ -1095,6 +1104,9 @@ impl ConcurrentRoom {
             batch.direct_request = None;
             let mut unique = Vec::new();
             for id in next {
+                if batch.hop_targets.as_ref().is_some_and(|allowed| !allowed.contains(&id)) {
+                    continue;
+                }
                 if !unique.contains(&id) {
                     unique.push(id);
                 }

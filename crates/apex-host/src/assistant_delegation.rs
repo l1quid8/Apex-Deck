@@ -54,7 +54,7 @@ pub fn delegation_request_id(assistant: &AssistantRef, delegation_id: &str) -> S
     format!("delegation:{:x}", Sha256::digest(serde_json::to_vec(&(assistant, delegation_id)).expect("serializable identity")))
 }
 
-fn same_project_path(left: &str, right: &str) -> bool {
+pub(crate) fn same_project_path(left: &str, right: &str) -> bool {
     left == right || std::path::Path::new(left).canonicalize().ok().zip(std::path::Path::new(right).canonicalize().ok()).is_some_and(|(a,b)| a == b)
 }
 
@@ -69,13 +69,153 @@ fn bounded_identifier(value: &str) -> bool {
 /// A human restriction can only reduce access. Outside context and model
 /// summaries never supply this text. This is a cap, not work authorization.
 pub(crate) fn human_handoff_mode(text: &str, proposed: TaskMode) -> TaskMode {
-    let words = text.to_lowercase().replace(['-', '‐', '‑', '–', '—'], " ").replace('’', "'");
-    let words = words.split(|c:char| !c.is_alphanumeric() && c!='\'').filter(|s|!s.is_empty()).collect::<Vec<_>>();
-    let constrained = words.windows(2).any(|w|w==["read","only"])
-        || words.windows(3).any(|w|w==["do","not","edit"] || w==["do","not","modify"] || w==["do","not","write"])
-        || words.windows(2).any(|w|w==["don't","edit"] || w==["don't","modify"] || w==["don't","write"])
-        || words.windows(3).any(|w|matches!(w,["no","file","changes"]|["no","code","changes"]))
-        || words.windows(2).any(|w|matches!(w,["without","editing"]|["without","modifying"]|["without","writing"]));
+    const META_NOUNS: &[&str] = &[
+        "project", "projects", "workspace", "thread", "threads", "chat", "chats",
+        "conversation", "conversations", "room", "rooms", "title", "name",
+        "agent", "agents", "worker", "workers", "assistant", "plan", "draft",
+        "proposal", "handoff", "model",
+    ];
+    const SCOPE_MODS: &[&str] = &[
+        "any", "a", "an", "the", "local", "file", "files", "code", "source",
+        "repo", "repository", "actual", "direct", "shell", "external", "new",
+    ];
+    let has_meta_after = |tail: &[&str]| {
+        tail.first().is_some_and(|w| META_NOUNS.contains(w))
+            || (tail.len() >= 2
+                && matches!(tail[0], "the" | "my" | "its" | "this" | "that" | "to")
+                && (META_NOUNS.contains(&tail[1])
+                    || (tail[0] == "to"
+                        && tail.len() >= 3
+                        && matches!(tail[1], "the" | "my" | "its" | "this" | "that")
+                        && META_NOUNS.contains(&tail[2]))))
+    };
+    let constrained = text
+        .split(['.', '!', '?', '\n', ',', ';', ':', '(', ')', '—', '–'])
+        .any(|clause| {
+            let clean = clause
+                .to_lowercase()
+                .replace(['-', '‐', '‑'], " ")
+                .replace('’', "'");
+            let words = clean
+                .split(|c: char| !c.is_alphanumeric() && c != '\'')
+                .filter(|s| !s.is_empty())
+                .collect::<Vec<_>>();
+            if words.contains(&"readonly") || words.windows(2).any(|w| w == ["read", "only"]) {
+                return true;
+            }
+            for i in 0..words.len() {
+                if matches!(words[i], "no" | "zero") {
+                    let mut j = i + 1;
+                    let mut skipped = 0;
+                    while j < words.len() && skipped < 3 && SCOPE_MODS.contains(&words[j]) {
+                        j += 1;
+                        skipped += 1;
+                    }
+                    if let Some(&head) = words.get(j) {
+                        if matches!(
+                            head,
+                            "edit" | "edits" | "editing" | "write" | "writes" | "writing"
+                                | "modify" | "modifying" | "modification" | "modifications"
+                                | "tool" | "tools" | "command" | "commands"
+                        ) {
+                            return true;
+                        }
+                        if matches!(head, "change" | "changes") && !has_meta_after(&words[j + 1..]) {
+                            return true;
+                        }
+                    }
+                } else if words[i] == "without" {
+                    let mut j = i + 1;
+                    let mut skipped = 0;
+                    while j < words.len()
+                        && skipped < 4
+                        && (SCOPE_MODS.contains(&words[j])
+                            || matches!(
+                                words[j],
+                                "making" | "doing" | "using" | "running" | "executing" | "performing"
+                            ))
+                    {
+                        j += 1;
+                        skipped += 1;
+                    }
+                    if let Some(&head) = words.get(j) {
+                        if matches!(
+                            head,
+                            "editing" | "edits" | "edit" | "modifying" | "modifications"
+                                | "writing" | "writes" | "tool" | "tools" | "command" | "commands"
+                        ) {
+                            return true;
+                        }
+                        if matches!(head, "touching" | "changing" | "changes")
+                            && !has_meta_after(&words[j + 1..])
+                        {
+                            return true;
+                        }
+                    }
+                } else {
+                    let neg_after = if matches!(words[i], "don't" | "dont" | "never") {
+                        Some(i + 1)
+                    } else if words[i] == "do" && words.get(i + 1) == Some(&"not") {
+                        Some(i + 2)
+                    } else {
+                        None
+                    };
+                    if let Some(start) = neg_after {
+                        let mut j = start;
+                        let mut skipped = 0;
+                        let mut saw_make_or_code = false;
+                        while j < words.len()
+                            && skipped < 4
+                            && (SCOPE_MODS.contains(&words[j])
+                                || matches!(
+                                    words[j],
+                                    "make" | "do" | "use" | "run" | "execute" | "allow"
+                                ))
+                        {
+                            if matches!(
+                                words[j],
+                                "make" | "file" | "files" | "code" | "source" | "repo" | "repository"
+                            ) {
+                                saw_make_or_code = true;
+                            }
+                            j += 1;
+                            skipped += 1;
+                        }
+                        if let Some(&head) = words.get(j) {
+                            let tail = &words[j + 1..];
+                            if matches!(
+                                head,
+                                "edit" | "edits" | "editing" | "modify" | "modifying"
+                                    | "modifications" | "write" | "writes" | "writing"
+                                    | "tool" | "tools" | "command" | "commands"
+                            ) {
+                                return true;
+                            }
+                            if matches!(head, "touch" | "touching")
+                                && !has_meta_after(tail)
+                                && !tail.iter().take(3).any(|w| META_NOUNS.contains(w))
+                            {
+                                return true;
+                            }
+                            if matches!(head, "change" | "changes" | "changing")
+                                && !has_meta_after(tail)
+                                && (saw_make_or_code
+                                    || tail.iter().take(2).any(|w| {
+                                        matches!(
+                                            *w,
+                                            "file" | "files" | "code" | "source" | "repo"
+                                                | "repository" | "anything"
+                                        )
+                                    }))
+                            {
+                                return true;
+                            }
+                        }
+                    }
+                }
+            }
+            false
+        });
     if constrained { TaskMode::ReadOnly } else { proposed }
 }
 
@@ -130,21 +270,21 @@ fn standing_worker_hash(profiles: &[apex_core::ParticipantConfig], mode: TaskMod
 }
 
 /// A model call whose cost isn't in the ledger yet.
-fn personal_cost_inflight(assistant: &PersonalAssistant, returned_event: Option<&str>) -> bool {
-    assistant.events.iter().any(|event|event.state==crate::personal::EventState::Processing&&Some(event.id.as_str())!=returned_event)
+fn personal_cost_inflight(assistant: &PersonalAssistant, settled: &[&str]) -> bool {
+    assistant.events.iter().any(|event|event.state==crate::personal::EventState::Processing && !settled.contains(&event.id.as_str()))
         || assistant.tasks.iter().any(|task|task.kind==crate::personal::TaskKind::Helper&&task.status==crate::personal::TaskStatus::Running)
 }
 
 /// A saved daily limit is judged here from the live record, not from the policy
 /// hash, so changing it doesn't cancel queued work that still fits.
-fn standing_authority(assistant: &PersonalAssistant, project: &ProjectRef, profiles: &[apex_core::ParticipantConfig], mode: TaskMode, returned_event: Option<&str>) -> Result<Option<crate::assistant_tasks::StandingHandoffAuthority>,String> {
+fn standing_authority(assistant: &PersonalAssistant, project: &ProjectRef, profiles: &[apex_core::ParticipantConfig], mode: TaskMode, settled: &[&str]) -> Result<Option<crate::assistant_tasks::StandingHandoffAuthority>,String> {
     if !crate::personal::permissions::full_access(assistant)
         || !assistant.projects.iter().any(|binding|binding.project==*project&&binding.tools==ProjectTools::Full) {return Ok(None)}
     // Starting work on the Always ask list stays a proposal for the user to start.
     if crate::alfred::policy::holds(assistant,crate::alfred::policy::Ask::Work) {return Ok(None)}
     if assistant.paused || assistant.archived_at.is_some() {return Err("The owning assistant is paused or archived.".into())}
     let limited=assistant.budget.daily_limit_micros.is_some();
-    if limited && personal_cost_inflight(assistant,returned_event) {
+    if limited && personal_cost_inflight(assistant,settled) {
         return Err("Waiting for the current assistant reply or helper to finish and record its cost before using the daily spending limit.".into())
     }
     for profile in profiles {
@@ -167,7 +307,7 @@ fn standing_authority(assistant: &PersonalAssistant, project: &ProjectRef, profi
 fn check_standing_delegation(host: &crate::host::Host, assistant: &PersonalAssistant, task: &crate::assistant_tasks::AssistantTask, profiles: &[apex_core::ParticipantConfig]) -> Result<(),String> {
     let Some(data)=task.result_data.as_ref().filter(|data|data["standingTrust"]==true) else {return Ok(())};
     let lineage=task.lineage.as_ref().ok_or("Standing delegation lineage is unavailable.")?;
-    let authority=standing_authority(assistant,&lineage.project,profiles,task.mode,None)?.ok_or("The saved Full authority for this delegated task is no longer active.")?;
+    let authority=standing_authority(assistant,&lineage.project,profiles,task.mode,&[])?.ok_or("The saved Full authority for this delegated task is no longer active.")?;
     let binding=assistant.projects.iter().find(|binding|binding.project==lineage.project).ok_or("Project delegation is no longer enabled.")?;
     if host.validate_project_binding(assistant,binding.clone())?.project!=lineage.project {return Err("Project identity changed.".into())}
     if assistant.events.iter().any(|event|event.id==lineage.source_event_id&&event.state==crate::personal::EventState::Failed) {return Err("The originating conversation request was stopped or failed.".into())}
@@ -331,6 +471,41 @@ impl crate::host::Host {
             .filter(crate::assistant_service::task_worker_eligible).collect())
     }
 
+    /// True when `thread_id` belongs to the exact project `(workspace_id, host_id, project_cwd)`:
+    /// either its folder is the project's canonical folder, or it is a verified,
+    /// non-deleted, non-archived execution room owned by that exact project
+    /// (for example, an isolated task worktree).
+    pub(crate) fn room_in_project(
+        &self,
+        thread_id: &str,
+        room_cwd: Option<&str>,
+        workspace_id: &str,
+        host_id: &str,
+        project_cwd: &str,
+    ) -> bool {
+        if room_cwd.is_some_and(|cwd| same_project_path(cwd, project_cwd)) {
+            return true;
+        }
+        let local_host = self.local_host_id().ok();
+        self.assistant_tasks
+            .for_execution_room(thread_id, room_cwd, |task| {
+                let same_host = task.owner.host_id == host_id
+                    || local_host.as_deref().is_some_and(|local| {
+                        (task.owner.host_id == "local" || task.owner.host_id == local)
+                            && (host_id == "local" || host_id == local)
+                    });
+                !crate::assistant_tasks::is_deleted(task)
+                    && task
+                        .result_data
+                        .as_ref()
+                        .is_none_or(|d| d["archivedAtMs"].is_null())
+                    && task.owner.workspace_id == workspace_id
+                    && same_host
+                    && same_project_path(&task.owner.cwd, project_cwd)
+            })
+            .unwrap_or(false)
+    }
+
     /// Resolve only host-saved workers, in the user's selected order. Profile
     /// library order must never silently choose another lead.
     pub(crate) fn selected_handoff_profiles(&self, destination: &TaskDestination, owner: &TaskOwner) -> Result<Vec<apex_core::ParticipantConfig>, String> {
@@ -339,17 +514,19 @@ impl crate::host::Host {
             || destination.workers.iter().collect::<std::collections::HashSet<_>>().len() != destination.workers.len() {
             return Err("Choose between 1 and 10 distinct saved workers.".into());
         }
+        destination.validate_thread_title()?;
         let available = if destination.new_thread {
             if destination.thread_id.is_some() { return Err("A new thread cannot also select an existing chat.".into()); }
-            if destination.new_thread_title.as_ref().is_some_and(|title| title.trim().is_empty() || title.len() > 200 || title.chars().any(char::is_control)) {
-                return Err("Give the new thread a title of up to 200 characters.".into());
-            }
             self.saved_handoff_profiles()?
         } else {
-            if destination.new_thread_title.is_some() { return Err("A saved destination cannot have a new-thread title.".into()); }
             let id = destination.thread_id.as_deref().filter(|id| bounded_identifier(id)).ok_or("Choose a saved project chat.")?;
+            if self.store().deleted_threads()?.iter().any(|deleted| deleted == id)
+                || self.store().chat_meta(id)?.is_some_and(|m| m.trashed_at.is_some() || m.archived)
+            {
+                return Err("The destination chat is in Trash or archived.".into());
+            }
             let room = self.store().room(id)?.ok_or("The destination chat is unavailable.")?;
-            if !room.cwd.as_deref().is_some_and(|cwd| same_project_path(cwd, &owner.cwd)) {
+            if !self.room_in_project(id, room.cwd.as_deref(), &owner.workspace_id, &owner.host_id, &owner.cwd) {
                 return Err("Handoff destination is outside the assigned project.".into());
             }
             room.snapshot.participants
@@ -402,19 +579,33 @@ impl crate::host::Host {
         let cancelled=self.change_personal(|assistants| {
             let current=self.assistant_tasks.get(&task.id).map_err(|e|e.to_string())?.ok_or("Task unavailable.")?;
             if current.status!=crate::assistant_tasks::TaskStatus::Queued || !current.attempts.is_empty() || current.control.desired_state!=crate::assistant_tasks::DesiredState::Running {return Ok(false)}
-            if let Some(assistant)=current.lineage.as_ref().and_then(|lineage|assistants.iter().find(|assistant|assistant.id==lineage.assistant.assistant_id&&assistant.host_id==lineage.assistant.host_id)) {
+            let standing_reason = if let Some(assistant)=current.lineage.as_ref().and_then(|lineage|assistants.iter().find(|assistant|assistant.id==lineage.assistant.assistant_id&&assistant.host_id==lineage.assistant.host_id)) {
                 if assistant.paused {return Ok(false)}
-                if assistant.budget.daily_limit_micros.is_some() && personal_cost_inflight(assistant,None) {
+                if assistant.budget.daily_limit_micros.is_some() && personal_cost_inflight(assistant,&[]) {
                     self.assistant_tasks.hold_standing_queue(&current,"Waiting for the current assistant reply or helper to finish and record its cost before launch.").map_err(|e|e.to_string())?;
                     return Ok(false)
                 }
-                if check_standing_delegation(self,assistant,&current,&profiles).is_ok() {return Ok(false)}
-            }
+                match check_standing_delegation(self,assistant,&current,&profiles) {
+                    Ok(()) => return Ok(false),
+                    Err(why) => why,
+                }
+            } else {
+                "The owning assistant is unavailable.".to_owned()
+            };
+            let effective_reason = if current
+                .announcement_gate
+                .as_ref()
+                .is_some_and(|gate| gate.released_at_ms.is_none())
+            {
+                standing_reason.as_str()
+            } else {
+                reason
+            };
             #[cfg(test)]
             crate::assistant_service::dispatch_step(self.data_dir(), "cancel");
-            let marked=crate::personal_worker::delegation_reports::with_start_problem(current.result_data.clone(),reason);
+            let marked=crate::personal_worker::delegation_reports::with_start_problem(current.result_data.clone(),effective_reason);
             let current=self.assistant_tasks.set_result_data(&current.id,current.revision,&current.owner,Some(marked)).map_err(|e|e.to_string())?;
-            self.assistant_tasks.transition(&current.id,current.revision,&current.owner,crate::assistant_tasks::TaskStatus::Cancelled,Some(format!("Delegation cancelled before launch: {reason}"))).map_err(|e|e.to_string())?;
+            self.assistant_tasks.transition(&current.id,current.revision,&current.owner,crate::assistant_tasks::TaskStatus::Cancelled,Some(format!("Delegation cancelled before launch: {effective_reason}"))).map_err(|e|e.to_string())?;
             Ok(true)
         });
         match cancelled {
@@ -489,15 +680,58 @@ impl crate::host::Host {
     }
 
     pub(crate) fn delegated_worker_profiles(&self, task: &crate::assistant_tasks::AssistantTask) -> Result<Vec<apex_core::ParticipantConfig>, String> {
+        self.delegated_profiles_for_check(task, false)
+    }
+
+    fn delegated_profiles_for_check(
+        &self,
+        task: &crate::assistant_tasks::AssistantTask,
+        direct_thread_post: bool,
+    ) -> Result<Vec<apex_core::ParticipantConfig>, String> {
         if task.attempts.is_empty() && task.destination.as_ref().is_some_and(|destination| destination.new_thread) {
             return self.selected_handoff_profiles(task.destination.as_ref().unwrap(), &task.owner);
         }
-        let id = task.execution_thread_id.as_deref().or_else(|| task.destination.as_ref().and_then(|d|d.thread_id.as_deref())).ok_or("Delegated worker destination is unavailable.")?;
-        let profiles = match self.handle(id) {
-            Ok(handle) => handle.checkpoint.lock().unwrap().snapshot.participants.clone(),
-            Err(_) => self.store().room(id)?.ok_or("Delegated worker destination is unavailable.")?.snapshot.participants,
+        let load = |id: &str| -> Result<Option<apex_core::RoomSnapshot>, String> {
+            match self.handle(id) {
+                Ok(handle) => Ok(Some(handle.checkpoint.lock().unwrap().snapshot.clone())),
+                Err(_) => Ok(self.store().room(id)?.map(|saved| saved.snapshot)),
+            }
         };
-        task.workers.iter().map(|id| profiles.iter().find(|profile|profile.id.to_string()==*id).cloned().ok_or_else(||"A delegated worker is no longer available.".to_owned())).collect()
+        let snapshot = if let Some(exec_id) = task.execution_thread_id.as_deref() {
+            if let Some(snapshot) = load(exec_id)? {
+                snapshot
+            } else if task.attempts.is_empty() && task.status == crate::assistant_tasks::TaskStatus::Queued {
+                // `bind_execution` persists `execution_thread_id` before `open_execution_room`
+                // creates the forked execution room. While queued with zero attempts, keep
+                // checking the source destination thread unless the bound room was deleted or
+                // already has a saved room record outside an active dispatch.
+                self.store().require_room_not_deleted(exec_id)?;
+                let dispatching = self.assistant_runs.lock().unwrap().contains_key(&task.id);
+                if self.assistant_tasks.execution(exec_id).map_err(|e| e.to_string())?.is_some_and(|e| e.is_tombstoned())
+                    || (!dispatching && self.store().room_reader()?.has_room_record(exec_id)?)
+                {
+                    return Err("Delegated worker destination is unavailable.".into());
+                }
+                let parent_id = task.destination.as_ref().and_then(|d| d.thread_id.as_deref()).ok_or("Delegated worker destination is unavailable.")?;
+                load(parent_id)?.ok_or("Delegated worker destination is unavailable.")?
+            } else {
+                return Err("Delegated worker destination is unavailable.".into());
+            }
+        } else {
+            let parent_id = task.destination.as_ref().and_then(|d| d.thread_id.as_deref()).ok_or("Delegated worker destination is unavailable.")?;
+            load(parent_id)?.ok_or("Delegated worker destination is unavailable.")?
+        };
+        let originals = (direct_thread_post && task.allows_retired_workers())
+            .then(|| task.result_data.as_ref()?.get("workerProfiles")?.as_array()).flatten();
+        task.workers.iter().map(|id| {
+            if let Some(live) = snapshot.participants.iter().find(|p| p.id.as_str() == id) {
+                return Ok(live.clone());
+            }
+            originals.filter(|_| snapshot.former_participants.iter().any(|p| p.id.as_str() == id))
+                .and_then(|saved| saved.iter().find(|p| p["id"].as_str() == Some(id.as_str())))
+                .and_then(|profile| serde_json::from_value(profile.clone()).ok())
+                .ok_or_else(|| "An original agent is no longer available. Send a new message to a current agent in the thread.".to_owned())
+        }).collect()
     }
 
     pub(crate) fn validate_delegated_worker_profiles(&self, lineage: &AssistantLineage, profiles: &[apex_core::ParticipantConfig]) -> Result<(), String> {
@@ -563,9 +797,10 @@ impl crate::host::Host {
     /// to a job that was stopped or finished: its folder, its permission and its
     /// project's coordinator can all have changed since, so they are asked
     /// again, as they are when a job first starts. Personal lock, then monitors.
-    pub(crate) fn begin_thread_attempt(&self, task: &crate::assistant_tasks::AssistantTask, reopening: bool, start: impl FnOnce(&mut serde_json::Value)) -> Result<(crate::assistant_tasks::AssistantTask, String), String> {
+    pub(crate) fn begin_thread_attempt(&self, task: &crate::assistant_tasks::AssistantTask, reopening: bool, direct_thread_post: bool, recipients: crate::assistant_service::ThreadRecipients, start: impl FnOnce(&mut serde_json::Value)) -> Result<(crate::assistant_tasks::AssistantTask, String), String> {
+        let crate::assistant_service::ThreadRecipients { selected, teammates } = recipients;
         let claim = || {
-            let claim = || self.assistant_tasks.claim_attempt(&task.id, task.revision, &task.owner, reopening, start).map_err(|e| e.to_string());
+            let claim = || self.assistant_tasks.claim_attempt(&task.id, task.revision, &task.owner, reopening, selected, start).map_err(|e| e.to_string());
             if !reopening { return claim(); }
             self.holding_monitors(|monitors| {
                 crate::assistant_service::require_assigned(monitors, task)?;
@@ -573,12 +808,15 @@ impl crate::host::Host {
             })
         };
         let Some(lineage) = &task.lineage else { return claim() };
-        let profiles = self.delegated_worker_profiles(task)?;
+        let profiles = self.delegated_profiles_for_check(task, direct_thread_post)?;
         self.change_personal(|assistants| {
             check_delegated_attempt(self, assistants, lineage, task, &profiles)?;
-            if reopening {
+            if reopening || !teammates.is_empty() {
                 let assistant = assistants.iter().find(|a| a.id == lineage.assistant.assistant_id && a.host_id == lineage.assistant.host_id).ok_or("The owning assistant is unavailable.")?;
                 self.check_delegated_task(assistant, lineage, true)?;
+                for profile in &teammates {
+                    if let Some(reason) = crate::personal_worker::endpoint_refusal(assistant, profile) { return Err(reason); }
+                }
             }
             claim()
         })
@@ -685,7 +923,7 @@ impl crate::host::Host {
         })?;
         input.source_event_id=event_id;
         input.expected_revision=self.personal_get(&input.assistant_id)?.revision;
-        let receipt=self.prepare_personal_delegation_scoped(input,None,force_proposal,None,true)?;
+        let receipt=self.prepare_personal_delegation_scoped(input,None,force_proposal,None,true,None)?;
         if !force_proposal && receipt["standingTrust"]==true {self.redispatch_recovered_queued()?;}
         Ok(receipt)
     }
@@ -714,44 +952,124 @@ impl crate::host::Host {
     /// Recovery must use the private source record's captured coordinator
     /// identity, including a crash before the first project child was saved.
     /// `human_confirmed` is set only on a plan the human started themselves.
-    pub(crate) fn prepare_personal_delegation_with_preparation(&self, input: DelegationInput, pending_cost: Option<u64>, owner: TaskOwner, revision: u64, human_confirmed: bool) -> Result<Value, String> {
-        self.prepare_personal_delegation_scoped(input,pending_cost,false,Some((owner,revision)),human_confirmed)
+    pub(crate) fn prepare_personal_delegation_with_preparation(&self, input: DelegationInput, pending_cost: Option<u64>, owner: TaskOwner, revision: u64, human_confirmed: bool, confirmation_event: Option<&str>) -> Result<Value, String> {
+        self.prepare_personal_delegation_scoped(input,pending_cost,false,Some((owner,revision)),human_confirmed,confirmation_event)
     }
 
     fn prepare_personal_delegation_internal(&self, input: DelegationInput, returned_reply_cost: Option<u64>, force_proposal: bool, preparation: Option<(TaskOwner,u64)>) -> Result<Value, String> {
-        self.prepare_personal_delegation_scoped(input,returned_reply_cost,force_proposal,preparation,false)
+        self.prepare_personal_delegation_scoped(input,returned_reply_cost,force_proposal,preparation,false,None)
     }
 
-    fn prepare_personal_delegation_scoped(&self, mut input: DelegationInput, returned_reply_cost: Option<u64>, force_proposal: bool, preparation: Option<(TaskOwner,u64)>, explicit_ui: bool) -> Result<Value, String> {
+    #[allow(clippy::too_many_arguments)]
+    fn verify_existing_handoff_receipt(
+        &self,
+        assistant: &PersonalAssistant,
+        saved: &HandoffPreparation,
+        task: &crate::assistant_tasks::AssistantTask,
+        lineage: &AssistantLineage,
+        input: &DelegationInput,
+        preparation: Option<&(TaskOwner, u64)>,
+        force_proposal: bool,
+        expected_gate: Option<&crate::assistant_tasks::AnnouncementGate>,
+    ) -> Result<(), String> {
+        if saved.lineage.as_ref() != Some(lineage)
+            || saved.brief != input.brief
+            || saved.destination != input.destination
+            || saved.mode != input.mode
+            || saved.review_criteria != input.review_criteria
+        {
+            return Err("Delegation ID already belongs to a different proposal.".into());
+        }
+        if preparation
+            .is_some_and(|(owner, revision)| owner != &saved.owner || *revision != saved.revision)
+        {
+            return Err(
+                "Delegation retry cannot replace its captured preparation owner or revision."
+                    .into(),
+            );
+        }
+        if force_proposal
+            && task
+                .result_data
+                .as_ref()
+                .is_some_and(|data| data["standingTrust"] == true)
+        {
+            return Err("This delegation ID already belongs to executable standing-authority work. Use a new proposal ID.".into());
+        }
+        if let Some(expected) = expected_gate {
+            if task.announcement_gate.as_ref().is_none_or(|existing| {
+                existing.announcement_id != expected.announcement_id
+                    || existing.assistant_id != expected.assistant_id
+                    || existing.source_event_id != expected.source_event_id
+            }) {
+                return Err("Announcement source does not match the saved task.".into());
+            }
+        }
+        // Unannounced recovery must still honor current assistant/project access
+        // rules before any caller can publish or release the gate.
+        if preparation.is_some()
+            && task
+                .announcement_gate
+                .as_ref()
+                .is_some_and(|gate| gate.released_at_ms.is_none())
+        {
+            if assistant.archived_at.is_some() {
+                return Err("This assistant is archived. Restore it before proposing work.".into());
+            }
+            if assistant.workspace_config_version.is_some()
+                && assistant
+                    .profile
+                    .as_ref()
+                    .is_some_and(|p| p.access == apex_core::Access::Read)
+                && input.mode != TaskMode::ReadOnly
+            {
+                return Err("This assistant's saved Project tools access is read-only.".into());
+            }
+            let binding = assistant
+                .projects
+                .iter()
+                .find(|b| b.project == input.project)
+                .ok_or("That project is not connected to this assistant.")?;
+            if binding.tools == ProjectTools::Off {
+                return Err(
+                    "Project tools are off for this assistant, so it cannot propose work there."
+                        .into(),
+                );
+            }
+            if self
+                .validate_project_binding(assistant, binding.clone())?
+                .project
+                != input.project
+            {
+                return Err("Project path is no longer canonical.".into());
+            }
+            crate::alfred::projects::may_work_in(assistant, &input.project)?;
+        }
+        Ok(())
+    }
+
+    fn prepare_personal_delegation_scoped(&self, mut input: DelegationInput, returned_reply_cost: Option<u64>, force_proposal: bool, preparation: Option<(TaskOwner,u64)>, explicit_ui: bool, confirmation_event: Option<&str>) -> Result<Value, String> {
         let assistants = self.store().personal()?.unwrap_or_default().assistants;
         let assistant = assistants
             .iter()
             .find(|assistant| assistant.id == input.assistant_id)
             .ok_or("That assistant is not on this machine.")?;
-        if let Some(PersonalEvent { source: EventSource::Human { text, .. }, .. }) = assistant.events.iter().find(|event|event.id==input.source_event_id) {
+        let event = assistant.events.iter().find(|event| event.id == input.source_event_id);
+        if let Some(PersonalEvent { source: EventSource::Human { text, .. }, .. }) = event {
             input.mode=human_handoff_mode(text,input.mode);
         }
         let binding = assistant.projects.iter().find(|b| b.project == input.project).ok_or("Project is not assigned.")?;
         let checked = self.validate_project_binding(assistant, binding.clone())?;
         if checked.project != input.project { return Err("Project path is no longer canonical.".into()); }
         let reference = AssistantRef {host_id:assistant.host_id.clone(),assistant_id:assistant.id.clone()};
-        if let Some((saved, task)) = self.assistant_tasks.handoff_for_request(&delegation_request_id(&reference, &input.delegation_id)).map_err(|e|e.to_string())? {
-            let lineage = AssistantLineage {assistant:reference.clone(),project:input.project.clone(),source_event_id:input.source_event_id.clone(),delegation_id:input.delegation_id.clone()};
-            if saved.lineage.as_ref() != Some(&lineage) || saved.brief != input.brief || saved.destination != input.destination || saved.mode != input.mode || saved.review_criteria != input.review_criteria {
-                return Err("Delegation ID already belongs to a different proposal.".into());
-            }
-            if preparation.as_ref().is_some_and(|(owner,revision)| owner != &saved.owner || *revision != saved.revision) {
-                return Err("Delegation retry cannot replace its captured preparation owner or revision.".into());
-            }
-            if force_proposal && task.result_data.as_ref().is_some_and(|data|data["standingTrust"]==true) {
-                return Err("This delegation ID already belongs to executable standing-authority work. Use a new proposal ID.".into());
-            }
-            return Ok(json!({"taskId":task.id,"project":lineage.project,"lineage":lineage,"status":task.status,"receiptId":saved.request_id,"standingTrust":task.result_data.as_ref().is_some_and(|data|data["standingTrust"]==true)}));
-        }
-        let event = assistant.events.iter().find(|e| e.id == input.source_event_id).ok_or("That source event is not owned by this assistant.")?;
-        let frozen = event.saved_reply.as_ref().and_then(|reply| reply.delegations.iter().find(|saved| saved.delegation_id == input.delegation_id));
+        let request_id = delegation_request_id(&reference, &input.delegation_id);
+        let frozen = event.and_then(|e| {
+            e.saved_reply
+                .as_ref()
+                .and_then(|reply| reply.delegations.iter().find(|saved| saved.delegation_id == input.delegation_id))
+        });
         if let Some(saved) = frozen {
-            if saved.request_id != delegation_request_id(&reference, &input.delegation_id)
+            if saved.request_id != request_id
                 || saved.project != input.project || saved.brief != input.brief || saved.destination != input.destination
                 || saved.mode != input.mode || saved.review_criteria != input.review_criteria
                 || preparation.as_ref().is_some_and(|(owner,revision)| owner != &saved.owner || *revision != saved.revision) {
@@ -761,6 +1079,28 @@ impl crate::host::Host {
             return Err("The frozen delegation preparation is unavailable.".into());
         }
         let force_proposal = force_proposal || frozen.is_some_and(|saved| !saved.standing_allowed);
+        let gate = frozen.map(|saved| crate::assistant_tasks::AnnouncementGate {
+            announcement_id: saved.announcement_id.clone(),
+            assistant_id: assistant.id.clone(),
+            source_event_id: input.source_event_id.clone(),
+            message_id: None,
+            released_at_ms: None,
+        });
+        if let Some((saved, task)) = self.assistant_tasks.handoff_for_request(&request_id).map_err(|e|e.to_string())? {
+            let lineage = AssistantLineage {assistant:reference.clone(),project:input.project.clone(),source_event_id:input.source_event_id.clone(),delegation_id:input.delegation_id.clone()};
+            self.verify_existing_handoff_receipt(
+                assistant,
+                &saved,
+                &task,
+                &lineage,
+                &input,
+                preparation.as_ref(),
+                force_proposal,
+                gate.as_ref(),
+            )?;
+            return Ok(json!({"taskId":task.id,"project":lineage.project,"lineage":lineage,"status":task.status,"receiptId":saved.request_id,"standingTrust":task.result_data.as_ref().is_some_and(|data|data["standingTrust"]==true)}));
+        }
+        let event = event.ok_or("That source event is not owned by this assistant.")?;
         // Validate the original human authorization before connecting anything.
         // A frozen new coordinator reserves its identity in the private source
         // record; no project metadata exists before that durable save.
@@ -784,10 +1124,6 @@ impl crate::host::Host {
         let (owner,revision) = frozen.map(|saved|(saved.owner.clone(),saved.revision)).unwrap_or((live_owner.clone(),monitor.revision));
         if owner != live_owner { return Err("The saved project coordinator was replaced. Reconfirm the handoff.".into()); }
         let mut plan = plan_delegation_internal(assistant, &input, event, owner, revision, explicit_ui)?;
-        let gate = frozen.map(|saved| crate::assistant_tasks::AnnouncementGate {
-            announcement_id:saved.announcement_id.clone(), assistant_id:assistant.id.clone(),
-            source_event_id:event.id.clone(), message_id:None, released_at_ms:None,
-        });
         let profiles = self.selected_handoff_profiles(&input.destination, &plan.owner)?;
         let mut contexts = Vec::new();
         for profile in profiles.iter().take(1) {
@@ -808,15 +1144,41 @@ impl crate::host::Host {
         let response = self.change_personal(|assistants| {
             let current = assistants.iter().find(|a| a.id == input.assistant_id && a.host_id == reference.host_id).ok_or("Assistant is unavailable.")?;
             let source = current.events.iter().find(|e| e.id == input.source_event_id).ok_or("Source event is no longer available.")?;
+            // A concurrent delegation or restart recovery may have saved this
+            // receipt (and even published and bumped `assistant.revision`)
+            // while context loaded with a different `readAt` timestamp in
+            // `delegationContext`. Recheck under the shared admission lock
+            // before enforcing `expected_revision`.
+            if let Some((saved, task)) = self
+                .assistant_tasks
+                .handoff_for_request(&plan.preparation.request_id)
+                .map_err(|e| e.to_string())?
+            {
+                self.verify_existing_handoff_receipt(
+                    current,
+                    &saved,
+                    &task,
+                    &plan.lineage,
+                    &input,
+                    preparation.as_ref(),
+                    force_proposal,
+                    gate.as_ref(),
+                )?;
+                return Ok(json!({ "task": task }));
+            }
             // Hold the personal pause/configuration lock through proposal save.
             plan_delegation_internal(current, &input, source, plan.owner.clone(), plan.preparation.revision, explicit_ui)?;
-            // A concurrent normal delegation may have saved this receipt while context loaded.
-            // Recheck while holding the shared admission lock before proposal-only preparation.
-            if force_proposal && self.assistant_tasks.handoff_for_request(&plan.preparation.request_id).map_err(|e|e.to_string())?.is_some_and(|(_, task)|task.result_data.as_ref().is_some_and(|data|data["standingTrust"]==true)) {
-                return Err("This delegation ID already belongs to executable standing-authority work. Use a new proposal ID.".into());
-            }
-            let returned_event=returned_reply_cost.map(|_|input.source_event_id.as_str());
-            let mut authority=if force_proposal {None} else {standing_authority(current,&input.project,&profiles,input.mode,returned_event)?};
+            let returned = input.source_event_id.as_str();
+            let settled: &[&str] = match (returned_reply_cost, confirmation_event) {
+                (Some(0), Some(id)) if explicit_ui
+                    && source.saved_reply.as_ref().is_some_and(|reply| reply.cost.purpose == "handoff")
+                    && current.events.iter().any(|e| e.id == id && e.state == crate::personal::EventState::Processing
+                        && matches!(e.source, EventSource::Human { .. }) && e.saved_reply.is_none()
+                        && !e.computer_started && !e.admin_started) => &[returned, id],
+                (Some(_), _) => &[returned],
+                _ => &[],
+            };
+            let mut authority=if force_proposal {None} else {standing_authority(current,&input.project,&profiles,input.mode,settled)?};
             if let Some(authority)=authority.as_mut() {
                 authority.remaining_budget_micros=authority.remaining_budget_micros.map(|remaining|remaining.saturating_sub(returned_reply_cost.unwrap_or(0)));
             }
@@ -867,10 +1229,34 @@ mod tests {
         for request in ["Delegate a read only task", "Inspect it; do not modify files", "Inspect it; don't edit files", "Inspect it; don’t write files"] {
             assert_eq!(human_handoff_mode(request,TaskMode::Isolated),TaskMode::ReadOnly, "{request}");
         }
-        for request in ["Have Negron reply pong. No file changes.","do it without editing anything","no code changes please"] {
+        for request in [
+            "Have Negron reply pong. No file changes.",
+            "do it without editing anything",
+            "no code changes please",
+            "No tools or file changes.",
+            "just a review, no edits",
+            "Have Methos review the avatar without making any file changes or edits in the Methos thread.",
+            "Have Methos review the avatar with no repo changes in the Methos thread.",
+            "Review this without touching any files.",
+            "Look it over without running commands or tools.",
+            "Inspect the icon, don't touch any files and don't change anything.",
+            "Check this — zero edits, zero tools.",
+        ] {
             assert_eq!(human_handoff_mode(request,TaskMode::Isolated),TaskMode::ReadOnly, "{request}");
         }
-        assert_eq!(human_handoff_mode("Fix the login flow",TaskMode::Isolated),TaskMode::Isolated);
+        for request in [
+            "Fix the login flow",
+            "Don't change the project, just fix the avatar.",
+            "Yes, but don't change the title or worker.",
+            "Without changing the title, edit the avatar.",
+            "Don't touch the Methos thread, edit it in Cedar Work.",
+            "Fix why it doesn't write to disk.",
+            "Don't forget to edit the README.",
+            "No, edit the avatar instead.",
+            "No changes to the title, go ahead and edit the file.",
+        ] {
+            assert_eq!(human_handoff_mode(request,TaskMode::Isolated),TaskMode::Isolated, "{request}");
+        }
     }
 
     #[test]

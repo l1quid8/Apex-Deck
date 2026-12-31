@@ -29,14 +29,16 @@ const writes = new Set([
   "usagePlanReset", "autoResetsSet", "autoResetsSeen", "financeKeysSave", "financeKeysRemove", "financeLinkBegin", "financeLinkComplete", "financeLinkExchange", "financeSync", "financeItemUnlink",
 ]);
 const rawWrites = new Set([...writes].map(key => key.replace(/[A-Z]/g, letter => "_" + letter.toLowerCase())));
+rawWrites.add("deck_viewer_phone");
 for (const command of ["settings_code_mode_set", "settings_reply_suggestions_set", "settings_telemetry_layer_set", "settings_agents_open_pull_requests_set", "settings_auto_compact_set", "settings_agent_copies_set", "settings_skills_set", "skill_save", "skill_delete", "skill_export", "skill_draft", "skill_test", "room_dismiss_agent_copy", "room_reply_decision_dismiss", "room_thread_git_action", "project_triage_review", "project_triage_feedback", "project_triage_dispatch_review", "project_triage_merge", "project_triage_ready", "print_grant_create", "print_grant_revoke"]) rawWrites.add(command);
 for (const command of ["monitor_assign", "monitor_connect", "monitor_watch_save", "monitor_watch_stop", "monitor_message", "monitor_react", "monitor_pause", "monitor_check_now", "monitor_resolve",
   "chat_create", "sub_thread_create", "chat_update_meta", "chat_add_participant", "chat_update_participant", "chat_remove_participant",
   "chat_import", "chat_message_claim", "chat_merge_history", "chat_promote", "chat_promote_abandon",
-  "personal_handoff_select", "personal_handoff_control", "personal_create", "personal_conversation_new", "personal_send", "personal_send_checked", "personal_ship", "personal_admin_trust_set", "personal_admin_execute", "personal_admin_undo", "personal_react", "personal_decide_always", "personal_decide", "personal_cancel", "personal_task_lifecycle", "project_task_lifecycle", "personal_todo", "personal_archive", "personal_reply_cancel", "personal_pause", "personal_schedule_cancel", "personal_watch_set", "personal_proposal_decide",
+  "personal_project_request", "personal_project_bridge",
+  "personal_handoff_select", "personal_handoff_control", "personal_create", "personal_conversation_new", "personal_send", "personal_send_checked", "personal_chat_reply_checked", "personal_decide_checked", "personal_cancel_checked", "personal_transfer", "personal_ship", "personal_admin_trust_set", "personal_admin_execute", "personal_admin_undo", "personal_react", "personal_decide_always", "personal_decide", "personal_cancel", "personal_task_lifecycle", "project_task_lifecycle", "personal_todo", "personal_archive", "personal_reply_cancel", "personal_pause", "personal_schedule_cancel", "personal_watch_set", "personal_proposal_decide",
   "personal_configure", "personal_workspace_configure", "personal_project_delegate", "personal_avatar_generate", "personal_avatar_cancel", "personal_permission_set", "personal_rule_add", "personal_rule_remove", "personal_memory_add", "personal_memory_correct",
   "personal_memory_forget", "personal_notices_seen", "personal_push_register", "personal_machine_link", "personal_machine_unlink",
-  "personal_machine_claim", "personal_machine_result", "personal_machine_allow", "personal_execute_local",
+  "personal_machine_claim", "personal_machine_result", "personal_machine_allow", "personal_machine_copy", "personal_machine_service", "personal_execute_local",
   "project_memory_save", "project_memory_forget", "project_memory_stage", "project_memory_promote",
   "personal_browser_session", "personal_browser_take_over", "personal_browser_input",
   "browser_tab_open", "browser_tab_close", "browser_tab_control", "browser_tab_share", "browser_tab_input", "browser_tab_resize", "browser_tab_upload", "browser_tab_stop"]) rawWrites.add(command);

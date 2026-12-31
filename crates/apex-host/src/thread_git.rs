@@ -121,7 +121,16 @@ pub struct ReceiptCommit {
     pub branch: String,
 }
 
-/// Why the Mac's main folder wasn't fast-forwarded after a merge.
+/// What notes call the computer this host runs on: "your Mac", "your PC".
+pub(crate) const COMPUTER: &str = if cfg!(target_os = "macos") {
+    "Mac"
+} else if cfg!(windows) {
+    "PC"
+} else {
+    "computer"
+};
+
+/// Why this computer's main folder wasn't fast-forwarded after a merge.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Deferral {
     /// Local changes (or untracked files) there that the merge also touches.
@@ -131,7 +140,7 @@ pub enum Deferral {
 impl std::fmt::Display for Deferral {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Deferral::Files(files) => write!(f, "these files on your Mac have changes the merge also touches: {}", files.join(", ")),
+            Deferral::Files(files) => write!(f, "these files on your {COMPUTER} have changes the merge also touches: {}", files.join(", ")),
             Deferral::Reason(why) => write!(f, "{}", why.trim_end().trim_end_matches('.')),
         }
     }

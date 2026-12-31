@@ -30,11 +30,12 @@ pub fn command_needs(command: &Command) -> Need {
         MonitorList {} | MonitorGet { .. } => Need::Paired,
         AssistantTasksList { .. } => Need::Paired,
         ProjectMemoryList { .. } | ProjectMemorySave { .. } | ProjectMemoryForget { .. } | ProjectMemoryStage { .. } | ProjectMemoryPromote { .. }
-        | PersonalAvatarOptions { .. } | PersonalAvatarGenerate { .. } | PersonalAvatarStatus { .. } | PersonalAvatarCancel { .. } | PersonalAvatarAsset { .. } | PersonalList {} | PersonalGet { .. } | PersonalWorkerHealth { .. } | PersonalCreate { .. } | PersonalSend { .. } | PersonalSendChecked { .. } | PersonalReact { .. } | PersonalApprovalOptions { .. } | PersonalDecideAlways { .. } | PersonalDecide { .. } | PersonalCancel { .. } | PersonalTaskLifecycle { .. } | PersonalTodo { .. } | PersonalArchive { .. } | PersonalReplyCancel { .. } | PersonalPause { .. } | PersonalConversationNew { .. }
+        | PersonalAvatarOptions { .. } | PersonalAvatarGenerate { .. } | PersonalAvatarStatus { .. } | PersonalAvatarCancel { .. } | PersonalAvatarAsset { .. } | PersonalList {} | PersonalChatReplyChecked { .. } | PersonalDecideChecked { .. } | PersonalCancelChecked { .. } | PersonalTransfer { .. } | PersonalGet { .. } | PersonalWorkerHealth { .. } | PersonalCreate { .. } | PersonalSend { .. } | PersonalSendChecked { .. } | PersonalReact { .. } | PersonalApprovalOptions { .. } | PersonalDecideAlways { .. } | PersonalDecide { .. } | PersonalCancel { .. } | PersonalTaskLifecycle { .. } | PersonalTodo { .. } | PersonalArchive { .. } | PersonalReplyCancel { .. } | PersonalPause { .. } | PersonalConversationNew { .. }
         | PersonalHandoffOptions { .. } | PersonalHandoffQuestion { .. } | PersonalHandoffSelect { .. } | PersonalHandoffControl { .. } | PersonalProjectDelegate { .. } | PersonalProjectDelegateUi { .. } | PersonalProjectProposeUi { .. } | PersonalScheduleCancel { .. } | PersonalWorkspaceConfigure { .. } | PersonalConfigure { .. } | PersonalPermissionSet { .. } | PersonalRuleAdd { .. } | PersonalRuleRemove { .. }
         | PersonalMemoryAdd { .. } | PersonalMemoryCorrect { .. } | PersonalMemoryForget { .. } | PersonalNoticesSeen { .. }
         | PersonalPushInfo { .. } | PersonalPushRegister { .. } | PersonalSendblueStatus { .. } | PersonalSendblueConfigure { .. } | PersonalSendblueTest { .. } | PersonalSendblueDisconnect { .. }
-        | PersonalMachineLink { .. } | PersonalMachineUnlink { .. } | PersonalMachineClaim { .. }
+        | PersonalMachineCopy { .. } | PersonalMachineService { .. } | PersonalMachineLink { .. } | PersonalMachineUnlink { .. } | PersonalMachineClaim { .. }
+        | PersonalProjectBridge { .. } | PersonalProjectRequest { .. }
         | PersonalMachineResult { .. } | PersonalMachineAllow { .. } | PersonalMachineAllowed {} | PersonalExecuteLocal { .. }
         | PersonalConnectors {} | PersonalBrowserSession {} | PersonalBrowserView { .. } | PersonalBrowserTakeOver { .. } | PersonalBrowserInput { .. }
         | BrowserTabs { .. } | BrowserTabOpen { .. } | BrowserTabClose { .. } | BrowserTabControl { .. } | BrowserTabShare { .. } | BrowserTabFrame { .. }
@@ -159,6 +160,8 @@ pub fn command_needs(command: &Command) -> Need {
         LibraryList {} | LibraryRemove { .. } | LibraryRename { .. } => Need::Paired,
         // Search reads every thread; a paired device has full access.
         SearchOpen {} | Search { .. } | SearchCancel { .. } => Need::Paired,
+        AlfredSelection { .. } | DeckViewerOffer { .. } | DeckViewerDesktop { .. } => Need::Never,
+        DeckViewerPhone { .. } => Need::Paired,
         ArtifactExport { .. } => Need::Paired,
         ExportThread { .. } => Need::Paired,
 
@@ -350,11 +353,15 @@ pub fn access_effect(command: &Command) -> AccessEffect {
         PersonalReact { .. } => None,
         PersonalApprovalOptions { .. } => None,
         PersonalDecideAlways { .. } => Raises,
+        PersonalChatReplyChecked { .. } => None,
+        PersonalDecideChecked { .. } => None,
         PersonalDecide { .. } => None,
+        PersonalTransfer { .. } => Raises,
         PersonalArchive { .. } => None,
         PersonalTaskLifecycle { .. } => None,
         PersonalTodo { .. } => None,
         PersonalReplyCancel { .. } => None,
+        PersonalCancelChecked { .. } => None,
         PersonalCancel { .. } => None,
         PersonalPause { .. } => None,
         PersonalConversationNew { .. } => None,
@@ -390,6 +397,8 @@ pub fn access_effect(command: &Command) -> AccessEffect {
         PersonalSendblueConfigure { .. } => None,
         PersonalSendblueTest { .. } => None,
         PersonalSendblueDisconnect { .. } => None,
+        PersonalMachineService { .. } | PersonalMachineCopy { .. } => Raises,
+        PersonalProjectBridge { .. } | PersonalProjectRequest { .. } => Raises,
         PersonalMachineLink { .. } => None,
         PersonalMachineUnlink { .. } => None,
         PersonalMachineClaim { .. } => None,
@@ -555,6 +564,8 @@ pub fn access_effect(command: &Command) -> AccessEffect {
         FileFind { .. } => None,
         FileSearch { .. } => None,
         SearchOpen { .. } => None,
+        AlfredSelection { .. } | DeckViewerOffer { .. } => Raises,
+        DeckViewerDesktop { .. } | DeckViewerPhone { .. } => None,
         Search { .. } => None,
         SearchCancel { .. } => None,
         FileCreate { .. } => None,
@@ -648,11 +659,15 @@ pub(crate) mod tests {
             ("personal_react", true, json!({ "assistantId": "asst-1", "messageId": "m1", "emoji": "👍", "enabled": true })),
             ("personal_approval_options", true, json!({"assistantId":"a","decisionId":"pd-1","paramsHash":"hash"})),
             ("personal_decide_always", true, json!({"assistantId":"a","requestId":"r","decisionId":"pd-1","paramsHash":"hash","expectedRevision":0,"capability":"threadDelete","scope":{"kind":"allProjects"}})),
+            ("personal_chat_reply_checked", true, json!({"expectedHostId":"h","assistantId":"asst-1","requestId":"r5","text":"what needs approval?","expectedAfterEvent":3,"expectedAfterMessage":5,"target":{"kind":"review"}})),
+            ("personal_decide_checked", true, json!({"expectedHostId":"h","assistantId":"asst-1","requestId":"r2","subject":{"kind":"task","taskId":"pt-1"},"expectedOpenedAt":1,"decisionId":"pd-1","paramsHash":"sha256:x","approve":true})),
+            ("personal_cancel_checked", true, json!({"expectedHostId":"h","assistantId":"asst-1","requestId":"r3","taskId":"pt-1","expectedFromEvent":"pe-1","expectedUpdatedAt":1})),
             ("personal_decide", true, json!({ "assistantId": "asst-1", "requestId": "r2", "decisionId": "pd-1", "paramsHash": "sha256:x", "approve": true })),
             ("personal_cancel", true, json!({ "assistantId": "asst-1", "requestId": "r3", "taskId": "pt-1" })),
             ("personal_todo", true, json!({"assistantId":"a","expectedRevision":1,"action":"add","text":"To do"})),
             ("project_task_lifecycle", true, json!({"taskId":"t","revision":1,"owner":{"workspaceId":"w","cwd":"/p","hostId":"local","conversationId":"c"},"action":"purge"})),
             ("personal_task_lifecycle", true, json!({ "assistantId": "asst-1", "expectedRevision": 1, "action": "delete", "task": { "source": "personal", "taskId": "pt-1" } })),
+            ("personal_transfer", true, json!({"request":{"step":"inspect"}})),
             ("personal_archive", true, json!({ "assistantId": "asst-1", "expectedRevision": 1, "archived": true })),
             ("personal_reply_cancel", true, json!({ "assistantId": "asst-1", "requestId": "r5", "eventId": "ev-1" })),
             ("personal_pause", true, json!({ "assistantId": "asst-1", "requestId": "r4", "paused": true })),
@@ -669,6 +684,8 @@ pub(crate) mod tests {
             ("personal_rule_add", true, json!({ "assistantId": "asst-1", "text": "ask", "class": "write", "mode": "ask" })),
             ("personal_memory_forget", true, json!({ "assistantId": "asst-1", "factId": "f-1" })),
             ("personal_machine_claim", true, json!({ "assistantId": "asst-1", "hostId": "mac" })),
+            ("personal_machine_service", true, json!({ "assistantId": "asst-1", "hostId": "mac", "grantId": "paired-folder-id", "request": {"kind":"poll","availability":"ready"} })),
+            ("personal_machine_copy", true, json!({ "assistantId": "asst-1", "expectedHostId": "server", "expectedRevision": 7, "taskId": "pt-1", "machineId": "mac", "paramsHash":"hash", "text":"Invoice" })),
             ("personal_execute_local", true, json!({ "assistantId": "asst-1", "assistantHostId": "vps", "operation": { "tool": "host.command", "host": "mac", "cwd": "/x", "argv": ["ls"] } })),
             ("personal_browser_input", true, json!({ "session": "s", "input": { "kind": "back" } })),
             ("personal_rule_remove", true, json!({ "assistantId": "asst-1", "ruleId": "pr-1" })),
@@ -682,6 +699,8 @@ pub(crate) mod tests {
             ("project_memory_promote", true, json!({"assistant":{"hostId":"owner","assistantId":"asst-1"},"project":{"hostId":"owner","workspaceId":"w","cwd":"/p"},"taskId":"task-1","attempt":1,"runId":"run-1","expectedTaskRevision":1,"scratchId":"scratch-1","promotionId":"delivery-1"})),
             ("personal_push_info", true, json!({})),
             ("personal_push_register", true, json!({ "assistantId": "asst-1", "token": "ab", "topic": "dev.apexdeck.phone.nightly" })),
+            ("personal_project_bridge", true, json!({"assistantId":"a","expectedHostId":"vps","grantId":"test-project-grant","request":{"kind":"poll"}})),
+            ("personal_project_request", true, json!({"assistantId":"a","expectedHostId":"vps","grantId":"test-project-grant","request":{"kind":"queue","eventId":"pe-1","messageId":"pm-1","mode":"readOnly"}})),
             ("personal_machine_link", true, json!({ "assistantId": "asst-1", "hostId": "mac", "name": "Mac", "folder": "/x" })),
             ("personal_machine_unlink", true, json!({ "assistantId": "asst-1", "hostId": "mac" })),
             ("personal_machine_result", true, json!({ "assistantId": "asst-1", "hostId": "mac", "taskId": "pt-1", "opId": "o" })),
@@ -830,6 +849,10 @@ pub(crate) mod tests {
             ("file_find", true, json!({ "root": "/project", "query": "readme" })),
             ("file_search", true, json!({ "root": "/project", "query": "TODO", "caseSensitive": false, "folder": null })),
             ("search_open", true, json!({})),
+            ("alfred_selection", false, json!({"request":{"kind":"check"}})),
+            ("deck_viewer_offer", false, json!({"id":"offer"})),
+            ("deck_viewer_desktop", false, json!({"request":{"kind":"tick"}})),
+            ("deck_viewer_phone", true, json!({"expectedHostId":"owner","request":{"kind":"ask"}})),
             ("search", true, json!({ "lane": "content", "query": "installer" })),
             ("search_cancel", true, json!({ "lane": "content" })),
             ("file_create", true, json!({ "root": "/project", "parent": "/project", "name": "new.txt", "folder": false })),

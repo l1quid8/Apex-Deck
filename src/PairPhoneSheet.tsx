@@ -3,12 +3,14 @@ import { createPortal } from "react-dom";
 
 import type { Backend } from "./backend";
 import type { PairedDevice } from "./pairedDevices";
+import { PairingArt } from "./PairingArt";
 import {
   RENEW_FOR_MS, canApprove, copyLink, ensureRemoteAccess, pairingApi, pairingSession, qrSvgPath, revokedWarning,
   spacedCode, timerText, type PairState,
 } from "./pairing";
 import { deckClipboard } from "./copyText";
 import { LOCAL_HOST_REFERENCE } from "./hostFacts.ts";
+import { isWindows } from "./paths.ts";
 
 // Phones → Pair phone: a big QR the phone scans, and a Copy link button.
 // The link text itself is never shown, so nobody copies a cut-off one. Codes
@@ -78,6 +80,7 @@ export function PairPhoneSheet({ backend, onClose, onPaired }: { backend: Backen
   const invite = state.kind === "waiting" || state.kind === "claimed" || state.kind === "approving" ? state.invite : null;
   const qr = useMemo(() => (invite ? qrSvgPath(invite.link) : null), [invite?.link]);
   const claim = state.kind === "claimed" || state.kind === "approving" ? state.claim : null;
+  const artPhase = state.kind === "approving" || state.kind === "paired" ? state.kind : "pair";
   const showCode = !claim && state.kind !== "paired" && state.kind !== "ended";
 
   const copy = async () => {
@@ -95,7 +98,8 @@ export function PairPhoneSheet({ backend, onClose, onPaired }: { backend: Backen
   return createPortal(
     <div className="confirm-backdrop">
       <div className="confirm pair-sheet" role="dialog" aria-modal="true" aria-labelledby="pair-title">
-        <strong id="pair-title">Pair a phone</strong>
+        {(claim || state.kind === "paired") && <PairingArt machine={isWindows ? "pc" : "mac"} phase={artPhase} caption={claim ? "Device check" : "Connect"} />}
+        {!claim && state.kind !== "paired" && <strong id="pair-title">Pair a phone</strong>}
 
         {turningOn && <p className="pair-note" role="status">Turning on phone connections…</p>}
         {turnedOn && showCode && <p className="pair-note" role="status">Turned on phone connections so your phone can reach {LOCAL_HOST_REFERENCE}. Nothing was restarted.</p>}
@@ -113,16 +117,15 @@ export function PairPhoneSheet({ backend, onClose, onPaired }: { backend: Backen
         </>}
 
         {claim && <div className="pair-claim">
-          <span className="pair-claim-phone"><strong>{claim.label}</strong> wants to pair</span>
-          <span className="pair-claim-code mono" aria-label={`Pairing code ${claim.code.split("").join(" ")}`}>{spacedCode(claim.code)}</span>
+          <strong id="pair-title" className="pair-claim-phone"><bdi>{claim.label}</bdi> wants to pair</strong>
           <p className="muted">Approve if your phone shows the same code.</p>
-          <p className="muted">Let {claim.label} use {LOCAL_HOST_REFERENCE}?</p>
+          <span className="pair-claim-code mono" aria-label={`Pairing code ${claim.code.split("").join(" ")}`}>{spacedCode(claim.code)}</span>
+          <p className="muted">Let <bdi>{claim.label}</bdi> use {LOCAL_HOST_REFERENCE}?</p>
         </div>}
         {claim && revokedWarning(claim.previously_revoked_at) && <p className="pair-note warn" role="alert">{revokedWarning(claim.previously_revoked_at)}</p>}
 
         {state.kind === "paired" && <div className="pair-claim">
-          <span className="pair-done" aria-hidden="true">✓</span>
-          <span className="pair-claim-phone"><strong>{state.device.label}</strong> is paired</span>
+          <strong id="pair-title" className="pair-claim-phone"><bdi>{state.device.label}</bdi> is paired</strong>
           <p className="muted">Manage it any time in Settings → Machines → Phones.</p>
         </div>}
 

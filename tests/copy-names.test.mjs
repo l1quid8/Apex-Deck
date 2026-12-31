@@ -1,22 +1,41 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { agentLabel, copyPolicy, nextCopyNumber, copiesUnderOriginals, requestedCopyOriginal } from "../src/copyNames.ts";
+import { agentLabel, changeRoster, threadNames, copyPolicy, nextCopyNumber, copiesUnderOriginals, requestedCopyOriginal } from "../src/copyNames.ts";
 
 const people = [{ id: "agent-27620d68-aaaa", display_name: "Negron" }, { id: "forge", display_name: "Forge" }];
 
-test("a copy that left is labelled from its original", () => {
-  assert.equal(agentLabel("agent-27620d68-aaaa-copy2-e44643", people), "Negron 2");
-  assert.equal(agentLabel("agent-27620d68-aaaa-copy12-0a1b2c", people), "Negron 12");
+test("a departed copy keeps its own name, never a guess from its original", () => {
+  const id = "agent-00000000-0000-4000-8000-000000000001-copy2-37dc17";
+  const original = [{ id: id.split("-copy")[0], display_name: "Legacy" }];
+  assert.equal(agentLabel(id, original, [{ id, display_name: "Nova" }]), "Nova");
+  assert.equal(agentLabel(id, original), "Former agent");
+  assert.equal(agentLabel(id, []), "Former agent");
+  assert.equal(agentLabel(id, [{ id, display_name: id }]), "Former agent");
+  assert.equal(agentLabel(id, [], [{ id, display_name: "  " }]), "Former agent");
 });
 test("a name in the roster wins", () => {
   const withCopy = [...people, { id: "forge-copy2-abcdef", display_name: "Forge Two" }];
   assert.equal(agentLabel("forge-copy2-abcdef", withCopy), "Forge Two");
 });
-test("anything else falls back to the id", () => {
-  assert.equal(agentLabel("ghost", people), "ghost");
-  assert.equal(agentLabel("forge-copy1-abcdef", people), "forge-copy1-abcdef");
-  assert.equal(agentLabel("forge-copy2-ABCDEF", people), "forge-copy2-ABCDEF");
-  assert.equal(agentLabel("nobody-copy2-abcdef", people), "nobody-copy2-abcdef");
+test("legacy ids and malformed copies are never displayed as names", () => {
+  for (const id of ["ghost", "forge-copy1-abcdef", "forge-copy2-ABCDEF", "nobody-copy2-abcdef"]) {
+    assert.equal(agentLabel(id, people), "Former agent");
+  }
+  assert.equal(agentLabel("deck", []), "Deck");
+});
+
+test("rename, removal, duplicate removal and rejoin only update the matching identity", () => {
+  const copy = { id: "forge-copy2-abcdef", display_name: "Forge 2", persona: "private" };
+  let room = { participants: [copy], formerParticipants: [{ id: "forge", display_name: "Ada" }] };
+  room = changeRoster(room, [{ ...copy, display_name: "Nova" }]);
+  room = changeRoster(changeRoster(room, []), []);
+  assert.deepEqual(room.formerParticipants, [{ id: "forge", display_name: "Ada" }, { id: copy.id, display_name: "Nova" }]);
+  room = changeRoster(room, [{ ...copy, id: "forge-copy2-111111" }]);
+  assert.equal(threadNames(room).get(copy.id), "Nova");
+  assert.deepEqual(room.participants.map(p => p.id), ["forge-copy2-111111"]);
+  room = changeRoster(room, [...room.participants, { ...copy, display_name: "Atlas" }]);
+  assert.equal(threadNames(room).get(copy.id), "Atlas");
+  assert.ok(!room.formerParticipants.some(p => p.id === copy.id));
 });
 
 const crew = [

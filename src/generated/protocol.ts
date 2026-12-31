@@ -6,7 +6,7 @@
 export const PROTOCOL = 1 as const;
 
 /** What a daemon may list in its welcome; clients gate features on these. */
-export const CAPABILITIES = ["monitor", "monitor_profile_update", "monitor_watch_v1", "assistant_delegation", "plan_run_v1", "assistant_isolation", "assistant_workspace_v3", "assistant_workspace_v4", "assistant_task_lifecycle_v1", "assistant_task_purge_v1", "assistant_archive_v1", "assistant_task_revise_startup_v1", "assistant_voice_v1", "assistant_live_context_v1", "design_context_v1", "design_files_v1", "assistant_permissions_v1", "alfred_home_v1", "alfred_delivery_v1", "alfred_worker_health_v1", "assistant_approval_grants_v1", "room_trash_v1", "sub_threads_v1", "sub_threads_anchor_v1", "project_lifecycle_v1", "assistant_provider_conversations_v1", "assistant_all_providers_v1", "assistant_project_folder_grant_v1", "assistant_avatar_generation_v1", "assistant_project_memory_v1", "assistant_legacy_import_v1", "personal_assistant", "assistant_conversation_handoff_v1", "voice_turn_correlation_v1", "model_metrics_v1", "chat_rooms", "work_profile_ids_v1", "chat_delivery_v1", "participant_holds_v1", "room_runner_v1", "attachment_chunks_v1", "search_v1", "reply_suggestions_v1", "telemetry_layer_v1", "git_settings_v1", "auto_compact_v1", "assistant_ship_v1", "tool_inventory_v1", "usage_v1", "auto_resets_v1", "finance_v1", "skills_v1", "push_gateway_v1", "provider_connections_v1", "voice_server_v1", "maintenance_v1", "phone_thread_git_v1"] as const;
+export const CAPABILITIES = ["monitor", "monitor_profile_update", "monitor_watch_v1", "assistant_delegation", "plan_run_v1", "assistant_isolation", "assistant_workspace_v3", "assistant_workspace_v4", "assistant_task_lifecycle_v1", "assistant_task_purge_v1", "assistant_archive_v1", "assistant_task_revise_startup_v1", "assistant_voice_v1", "assistant_live_context_v1", "design_context_v1", "design_files_v1", "assistant_permissions_v1", "alfred_home_v1", "alfred_delivery_v1", "alfred_reply_stop_v1", "alfred_worker_health_v1", "assistant_approval_grants_v1", "room_trash_v1", "sub_threads_v1", "sub_threads_anchor_v1", "project_lifecycle_v1", "assistant_provider_conversations_v1", "assistant_all_providers_v1", "assistant_project_folder_grant_v1", "assistant_avatar_generation_v1", "assistant_project_memory_v1", "assistant_legacy_import_v1", "personal_assistant", "assistant_conversation_handoff_v1", "voice_turn_correlation_v1", "model_metrics_v1", "chat_rooms", "work_profile_ids_v1", "chat_delivery_v1", "participant_holds_v1", "room_runner_v1", "attachment_chunks_v1", "search_v1", "reply_suggestions_v1", "telemetry_layer_v1", "git_settings_v1", "auto_compact_v1", "assistant_ship_v1", "tool_inventory_v1", "usage_v1", "auto_resets_v1", "finance_v1", "skills_v1", "alfred_machine_v2", "alfred_selection_v1", "alfred_task_controls_v1", "alfred_chat_work_v1", "alfred_remote_projects_v1", "alfred_worker_threads_v1", "push_gateway_v1", "provider_connections_v1", "voice_server_v1", "maintenance_v1", "phone_thread_git_v1", "alfred_owner_transfer_v1", "alfred_return_preview_v1", "alfred_paired_setup_v1", "deck_viewer_v1"] as const;
 export type Capability = (typeof CAPABILITIES)[number];
 
 /** What a participant is allowed to do to the workspace it runs in. */
@@ -91,6 +91,161 @@ export type AlfredPolicyPatch = {
   urgentThroughQuiet?: boolean | null;
 };
 
+export type AlfredScheduleBinding = {
+  attempt: string;
+  destinationId: string;
+  replacementVersion: string;
+  sourceId: string;
+  sourceVersion: string;
+};
+
+export type AlfredScheduleReview = {
+  dailyAt?: string | null;
+  everyMs?: number | null;
+  runs: number;
+  sourceId: string;
+  timezone: string;
+  version: string;
+};
+
+export type AlfredSelectionRequest = {
+  kind: "check";
+} | {
+  kind: "review";
+  scope: AlfredSelectionScope;
+};
+
+export type AlfredSelectionScope = {
+  actionId: string;
+  assistantId: string;
+  assistantName: string;
+  attemptId: string;
+  grantId: string;
+  hostEndpointId: string;
+  hostId: string;
+  leaseMs: number;
+  ownerId: string;
+  ownerName: string;
+  taskId: string;
+};
+
+export type AlfredTransferApproval = {
+  attempt: string;
+  digest: string;
+  phase: AlfredTransferPhase;
+  revision: number;
+  route: AlfredTransferRoute;
+};
+
+export type AlfredTransferAsset = {
+  bytes: number;
+  image: boolean;
+  line: number;
+  messageId: string;
+  name: string;
+  sha256: string;
+};
+
+export type AlfredTransferPhase = "ready" | "offered" | "staged" | "frozen" | "active" | "released" | "restored" | "discarded";
+
+export type AlfredTransferProof = {
+  body: string;
+  count: number;
+  part?: string | null;
+  signature: string;
+};
+
+export type AlfredTransferRequest = {
+  step: "inspect";
+} | {
+  approval: AlfredTransferApproval;
+  index: number;
+  step: "readPiece";
+} | {
+  approval: AlfredTransferApproval;
+  index: number;
+  proof: AlfredTransferProof;
+  step: "acceptPiece";
+} | {
+  approval: AlfredTransferApproval;
+  step: "clearPieces";
+} | {
+  approval: AlfredTransferApproval;
+  argv: Array<string>;
+  confirmReplacement: boolean;
+  folder: string;
+  schedule: AlfredScheduleReview;
+  step: "reviewSchedule";
+} | {
+  approval: AlfredTransferApproval;
+  confirmCopy: boolean;
+  files?: Array<AlfredTransferAsset>;
+  ready: AlfredTransferProof;
+  step: "offer";
+} | {
+  approval: AlfredTransferApproval;
+  offer: AlfredTransferProof;
+  step: "stage";
+} | {
+  approval: AlfredTransferApproval;
+  step: "discard";
+} | {
+  approval: AlfredTransferApproval;
+  confirmReadOnly: boolean;
+  staged: AlfredTransferProof;
+  step: "freeze";
+} | {
+  approval: AlfredTransferApproval;
+  confirmNewAccess: boolean;
+  confirmProvider: boolean;
+  frozen: AlfredTransferProof;
+  step: "activate";
+} | {
+  approval: AlfredTransferApproval;
+  files: Array<AlfredTransferAsset>;
+  index?: number | null;
+  step: "prepareReturn";
+} | {
+  approval: AlfredTransferApproval;
+  preview: AlfredTransferProof;
+  step: "checkReturn";
+} | {
+  acceptedReturn?: string | null;
+  approval: AlfredTransferApproval;
+  confirmReadOnly: boolean;
+  files?: Array<AlfredTransferAsset>;
+  step: "release";
+} | {
+  approval: AlfredTransferApproval;
+  confirmRestore: boolean;
+  released: AlfredTransferProof;
+  step: "restore";
+};
+
+export type AlfredTransferRole = "source" | "destination";
+
+export type AlfredTransferRoute = {
+  clientEndpointId: string;
+  destinationEndpointId: string;
+  destinationHostId: string;
+  profileAssistantId: string;
+  sourceAssistantId: string;
+  sourceEndpointId: string;
+  sourceHostId: string;
+};
+
+export type AlfredTransferSummary = {
+  completedEffects: number;
+  corrections: number;
+  deletions: number;
+  events: number;
+  memories: number;
+  messages: number;
+  occurrences: number;
+  preferences: number;
+  schedules: number;
+};
+
 /** Something the person chose "Always allow" for. Saved with the thread. */
 export type AllowedRule = {
   allowed_at?: number;
@@ -140,6 +295,8 @@ export type AutoResetResult = {
   provider: AgentTool;
   text: string;
 };
+
+export type Availability = "ready" | "locked" | "asleep" | "stopped";
 
 export type AvatarKind = "pixel" | "image";
 
@@ -266,10 +423,36 @@ export type ChatBotRequest = {
   speed?: Speed | null;
 };
 
+export type ChatDecision = {
+  decisionId: string;
+  expectedOpenedAt: number;
+  paramsHash: string;
+  subject: DecisionSubject;
+};
+
 /** Destination when a chat room is moved to another paired machine. */
 export type ChatMovedTo = {
   host: string;
   room: string;
+};
+
+export type ChatReplyTarget = {
+  decisions: Array<ChatDecision>;
+  kind: "decisions";
+} | {
+  expectedFromEvent: string;
+  expectedUpdatedAt: number;
+  kind: "cancel";
+  taskId: string;
+} | {
+  eventId: string;
+  kind: "handoff";
+} | {
+  draftId: string;
+  expectedRevision: number;
+  kind: "draft";
+} | {
+  kind: "review";
 };
 
 /** The latest provider-reported checklist and the transcript position that produced it. */
@@ -356,6 +539,7 @@ export type Control = {
 export type ControlConfirmation = {
   assistantId: string;
   controlRevision: number;
+  participantId?: string | null;
   questionId: string;
   questionRevision: number;
   runId: string;
@@ -369,6 +553,17 @@ export type Curation = {
   reason: string;
   undone?: number | null;
   when: number;
+};
+
+export type DecisionSubject = {
+  kind: "task";
+  taskId: string;
+} | {
+  dailyAt?: string | null;
+  everyMs?: number | null;
+  kind: "schedule";
+  scheduleId: string;
+  timezone: string;
 };
 
 export type DesignAttachment = {
@@ -387,6 +582,20 @@ export type DesignContext = {
   host: string;
   pageId: string;
   selection?: unknown;
+};
+
+export type DesktopRequest = {
+  kind: "tick";
+} | {
+  allow: boolean;
+  controls: boolean;
+  kind: "decide";
+} | {
+  frame: number;
+  jpeg: string;
+  kind: "frame";
+} | {
+  kind: "stop";
 };
 
 /**
@@ -657,6 +866,49 @@ export type Look = {
   shape?: string | null;
 } & Record<string, unknown>;
 
+export type MachineOutcome = {
+  kind: "selection";
+  text: string;
+} | {
+  kind: "stopped";
+} | {
+  kind: "text";
+  text: string;
+} | {
+  kind: "failed";
+  message: string;
+};
+
+export type MachineRequest = {
+  kind: "review";
+} | {
+  kind: "link";
+  name: string;
+} | {
+  kind: "revoke";
+} | {
+  kind: "pollTextEdit";
+} | {
+  availability: Availability;
+  kind: "poll";
+} | {
+  actionId: string;
+  attemptId: string;
+  kind: "start";
+  taskId: string;
+} | {
+  actionId: string;
+  attemptId: string;
+  kind: "progress";
+  taskId: string;
+} | {
+  actionId: string;
+  attemptId: string;
+  kind: "result";
+  outcome: MachineOutcome;
+  taskId: string;
+};
+
 /**
  * What an image or video bot makes, as the person set it. Each choice is
  * sent only when the model lists it.
@@ -814,6 +1066,24 @@ export type PersonalWorkerStatus = "starting" | "ready" | "stale" | "unavailable
 
 export type Phase = "syncing" | "ready" | "preparing" | "checks" | "submitting" | "cancelling" | "cancelled" | "superseded" | "failed" | "blocked" | "merged";
 
+export type PhoneRequest = {
+  kind: "ask";
+} | {
+  id: string;
+  kind: "poll";
+} | {
+  id: string;
+  kind: "controls";
+} | {
+  action: ViewAction;
+  frame: number;
+  id: string;
+  kind: "act";
+} | {
+  id: string;
+  kind: "stop";
+};
+
 export type PlanRun = {
   by: ParticipantId;
   detail: string;
@@ -922,6 +1192,87 @@ export type QuietHours = {
   /** "22:00" local time. */
   start: string;
 };
+
+export type RemoteProjectAction = {
+  action: RemoteProjectChatAction;
+  expectedAfterEvent: number;
+  expectedAfterMessage: number;
+  kind: "chat";
+  requestId: string;
+  text: string;
+} | {
+  expectedRevision: number;
+  kind: "disconnect";
+} | {
+  context?: Array<string>;
+  eventId: string;
+  kind: "queue";
+  messageId: string;
+  mode: RemoteProjectMode;
+} | {
+  control: RemoteProjectControl;
+  jobId: string;
+  kind: "control";
+  revision: number;
+  snapshot: RemoteProjectSnapshot;
+};
+
+export type RemoteProjectBridge = {
+  computer: string;
+  computerId: string;
+  isolated: boolean;
+  kind: "register";
+  project: string;
+  worker: string;
+} | {
+  kind: "poll";
+} | {
+  kind: "revoke";
+} | {
+  jobId: string;
+  kind: "report";
+  resolvedControl?: string | null;
+  revision: number;
+  snapshot: RemoteProjectSnapshot;
+};
+
+export type RemoteProjectChatAction = {
+  kind: "queue";
+  mode: RemoteProjectMode;
+} | {
+  control: RemoteProjectControl;
+  jobId: string;
+  kind: "control";
+  revision: number;
+  snapshot: RemoteProjectSnapshot;
+};
+
+export type RemoteProjectControl = {
+  kind: "cancel";
+} | {
+  kind: "answer";
+  text: string;
+} | {
+  kind: "followUp";
+  text: string;
+} | {
+  kind: "requestChanges";
+  text: string;
+};
+
+export type RemoteProjectMode = "readOnly" | "isolated";
+
+export type RemoteProjectSnapshot = {
+  questionId?: string | null;
+  runId?: string | null;
+  state: RemoteProjectState;
+  summary?: string | null;
+  taskId?: string | null;
+  taskRevision?: number | null;
+  threadId?: string | null;
+};
+
+export type RemoteProjectState = "waiting" | "proposed" | "queued" | "running" | "question" | "review" | "paused" | "uncertain" | "failed" | "cancelled" | "done";
 
 /** One usage reset a provider granted. */
 export type ResetCredit = {
@@ -1488,6 +1839,8 @@ export type UndoPatch = {
   removed: boolean;
 };
 
+export type ViewAction = "chat" | "tasks" | "scrollUp" | "scrollDown";
+
 /** A Work room can use complete desktop configs or selections from this host's phone roster. */
 export type WorkParticipants = Array<ParticipantConfig> | {
   profiles: Array<string>;
@@ -1569,6 +1922,27 @@ export type WorkflowKey = {
   root: string;
 };
 
+export type AlfredTransferReport = {
+  acceptedReturn?: string | null;
+  approval: AlfredTransferApproval;
+  assets: Array<AlfredTransferAsset>;
+  bindings: Array<AlfredScheduleBinding>;
+  blocker?: string | null;
+  folder?: string | null;
+  jobs: Array<AlfredScheduleReview>;
+  localArtifacts: number;
+  proof?: AlfredTransferProof | null;
+  provider?: string | null;
+  ready?: AlfredTransferProof | null;
+  received: number;
+  receivedBatch?: string | null;
+  role: AlfredTransferRole;
+  selectedFiles: Array<AlfredTransferAsset>;
+  summary?: AlfredTransferSummary | null;
+  targetId?: string | null;
+  verifiedFiles: number;
+};
+
 /** What a client shows about automatic resets on this computer. */
 export type AutoResetsState = {
   /** Credits still listed that Deck won't use, or won't use again. */
@@ -1590,6 +1964,27 @@ export type Command = {
 } | {
   args: Record<string, never>;
   cmd: "session_load";
+} | {
+  args: {
+    request: AlfredSelectionRequest;
+  };
+  cmd: "alfred_selection";
+} | {
+  args: {
+    id: string;
+  };
+  cmd: "deck_viewer_offer";
+} | {
+  args: {
+    request: DesktopRequest;
+  };
+  cmd: "deck_viewer_desktop";
+} | {
+  args: {
+    expectedHostId: string;
+    request: PhoneRequest;
+  };
+  cmd: "deck_viewer_phone";
 } | {
   args: Record<string, never>;
   cmd: "agent_profile_list";
@@ -1876,6 +2271,7 @@ export type Command = {
     avatarAssetId?: string | null;
     avatarDraftId?: string | null;
     avatarGenerationId?: string | null;
+    expectedHostId?: string | null;
     folder: string;
     look?: Look | null;
     name: string;
@@ -1970,6 +2366,29 @@ export type Command = {
   cmd: "personal_decide_always";
 } | {
   args: {
+    assistantId: string;
+    expectedAfterEvent: number;
+    expectedAfterMessage: number;
+    expectedHostId: string;
+    requestId: string;
+    target: ChatReplyTarget;
+    text: string;
+  };
+  cmd: "personal_chat_reply_checked";
+} | {
+  args: {
+    approve: boolean;
+    assistantId: string;
+    decisionId: string;
+    expectedHostId: string;
+    expectedOpenedAt: number;
+    paramsHash: string;
+    requestId: string;
+    subject: DecisionSubject;
+  };
+  cmd: "personal_decide_checked";
+} | {
+  args: {
     approve: boolean;
     assistantId: string;
     decisionId: string;
@@ -1977,6 +2396,12 @@ export type Command = {
     requestId: string;
   };
   cmd: "personal_decide";
+} | {
+  args: {
+    expectedHostId?: string | null;
+    request: AlfredTransferRequest;
+  };
+  cmd: "personal_transfer";
 } | {
   args: {
     archived: boolean;
@@ -1989,6 +2414,7 @@ export type Command = {
     action: string;
     assistantId: string;
     expectedDeleted?: Array<string>;
+    expectedHostId?: string | null;
     expectedRevision: number;
     task?: TaskRef | null;
     tasks?: Array<TaskRef>;
@@ -2009,9 +2435,21 @@ export type Command = {
   args: {
     assistantId: string;
     eventId: string;
+    expectedHostId?: string | null;
+    expectedRequestId?: string | null;
     requestId: string;
   };
   cmd: "personal_reply_cancel";
+} | {
+  args: {
+    assistantId: string;
+    expectedFromEvent: string;
+    expectedHostId: string;
+    expectedUpdatedAt: number;
+    requestId: string;
+    taskId: string;
+  };
+  cmd: "personal_cancel_checked";
 } | {
   args: {
     assistantId: string;
@@ -2067,7 +2505,9 @@ export type Command = {
     assistantId: string;
     confirmation?: ControlConfirmation | null;
     destination?: TaskDestination | null;
+    expectedHostId?: string | null;
     expectedQuestionRevision?: number | null;
+    expectedRevision?: number | null;
     expectedTaskRevision: number;
     questionId?: string | null;
     requestId: string;
@@ -2219,6 +2659,41 @@ export type Command = {
     assistantId: string;
   };
   cmd: "personal_sendblue_disconnect";
+} | {
+  args: {
+    assistantId: string;
+    expectedHostId: string;
+    expectedRevision: number;
+    machineId: string;
+    paramsHash: string;
+    taskId: string;
+    text: string;
+  };
+  cmd: "personal_machine_copy";
+} | {
+  args: {
+    assistantId: string;
+    grantId: string;
+    hostId: string;
+    request: MachineRequest;
+  };
+  cmd: "personal_machine_service";
+} | {
+  args: {
+    assistantId: string;
+    expectedHostId: string;
+    grantId: string;
+    request: RemoteProjectBridge;
+  };
+  cmd: "personal_project_bridge";
+} | {
+  args: {
+    assistantId: string;
+    expectedHostId: string;
+    grantId: string;
+    request: RemoteProjectAction;
+  };
+  cmd: "personal_project_request";
 } | {
   args: {
     assistantId: string;
@@ -4346,6 +4821,9 @@ export interface Commands {
     tool: string;
   };
   agents_detect: Record<string, never>;
+  alfred_selection: {
+    request: AlfredSelectionRequest;
+  };
   answer_save: {
     fingerprint: string;
     inputs: Record<string, unknown>;
@@ -4611,6 +5089,16 @@ export interface Commands {
     room: string;
   };
   data_folder: Record<string, never>;
+  deck_viewer_desktop: {
+    request: DesktopRequest;
+  };
+  deck_viewer_offer: {
+    id: string;
+  };
+  deck_viewer_phone: {
+    expectedHostId: string;
+    request: PhoneRequest;
+  };
   design_read: {
     cwd: string;
     path: string;
@@ -5004,6 +5492,23 @@ export interface Commands {
     requestId: string;
     taskId: string;
   };
+  personal_cancel_checked: {
+    assistantId: string;
+    expectedFromEvent: string;
+    expectedHostId: string;
+    expectedUpdatedAt: number;
+    requestId: string;
+    taskId: string;
+  };
+  personal_chat_reply_checked: {
+    assistantId: string;
+    expectedAfterEvent: number;
+    expectedAfterMessage: number;
+    expectedHostId: string;
+    requestId: string;
+    target: ChatReplyTarget;
+    text: string;
+  };
   personal_configure: {
     assistantId: string;
     settings: Settings;
@@ -5016,6 +5521,7 @@ export interface Commands {
     avatarAssetId?: string | null;
     avatarDraftId?: string | null;
     avatarGenerationId?: string | null;
+    expectedHostId?: string | null;
     folder: string;
     look?: Look | null;
     name: string;
@@ -5040,6 +5546,16 @@ export interface Commands {
     requestId: string;
     scope: Scope;
   };
+  personal_decide_checked: {
+    approve: boolean;
+    assistantId: string;
+    decisionId: string;
+    expectedHostId: string;
+    expectedOpenedAt: number;
+    paramsHash: string;
+    requestId: string;
+    subject: DecisionSubject;
+  };
   personal_execute_local: {
     assistantHostId: string;
     assistantId: string;
@@ -5053,7 +5569,9 @@ export interface Commands {
     assistantId: string;
     confirmation?: ControlConfirmation | null;
     destination?: TaskDestination | null;
+    expectedHostId?: string | null;
     expectedQuestionRevision?: number | null;
+    expectedRevision?: number | null;
     expectedTaskRevision: number;
     questionId?: string | null;
     requestId: string;
@@ -5090,6 +5608,15 @@ export interface Commands {
     assistantId: string;
     hostId: string;
   };
+  personal_machine_copy: {
+    assistantId: string;
+    expectedHostId: string;
+    expectedRevision: number;
+    machineId: string;
+    paramsHash: string;
+    taskId: string;
+    text: string;
+  };
   personal_machine_link: {
     assistantId: string;
     folder: string;
@@ -5104,6 +5631,12 @@ export interface Commands {
     opId: string;
     output?: string | null;
     taskId: string;
+  };
+  personal_machine_service: {
+    assistantId: string;
+    grantId: string;
+    hostId: string;
+    request: MachineRequest;
   };
   personal_machine_unlink: {
     assistantId: string;
@@ -5142,6 +5675,12 @@ export interface Commands {
     mode: GrantMode;
     scope: Scope;
   };
+  personal_project_bridge: {
+    assistantId: string;
+    expectedHostId: string;
+    grantId: string;
+    request: RemoteProjectBridge;
+  };
   personal_project_delegate: {
     assistantId: string;
     brief: string;
@@ -5175,6 +5714,12 @@ export interface Commands {
     reviewCriteria?: Array<string>;
     sourceEventId: string;
   };
+  personal_project_request: {
+    assistantId: string;
+    expectedHostId: string;
+    grantId: string;
+    request: RemoteProjectAction;
+  };
   personal_proposal_decide: {
     accept: boolean;
     assistantId: string;
@@ -5196,6 +5741,8 @@ export interface Commands {
   personal_reply_cancel: {
     assistantId: string;
     eventId: string;
+    expectedHostId?: string | null;
+    expectedRequestId?: string | null;
     requestId: string;
   };
   personal_rule_add: {
@@ -5260,6 +5807,7 @@ export interface Commands {
     action: string;
     assistantId: string;
     expectedDeleted?: Array<string>;
+    expectedHostId?: string | null;
     expectedRevision: number;
     task?: TaskRef | null;
     tasks?: Array<TaskRef>;
@@ -5272,6 +5820,10 @@ export interface Commands {
     remindAt?: number | null;
     text?: string | null;
     todoId?: string | null;
+  };
+  personal_transfer: {
+    expectedHostId?: string | null;
+    request: AlfredTransferRequest;
   };
   personal_watch_set: {
     assistantId: string;

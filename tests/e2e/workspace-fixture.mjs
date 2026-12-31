@@ -6,7 +6,7 @@ import { spawn, execFileSync } from 'node:child_process';
 import { DaemonClient } from '../../src/daemon/client.ts';
 import { socketLink } from './link.mjs';
 import { createRequire } from 'node:module';
-import { identiconCells } from '../../src/identicon.ts';
+import { GRID, identiconCells } from '../../src/identicon.ts';
 import { REFILL_STAGGER_MS } from '../../src/battery.ts';
 
 export const delay = ms => new Promise(resolve => setTimeout(resolve, ms));
@@ -108,16 +108,16 @@ export async function assertOfflinePixelFallback(assistant, asset) {
   const source = fs.readFileSync(new URL('../../src/Avatar.tsx', import.meta.url), 'utf8');
   const compiled = transform(source.replace(/^import .*;\n/gm, '').replace(/^export /gm, ''), { transforms: ['typescript', 'jsx'], jsxRuntime: 'classic' }).code;
   const states = [], effects = []; let cursor = 0;
-  const React = { createElement: (type, props, ...children) => ({ type, props: props ?? {}, children: children.flat(Infinity) }) };
+  const React = { createElement: (type, props, ...children) => typeof type === 'function' ? type(props) : ({ type, props: props ?? {}, children: children.flat(Infinity) }) };
   const useState = initial => { const i = cursor++; if (!(i in states)) states[i] = initial; return [states[i], value => { states[i] = typeof value === 'function' ? value(states[i]) : value; }]; };
-  const Avatar = new Function('React', 'useMemo', 'useRef', 'useState', 'useEffect', 'identiconCells', 'REFILL_STAGGER_MS', `${compiled}; return Avatar;`)(React, fn => fn(), value => ({ current: value }), useState, fn => effects.push(fn), identiconCells, REFILL_STAGGER_MS);
+  const Avatar = new Function('React', 'useMemo', 'useRef', 'useState', 'useEffect', 'GRID', 'identiconCells', 'REFILL_STAGGER_MS', `${compiled}; return Avatar;`)(React, fn => fn(), value => ({ current: value }), useState, fn => effects.push(fn), GRID, identiconCells, REFILL_STAGGER_MS);
   const props = { seed: assistant.look.seed, color: assistant.look.color, assistant: ref(assistant), image: asset, avatarApi: { asset: async () => { throw new Error('host offline'); } } };
   cursor = 0; Avatar(props);
   const cleanups = effects.map(effect => effect());
   await new Promise(resolve => setImmediate(resolve));
   cursor = 0; const tree = Avatar(props);
   assert.equal(tree.type, 'span'); assert.equal(tree.props.style['--who'], assistant.look.color);
-  assert.equal(tree.children.length, 25);
+  assert.equal(tree.children.length, GRID * GRID);
   assert.deepEqual(tree.children.map(cell => cell.props.className === 'on'), identiconCells(assistant.look.seed).map(cell => cell.on));
   cleanups.forEach(cleanup => cleanup?.());
 }

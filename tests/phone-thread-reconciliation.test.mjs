@@ -230,3 +230,58 @@ test('Trash and archived chats leave the phone open-thread set', () => {
   new Function('env', `with(env){${code}}`)(env);
   assert.deepEqual(open, [keys[0]]);
 });
+
+test('a remote message only moves its own Work row in Recents when room IDs match', () => {
+  const { env, render } = phone();
+  env.links.push({ id: 'vps', status: 'online' });
+  env.session.workspaces = [...workspaces, { id: 'away', hostId: 'vps', name: 'Remote', path: '/repo' }];
+  env.session.panes = [{ ...pane, activeAt: 5 }, { ...pane, workspaceId: 'away', activeAt: 6 }];
+  const marker = 'host.backend.onRoomEvent((id, event) => {';
+  const begin = source.indexOf(marker);
+  const finish = source.indexOf('        setBusy(', begin);
+  assert.ok(begin >= 0 && finish > begin);
+  const receive = new Function('host', 'id', 'event', 'queueKey', 'setSeen', source.slice(begin + marker.length, finish));
+  receive({ machine: { id: 'vps' } }, pane.id, { type: 'message_added' }, machineThreadKey, change => { env.seen = change(env.seen); });
+  const rows = render().panes;
+  assert.equal(rows.find(row => row.workspaceId === 'w').activeAt, 5);
+  assert.ok(rows.find(row => row.workspaceId === 'away').activeAt > 6);
+});
+
+test('same-id threads on two machines never clear each other’s unread mark', async () => {
+  const storage = new Map();
+  const macProject = { id: 'ws-mac', hostId: 'local', name: 'Mac repo', path: '/mac/repo' };
+  const vpsProject = { id: 'ws-vps', hostId: 'vps', name: 'VPS repo', path: '/srv/repo' };
+  const macPane = { id: 'shared', workspaceId: 'ws-mac', kind: 'chat', title: 'Mac', unread: true };
+  const vpsPane = { id: 'shared', workspaceId: 'ws-vps', hostId: 'vps', kind: 'chat', title: 'VPS', unread: true };
+  const p = phone(storage);
+  const env = p.env;
+  env.session = {
+    version: 1, workspaces: [macProject, vpsProject], panes: [macPane, vpsPane], profiles: [],
+    macPaneIds: ['shared'], macPaneKeys: [machineThreadKey('local', 'shared')],
+    activeWorkspace: null, focusedPane: null, section: 'threads',
+  };
+  env.links = [{ id: 'local', status: 'online' }, { id: 'vps', status: 'online' }];
+  const catalog = withListedRooms(emptyCatalog(), 'vps', 'Server', parseChatList('vps', { rooms: [{ id: 'shared', kind: 'work', cwd: '/srv/repo', title: 'VPS', metadataRevision: 1 }] }), 1);
+  const flagWrites = [];
+  Object.assign(env, {
+    macOnline: true, findRoom, catalogRef: { get current() { return catalog; } },
+    phoneHost: id => id === 'vps' ? { machine: { kind: 'server' } } : null,
+    sessionHost: item => item.hostId ?? (item.workspaceId === 'ws-vps' ? 'vps' : 'local'),
+    refreshChats: async () => [],
+    setWorkFlags: next => { flagWrites.push(next); },
+    saveSession: async update => { env.session = update(env.session); },
+  });
+  const patchStart = source.indexOf('  async function savePanePatch');
+  const patchCode = transform(source.slice(patchStart, source.indexOf('  function patchPane', patchStart)), { transforms: ['typescript'] }).code;
+  const savePanePatch = new Function('env', `with(env){${patchCode};return savePanePatch}`)(env);
+
+  // Clearing unread on VPS must write VPS workFlags, never fall through to Mac's saved pane.
+  await savePanePatch(vpsPane, { unread: undefined });
+  assert.equal(env.session.panes.find(item => item.workspaceId === 'ws-mac').unread, true);
+  assert.equal(flagWrites.at(-1)[machineThreadKey('vps', 'shared')].unread, false);
+
+  // If only VPS's pane is in current.panes, clearing unread on a Mac pane must refuse instead of touching VPS.
+  env.session = { ...env.session, panes: [vpsPane] };
+  await assert.rejects(() => savePanePatch(macPane, { unread: undefined }), /no longer in the saved thread list/);
+  assert.equal(env.session.panes[0].unread, true);
+});

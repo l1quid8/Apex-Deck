@@ -222,7 +222,9 @@ test("the floating assistant window is a view: it shows one conversation and can
   const voice = { status: "listening", muted: true, startedAt: 7, scope: { hostId: "h", roomId: "assistant:a" } };
   const state = assistantFloatState({ lane, ref, draft: "typed", error: "", alwaysOnTop: false, voice });
   assert.deepEqual(state.lines.map(line => line.id), ["new", "ask"], "a new conversation hides older lines, which stay saved");
-  assert.equal(state.lines[1].approval, true);
+  assert.equal(state.lines[1].literal, true);
+  assert.match(state.lines[1].text,/What needs approval/);
+  assert.doesNotMatch(state.lines[1].text,/private detail/);
   assert.deepEqual(state.call, { muted: true, startedAt: 7 });
   assert.equal(state.draft, "typed");
   assert.equal(assistantFloatState({ lane, ref, draft: "", error: "", alwaysOnTop: false, voice: { ...voice, scope: { hostId: "other", roomId: "assistant:a" } } }).call, null, "the same id on another host is another call");

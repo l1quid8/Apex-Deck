@@ -13,24 +13,22 @@ import {
 import type { PhoneHost } from "../phoneBackend";
 import { getCachedReviewQueue, refreshReviewIfStale, reviewUnavailable } from "../reviewQueue";
 import type { Workspace } from "../types";
-import { CheckCircle, Clock, Command, CreditCard, Folder, GitBranch, Terminal } from "./icons";
+import { Clock, Command, CreditCard, Folder, GitBranch, Terminal } from "./icons";
 import { ReviewAttentionSubscription, reviewProjects } from "./PhoneCodeReview";
 import { PhoneThreadSearch } from "./PhoneThreadSearch";
 import { readClosed } from "./phoneTerminals";
 import "./phone-more.css";
 
-export type MoreItem = "agents" | "code" | "tasks" | "library" | "review" | "finance" | "usage";
+export type MoreItem = "agents" | "code" | "library" | "review" | "finance" | "usage";
 
 /** More: everything that left the bottom bar (Alfred Dot v39 board 5) plus Usage and Finance.
  *  Each tile opens its section screen; attention dots stay strictly reserved for actual blockers. */
-export function PhoneMore({ covered, taskAttention = false, terminalNeedsAnswer = false, hosts, workspaces = [], agentCount, taskCount = 0, voiceBusy, onOpen, onCodeHold, onOpenSearchHit }: {
+export function PhoneMore({ covered, terminalNeedsAnswer = false, hosts, workspaces = [], agentCount, voiceBusy, onOpen, onCodeHold, onOpenSearchHit }: {
   covered: boolean;
-  taskAttention?: boolean;
   terminalNeedsAnswer?: boolean;
   hosts: PhoneHost[];
   workspaces?: Workspace[];
   agentCount?: number;
-  taskCount?: number;
   voiceBusy?: boolean;
   onOpenSearchHit?: (hit: MergedHit) => void;
   onOpen: (item: MoreItem) => void;
@@ -116,7 +114,6 @@ export function PhoneMore({ covered, taskAttention = false, terminalNeedsAnswer 
   const tiles = [
     { item: "agents", title: "Agents", detail: agentCount === undefined ? "Agents and assistants" : `${agentCount} ${agentCount === 1 ? "agent" : "agents"}`, Icon: Command, tone: "mint", attention: false, keywords: "agents assistants" },
     { item: "code", title: "Code", detail: codeDetail, Icon: Terminal, tone: "cyan", attention: terminalNeedsAnswer, keywords: "code terminal terminals" },
-    { item: "tasks", title: "Tasks", detail: taskCount ? `${taskCount} waiting for you` : "Nothing waiting for you", Icon: CheckCircle, tone: "amber", attention: taskAttention, keywords: "tasks todos" },
     { item: "library", title: "Library", detail: "Files and images", Icon: Folder, tone: "plain", attention: false, keywords: "library files images" },
     { item: "review", title: "Code Review", detail: reviewDetail, Icon: GitBranch, tone: "review", attention: reviewAttention, keywords: "code review awaiting review needs attention pull requests" },
     { item: "finance", title: "Finance", detail: financeDetail, Icon: CreditCard, tone: "mint", attention: false, keywords: "finance bank cards spending purchases transactions plaid" },

@@ -8,11 +8,30 @@ use crate::HostPaths;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Mutex as StdMutex;
 
+#[path = "long_work_tests.rs"]
+mod long_work_tests;
+#[path = "chat_reply_tests.rs"]
+mod chat_reply_tests;
+#[path = "dialogue_tests.rs"]
+mod dialogue_tests;
+#[path = "conversation_acceptance_tests.rs"]
+mod conversation_acceptance_tests;
+#[path = "handoff_safety_gate_tests.rs"]
+mod handoff_safety_gate_tests;
+#[path = "handoff_safety_adverse_tests.rs"]
+mod handoff_safety_adverse_tests;
+#[path = "read_control_tests.rs"]
+mod read_control_tests;
+#[path = "connectors_tests.rs"]
+mod connectors_tests;
+
 #[path = "routine_request_tests.rs"]
 mod routine_request_tests;
 
 #[path = "health_tests.rs"]
 mod health_tests;
+#[path = "machine/service_tests.rs"]
+mod machine_service;
 
 static FIXTURE: AtomicUsize = AtomicUsize::new(0);
 /// Marks taken for test orphans right after they start.
@@ -1582,6 +1601,512 @@ fn alive(pid: i32) -> bool {
     !state.trim().is_empty() && !state.trim().starts_with('Z')
 }
 
+const STOP_DIAG_MAX_ERROR_CHARS: usize = 120;
+
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+struct StopTiming {
+    t_task_lookup: Option<Duration>,
+    t_cancel: Option<Duration>,
+    t_cancelled: Option<Duration>,
+    cancelled_poll: Option<usize>,
+    t_result: Option<Duration>,
+    t_until_timeout: Option<Duration>,
+    t_pids_exited: Option<Duration>,
+    t_post_kill_assert: Option<Duration>,
+    until_polls: usize,
+    get_elapsed: Duration,
+    get_max: Duration,
+    exit_polls: usize,
+    alive_calls: usize,
+    kill_eperm: usize,
+    ps_calls: usize,
+    ps_live: usize,
+    ps_zombie: usize,
+    ps_empty: usize,
+    ps_elapsed: Duration,
+    ps_max: Duration,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum KillProbe {
+    Present,
+    Gone { eperm: bool },
+}
+
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+struct TaskDiagSnapshot {
+    read_error: Option<String>,
+    task_count: usize,
+    status: Option<TaskStatus>,
+    receipts: Option<usize>,
+    last_receipt_phase: Option<OpPhase>,
+    cancel_event_state: Option<EventState>,
+    result_messages: usize,
+}
+
+fn truncate_diag_error(error: &str, max_chars: usize) -> String {
+    let mut out = String::new();
+    for (index, ch) in error.chars().enumerate() {
+        if index >= max_chars {
+            out.push_str("...");
+            break;
+        }
+        out.push(if ch.is_control() { ' ' } else { ch });
+    }
+    out
+}
+
+fn extract_task_diag(assistant: &PersonalAssistant, task_id: &str) -> TaskDiagSnapshot {
+    let task = assistant.tasks.iter().find(|t| t.id == task_id);
+    let cancel_event_state = assistant
+        .events
+        .iter()
+        .rev()
+        .find(|e| matches!(&e.source, EventSource::Cancel { task_id: id } if id == task_id))
+        .map(|e| e.state);
+    TaskDiagSnapshot {
+        read_error: None,
+        task_count: assistant.tasks.len(),
+        status: task.map(|t| t.status),
+        receipts: task.map(|t| t.receipts.len()),
+        last_receipt_phase: task.and_then(|t| t.receipts.last().map(|r| r.phase)),
+        cancel_event_state,
+        result_messages: assistant.messages.iter().filter(|m| m.kind == "result").count(),
+    }
+}
+
+fn inspect_task_diag(host: &Host, assistant_id: &str, task_id: &str) -> TaskDiagSnapshot {
+    match host.personal_get(assistant_id) {
+        Ok(assistant) => extract_task_diag(&assistant, task_id),
+        Err(error) => TaskDiagSnapshot {
+            read_error: Some(truncate_diag_error(&error, STOP_DIAG_MAX_ERROR_CHARS)),
+            ..TaskDiagSnapshot::default()
+        },
+    }
+}
+
+fn fmt_opt_ms(value: Option<Duration>) -> String {
+    match value {
+        Some(duration) => format!("{}ms", duration.as_millis()),
+        None => "none".into(),
+    }
+}
+
+fn fmt_delta_ms(from: Option<Duration>, to: Option<Duration>) -> String {
+    match (from, to) {
+        (Some(start), Some(end)) => format!("+{}ms", end.saturating_sub(start).as_millis()),
+        _ => "none".into(),
+    }
+}
+
+impl StopTiming {
+    fn record_task_lookup(&mut self, at: Duration) {
+        self.t_task_lookup = Some(at);
+    }
+
+    fn record_cancel(&mut self, at: Duration) {
+        self.t_cancel = Some(at);
+    }
+
+    fn record_until_poll(&mut self, get_elapsed: Duration) -> usize {
+        self.until_polls += 1;
+        self.get_elapsed += get_elapsed;
+        if get_elapsed > self.get_max {
+            self.get_max = get_elapsed;
+        }
+        self.until_polls
+    }
+
+    fn observe_cancelled(&mut self, poll: usize, at: Duration) {
+        if self.t_cancelled.is_none() {
+            self.t_cancelled = Some(at);
+            self.cancelled_poll = Some(poll);
+        }
+    }
+
+    fn record_result(&mut self, at: Duration) {
+        self.t_result = Some(at);
+    }
+
+    fn record_until_timeout(&mut self, at: Duration) {
+        self.t_until_timeout = Some(at);
+    }
+
+    fn record_exit_poll(&mut self) {
+        self.exit_polls += 1;
+    }
+
+    fn record_pids_exited(&mut self, at: Duration) {
+        self.t_pids_exited = Some(at);
+    }
+
+    fn record_post_kill_assert(&mut self, at: Duration) {
+        self.t_post_kill_assert = Some(at);
+    }
+
+    fn format_report(&self, diag: Option<&TaskDiagSnapshot>) -> String {
+        let total = self.t_post_kill_assert.or(self.t_until_timeout);
+        let cancelled_poll = self
+            .cancelled_poll
+            .map_or_else(|| "none".into(), |poll| poll.to_string());
+        let mut out = format!(
+            "total={} lookup={} cancel={}({}) cancelled={}@poll={}({}) result={}({}/{}) until_timeout={} exited={}({}) post_assert={}({}) until_polls={} get={}ms/max={}ms exit_polls={} alive={}(eperm={}) ps={}(live={},zombie={},empty={},{}ms/max={}ms)",
+            fmt_opt_ms(total),
+            fmt_opt_ms(self.t_task_lookup),
+            fmt_opt_ms(self.t_cancel),
+            fmt_delta_ms(self.t_task_lookup, self.t_cancel),
+            fmt_opt_ms(self.t_cancelled),
+            cancelled_poll,
+            fmt_delta_ms(self.t_cancel, self.t_cancelled),
+            fmt_opt_ms(self.t_result),
+            fmt_delta_ms(self.t_cancel, self.t_result),
+            fmt_delta_ms(self.t_cancelled, self.t_result),
+            fmt_opt_ms(self.t_until_timeout),
+            fmt_opt_ms(self.t_pids_exited),
+            fmt_delta_ms(self.t_result, self.t_pids_exited),
+            fmt_opt_ms(self.t_post_kill_assert),
+            fmt_delta_ms(self.t_pids_exited, self.t_post_kill_assert),
+            self.until_polls,
+            self.get_elapsed.as_millis(),
+            self.get_max.as_millis(),
+            self.exit_polls,
+            self.alive_calls,
+            self.kill_eperm,
+            self.ps_calls,
+            self.ps_live,
+            self.ps_zombie,
+            self.ps_empty,
+            self.ps_elapsed.as_millis(),
+            self.ps_max.as_millis(),
+        );
+        if let Some(snapshot) = diag {
+            if let Some(error) = &snapshot.read_error {
+                out.push_str(&format!(" task_err={error}"));
+            } else {
+                let status = snapshot
+                    .status
+                    .map_or_else(|| "none".into(), |s| format!("{s:?}"));
+                let receipts = snapshot
+                    .receipts
+                    .map_or_else(|| "none".into(), |count| count.to_string());
+                let last_phase = snapshot
+                    .last_receipt_phase
+                    .map_or_else(|| "none".into(), |phase| format!("{phase:?}"));
+                let cancel_ev = snapshot
+                    .cancel_event_state
+                    .map_or_else(|| "none".into(), |state| format!("{state:?}"));
+                out.push_str(&format!(
+                    " tasks={} status={} receipts={}(last={}) cancel_ev={} results={}",
+                    snapshot.task_count, status, receipts, last_phase, cancel_ev, snapshot.result_messages,
+                ));
+            }
+        }
+        out
+    }
+}
+
+fn alive_with_probe(
+    pid: i32,
+    timing: &mut StopTiming,
+    kill_probe: impl FnOnce(i32) -> KillProbe,
+    ps_stat: impl FnOnce(i32, &StopTiming) -> (String, Duration),
+) -> bool {
+    timing.alive_calls += 1;
+    match kill_probe(pid) {
+        KillProbe::Gone { eperm } => {
+            if eperm {
+                timing.kill_eperm += 1;
+            }
+            false
+        }
+        KillProbe::Present => {
+            let (state, ps_elapsed) = ps_stat(pid, timing);
+            let trimmed = state.trim();
+            timing.ps_calls += 1;
+            timing.ps_elapsed += ps_elapsed;
+            if ps_elapsed > timing.ps_max {
+                timing.ps_max = ps_elapsed;
+            }
+            if trimmed.is_empty() {
+                timing.ps_empty += 1;
+                false
+            } else if trimmed.starts_with('Z') {
+                timing.ps_zombie += 1;
+                false
+            } else {
+                timing.ps_live += 1;
+                true
+            }
+        }
+    }
+}
+
+#[cfg(unix)]
+fn alive_traced(pid: i32, timing: &mut StopTiming) -> bool {
+    alive_with_probe(
+        pid,
+        timing,
+        |pid| {
+            if unsafe { libc::kill(pid, 0) } == 0 {
+                KillProbe::Present
+            } else {
+                let eperm = std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM);
+                KillProbe::Gone { eperm }
+            }
+        },
+        |pid, timing| {
+            let started = std::time::Instant::now();
+            let output = std::process::Command::new("ps")
+                .args(["-o", "stat=", "-p", &pid.to_string()])
+                .output()
+                .unwrap_or_else(|error| {
+                    panic!("ps failed for pid {pid}: {error} ({})", timing.format_report(None))
+                });
+            (String::from_utf8_lossy(&output.stdout).into_owned(), started.elapsed())
+        },
+    )
+}
+
+#[test]
+fn stop_timing_report_formats_phases_deltas_and_stays_bounded() {
+    let mut timing = StopTiming::default();
+    timing.record_task_lookup(Duration::from_millis(12));
+    timing.record_cancel(Duration::from_millis(95));
+    let p1 = timing.record_until_poll(Duration::from_millis(4));
+    assert_eq!(p1, 1);
+    let p2 = timing.record_until_poll(Duration::from_millis(11));
+    timing.observe_cancelled(p2, Duration::from_millis(420));
+    let p3 = timing.record_until_poll(Duration::from_millis(7));
+    assert_eq!(p3, 3);
+    timing.record_result(Duration::from_millis(2_850));
+    timing.record_exit_poll();
+    assert!(alive_with_probe(101, &mut timing, |_| KillProbe::Present, |_, _| ("S+\n".into(), Duration::from_millis(18))));
+    timing.record_exit_poll();
+    assert!(!alive_with_probe(101, &mut timing, |_| KillProbe::Present, |_, _| ("Z\n".into(), Duration::from_millis(27))));
+    assert!(!alive_with_probe(102, &mut timing, |_| KillProbe::Gone { eperm: false }, |_, _| panic!("ps must not run when kill(0) != 0")));
+    timing.record_pids_exited(Duration::from_millis(3_050));
+    assert!(!alive_with_probe(101, &mut timing, |_| KillProbe::Gone { eperm: false }, |_, _| panic!("ps must not run")));
+    assert!(!alive_with_probe(102, &mut timing, |_| KillProbe::Gone { eperm: false }, |_, _| panic!("ps must not run")));
+    timing.record_post_kill_assert(Duration::from_millis(3_062));
+
+    let diag = TaskDiagSnapshot {
+        read_error: None,
+        task_count: 1,
+        status: Some(TaskStatus::Cancelled),
+        receipts: Some(1),
+        last_receipt_phase: Some(OpPhase::Failed),
+        cancel_event_state: Some(EventState::Done),
+        result_messages: 1,
+    };
+    let report = timing.format_report(Some(&diag));
+    assert!(report.len() < 512, "diagnostic report must stay compact: {report}");
+    assert!(report.contains("total=3062ms lookup=12ms cancel=95ms(+83ms)"), "{report}");
+    assert!(report.contains("cancelled=420ms@poll=2(+325ms) result=2850ms(+2755ms/+2430ms)"), "{report}");
+    assert!(report.contains("until_timeout=none exited=3050ms(+200ms) post_assert=3062ms(+12ms)"), "{report}");
+    assert!(report.contains("until_polls=3 get=22ms/max=11ms exit_polls=2 alive=5(eperm=0)"), "{report}");
+    assert!(report.contains("ps=2(live=1,zombie=1,empty=0,45ms/max=27ms)"), "{report}");
+    assert!(report.contains("tasks=1 status=Cancelled receipts=1(last=Failed) cancel_ev=Done results=1"), "{report}");
+}
+
+#[test]
+fn stop_timing_latches_first_cancelled_observation_and_handles_same_poll_coalescing() {
+    let mut latched = StopTiming::default();
+    latched.record_task_lookup(Duration::from_millis(5));
+    latched.record_cancel(Duration::from_millis(20));
+    latched.observe_cancelled(2, Duration::from_millis(40));
+    latched.observe_cancelled(3, Duration::from_millis(55));
+    assert_eq!(latched.cancelled_poll, Some(2));
+    assert_eq!(latched.t_cancelled, Some(Duration::from_millis(40)));
+
+    let mut coalesced = StopTiming::default();
+    coalesced.record_task_lookup(Duration::from_millis(1));
+    coalesced.record_cancel(Duration::from_millis(10));
+    let poll = coalesced.record_until_poll(Duration::from_millis(3));
+    coalesced.observe_cancelled(poll, Duration::from_millis(150));
+    coalesced.record_result(Duration::from_millis(150));
+    let report = coalesced.format_report(None);
+    assert!(report.contains("cancelled=150ms@poll=1(+140ms) result=150ms(+140ms/+0ms)"), "{report}");
+}
+
+#[test]
+fn stop_timing_handles_partial_timeouts_non_monotonic_deltas_and_read_errors() {
+    // 1. Until timeout before Cancelled is observed.
+    let mut before_cancel = StopTiming::default();
+    before_cancel.record_task_lookup(Duration::from_millis(8));
+    before_cancel.record_cancel(Duration::from_millis(19));
+    for _ in 0..400 {
+        before_cancel.record_until_poll(Duration::from_millis(1));
+    }
+    before_cancel.record_until_timeout(Duration::from_millis(2_410));
+    let diag = TaskDiagSnapshot {
+        task_count: 1,
+        status: Some(TaskStatus::Running),
+        receipts: Some(1),
+        last_receipt_phase: Some(OpPhase::Attempted),
+        cancel_event_state: Some(EventState::Received),
+        result_messages: 0,
+        ..TaskDiagSnapshot::default()
+    };
+    let report = before_cancel.format_report(Some(&diag));
+    assert!(report.contains("total=2410ms"), "{report}");
+    assert!(report.contains("cancelled=none@poll=none(none) result=none(none/none) until_timeout=2410ms"), "{report}");
+    assert!(report.contains("until_polls=400 get=400ms/max=1ms"), "{report}");
+    assert!(report.contains("status=Running receipts=1(last=Attempted) cancel_ev=Received results=0"), "{report}");
+
+    // 2. Until timeout after Cancelled before result.
+    let mut after_cancel = StopTiming::default();
+    after_cancel.record_task_lookup(Duration::from_millis(6));
+    after_cancel.record_cancel(Duration::from_millis(24));
+    let p1 = after_cancel.record_until_poll(Duration::from_millis(2));
+    after_cancel.observe_cancelled(p1, Duration::from_millis(45));
+    after_cancel.record_until_timeout(Duration::from_millis(2_500));
+    let after_report = after_cancel.format_report(None);
+    assert!(
+        after_report.contains("total=2500ms")
+            && after_report.contains("cancelled=45ms@poll=1(+21ms) result=none(none/none) until_timeout=2500ms"),
+        "{after_report}"
+    );
+
+    // 3. Exit loop exhaustion (all_dead == false still records total/post_assert) + non-monotonic synthetic timestamps must saturate to 0ms without panicking.
+    let mut non_mono = StopTiming::default();
+    non_mono.record_task_lookup(Duration::from_millis(100));
+    non_mono.record_cancel(Duration::from_millis(50));
+    non_mono.observe_cancelled(1, Duration::from_millis(40));
+    non_mono.record_result(Duration::from_millis(30));
+    non_mono.record_exit_poll();
+    assert!(alive_with_probe(201, &mut non_mono, |_| KillProbe::Present, |_, _| ("R+\n".into(), Duration::from_millis(9))));
+    non_mono.record_post_kill_assert(Duration::from_millis(2_650));
+    let long_err = format!("failed\n{}", "é".repeat(160));
+    let err_diag = TaskDiagSnapshot {
+        read_error: Some(truncate_diag_error(&long_err, STOP_DIAG_MAX_ERROR_CHARS)),
+        ..TaskDiagSnapshot::default()
+    };
+    let report = non_mono.format_report(Some(&err_diag));
+    assert!(report.contains("total=2650ms"), "{report}");
+    assert!(report.contains("cancel=50ms(+0ms) cancelled=40ms@poll=1(+0ms) result=30ms(+0ms/+0ms)"), "{report}");
+    assert!(report.contains("exited=none(none) post_assert=2650ms(none)"), "{report}");
+    assert!(report.contains("ps=1(live=1,zombie=0,empty=0,9ms/max=9ms)"), "{report}");
+    assert!(report.contains("task_err=failed "), "{report}");
+    assert!(report.ends_with("..."), "{report}");
+    assert!(!report.contains('\n'), "diagnostic output must stay single-line: {report}");
+}
+
+#[test]
+fn stop_timing_alive_with_probe_accounts_for_kill_ps_outcomes_and_short_circuits() {
+    let mut timing = StopTiming::default();
+    assert!(!alive_with_probe(10, &mut timing, |_| KillProbe::Gone { eperm: true }, |_, _| panic!("ps must not run")));
+    assert!(!alive_with_probe(11, &mut timing, |_| KillProbe::Present, |_, _| ("  \n".into(), Duration::from_millis(6))));
+    assert!(!alive_with_probe(12, &mut timing, |_| KillProbe::Present, |_, _| ("ZN+\n".into(), Duration::from_millis(14))));
+    assert!(alive_with_probe(13, &mut timing, |_| KillProbe::Present, |_, _| ("S\n".into(), Duration::from_millis(9))));
+    assert_eq!(timing.alive_calls, 4);
+    assert_eq!(timing.kill_eperm, 1);
+    assert_eq!(timing.ps_calls, 3);
+    assert_eq!(timing.ps_empty, 1);
+    assert_eq!(timing.ps_zombie, 1);
+    assert_eq!(timing.ps_live, 1);
+    assert_eq!(timing.ps_elapsed, Duration::from_millis(29));
+    assert_eq!(timing.ps_max, Duration::from_millis(14));
+
+    // Confirm `.all(|pid| !alive_with_probe(...))` short-circuits on the first live PID.
+    let mut sc = StopTiming::default();
+    let pids = [301, 302];
+    let all_dead = pids.iter().all(|pid| {
+        !alive_with_probe(
+            *pid,
+            &mut sc,
+            |p| {
+                assert_eq!(p, 301, "second PID must not be probed after first PID is live");
+                KillProbe::Present
+            },
+            |_, _| ("S+\n".into(), Duration::from_millis(5)),
+        )
+    });
+    assert!(!all_dead);
+    assert_eq!(sc.alive_calls, 1);
+    assert_eq!(sc.ps_live, 1);
+}
+
+#[tokio::test]
+async fn stop_timing_inspect_task_diag_reads_non_dispatch_fixture_without_panicking() {
+    let fixture = Fixture::new();
+    // 0 tasks: must not panic or expect tasks.len() == 1.
+    let empty = inspect_task_diag(&fixture.host, &fixture.id, "task-missing");
+    assert_eq!(empty.read_error, None);
+    assert_eq!(empty.task_count, 0);
+    assert_eq!(empty.status, None);
+    assert_eq!(empty.receipts, None);
+    assert_eq!(empty.cancel_event_state, None);
+
+    // 1 synthetic task + receipt + Cancel event + result message (no worker started, no dispatch).
+    fixture.host.change_assistant(&fixture.id, |assistant| {
+        assistant.tasks.push(PersonalTask {
+            responsibility_id: None,
+            deleted_at: None,
+            id: "task-1".into(),
+            goal: "Synthetic stop diag".into(),
+            completion_criteria: vec![],
+            target_host: "vps-test".into(),
+            status: TaskStatus::Running,
+            operation: None,
+            decision: None,
+            receipts: vec![OperationReceipt {
+                op_id: "op-1".into(),
+                params_hash: "hash".into(),
+                phase: OpPhase::Attempted,
+                started_at: 1,
+                finished_at: None,
+                exit_code: None,
+                output_excerpt: String::new(),
+                output_hash: None,
+                rerun_after_restart: false,
+                note: None,
+                process: None,
+            }],
+            from_event: "ev-1".into(),
+            max_attempts: 1,
+            created_at: 1,
+            updated_at: 1,
+            last_update: None,
+            class: ToolClass::Read,
+            kind: TaskKind::Command,
+            wait: None,
+            runs_done: 0,
+            parent: None,
+            schedule_id: None,
+            assignment: None,
+        });
+        assistant.post("assistant", "result", "Synthetic stopped".into(), Some("task-1".into()), None, 2);
+        Ok(())
+    }).unwrap();
+    fixture.host.personal_cancel(&fixture.id, "req-cancel-1", "task-1").unwrap();
+
+    let populated = inspect_task_diag(&fixture.host, &fixture.id, "task-1");
+    assert_eq!(populated.read_error, None);
+    assert_eq!(populated.task_count, 1);
+    assert_eq!(populated.status, Some(TaskStatus::Running));
+    assert_eq!(populated.receipts, Some(1));
+    assert_eq!(populated.last_receipt_phase, Some(OpPhase::Attempted));
+    assert_eq!(populated.cancel_event_state, Some(EventState::Received));
+    assert_eq!(populated.result_messages, 1);
+
+    // 2 tasks + missing assistant error path must remain panic-free.
+    fixture.host.change_assistant(&fixture.id, |assistant| {
+        let mut second = assistant.tasks[0].clone();
+        second.id = "task-2".into();
+        second.status = TaskStatus::Cancelled;
+        assistant.tasks.push(second);
+        Ok(())
+    }).unwrap();
+    let multi = inspect_task_diag(&fixture.host, &fixture.id, "task-2");
+    assert_eq!(multi.task_count, 2);
+    assert_eq!(multi.status, Some(TaskStatus::Cancelled));
+
+    let missing_assistant = inspect_task_diag(&fixture.host, "no-such-assistant", "task-1");
+    assert!(missing_assistant.read_error.is_some());
+    let report = StopTiming::default().format_report(Some(&missing_assistant));
+    assert!(report.contains("task_err="), "{report}");
+}
+
 #[cfg(unix)]
 async fn wait_for_file(path: &std::path::Path) -> String {
     for _ in 0..400 {
@@ -1615,15 +2140,61 @@ async fn stop_task_kills_the_running_command_and_everything_it_started() {
     assert!(pids.iter().all(|pid| alive(*pid)), "the command and its child are running");
 
     let started = std::time::Instant::now();
-    fixture.host.personal_cancel(&fixture.id, "mac-2", &fixture.task().id).unwrap();
-    fixture.until("the stop is recorded", |a| a.messages.iter().any(|m| m.kind == "result")).await;
+    let mut timing = StopTiming::default();
+    let task_id = fixture.task().id;
+    timing.record_task_lookup(started.elapsed());
+    fixture.host.personal_cancel(&fixture.id, "mac-2", &task_id).unwrap();
+    timing.record_cancel(started.elapsed());
+    let mut saw_result = false;
+    let mut last_seen = None;
     for _ in 0..400 {
-        if pids.iter().all(|pid| !alive(*pid)) { break; }
+        let get_started = std::time::Instant::now();
+        let snapshot = fixture.get();
+        let get_elapsed = get_started.elapsed();
+        let elapsed = started.elapsed();
+        let poll = timing.record_until_poll(get_elapsed);
+        if snapshot.tasks.iter().any(|t| t.id == task_id && t.status == TaskStatus::Cancelled) {
+            timing.observe_cancelled(poll, elapsed);
+        }
+        if snapshot.messages.iter().any(|m| m.kind == "result") {
+            timing.record_result(elapsed);
+            saw_result = true;
+            break;
+        }
+        last_seen = Some(snapshot);
         tokio::time::sleep(Duration::from_millis(5)).await;
     }
-    assert!(pids.iter().all(|pid| !alive(*pid)), "the command and its child were killed: {pids:?}");
+    if !saw_result {
+        timing.record_until_timeout(started.elapsed());
+        let diag = last_seen.as_ref().map(|a| extract_task_diag(a, &task_id));
+        panic!(
+            "timed out waiting for: the stop is recorded ({})",
+            timing.format_report(diag.as_ref())
+        );
+    }
+    drop(last_seen);
+    for _ in 0..400 {
+        timing.record_exit_poll();
+        if pids.iter().all(|pid| !alive_traced(*pid, &mut timing)) {
+            timing.record_pids_exited(started.elapsed());
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    let all_dead = pids.iter().all(|pid| !alive_traced(*pid, &mut timing));
+    let elapsed = started.elapsed();
+    timing.record_post_kill_assert(elapsed);
+    assert!(
+        all_dead,
+        "the command and its child were killed: {pids:?} ({})",
+        timing.format_report(Some(&inspect_task_diag(&fixture.host, &fixture.id, &task_id)))
+    );
     // The command would run 300 s. A Mac busy with the whole suite can need several just to be asked.
-    assert!(started.elapsed() < Duration::from_secs(30), "stopped promptly, not after the command would have ended");
+    assert!(
+        elapsed < Duration::from_secs(30),
+        "stopped promptly, not after the command would have ended ({})",
+        timing.format_report(Some(&inspect_task_diag(&fixture.host, &fixture.id, &task_id)))
+    );
     let task = fixture.task();
     assert_eq!(task.status, TaskStatus::Cancelled);
     assert_eq!(task.receipts.len(), 1, "it ran once and wasn't started again");
@@ -2397,6 +2968,23 @@ fn a_bad_delegation_is_counted_and_the_rest_of_the_reply_survives() {
 }
 
 #[tokio::test]
+async fn handoff_without_a_project_is_a_refusal_not_a_question() {
+    let f = Fixture::new();
+    let fake = Fake::new(true);
+    fake.say(r#"{"reply":"I started the job.","handoffDraft":{"brief":"Fix login"}}"#);
+    let sent = f.host.personal_send(&f.id, "no-project", "Delegate the login fix").unwrap();
+    f.drain(&fake.tools()).await;
+    let assistant = f.get();
+    let replies: Vec<_> = assistant.messages.iter()
+        .filter(|m| m.event_id.as_deref() == Some(sent.event_id.as_str()) && m.role == "assistant")
+        .map(|m| (m.kind.as_str(), m.text.as_str()))
+        .collect();
+    assert_eq!(replies, [("delegation_failed", "I haven’t started yet. Assign me a project in my settings on your computer, then ask again.")]);
+    assert!(assistant.pending_handoffs.is_empty());
+    assert!(f.host.assistant_tasks.list(None).unwrap().is_empty());
+}
+
+#[tokio::test]
 async fn a_bad_delegation_gets_one_plain_failure_instead_of_raw_json() {
     let f=Fixture::new();f.project_chat(crate::personal_workspace::ProjectTools::Ask);
     let fake=Fake::new(true);
@@ -2407,7 +2995,7 @@ async fn a_bad_delegation_gets_one_plain_failure_instead_of_raw_json() {
     assert!(!a.messages.iter().any(|m|m.text.contains("\"delegations\"")||m.text=="…"),"{:?}",a.messages.iter().map(|m|&m.text).collect::<Vec<_>>());
     // The unreadable job doesn't fail the request: Alfred asks the one thing
     // your words didn't say, in a sentence.
-    assert!(a.messages.iter().any(|m|m.role=="assistant"&&m.text=="New thread, or add it to Checkout fix?"),"{:?}",a.messages.iter().map(|m|&m.text).collect::<Vec<_>>());
+    assert!(a.messages.iter().any(|m|m.role=="assistant"&&m.kind=="chat"&&m.text=="New thread, or add it to Checkout fix?"),"{:?}",a.messages.iter().map(|m|&m.text).collect::<Vec<_>>());
     assert_eq!(a.pending_handoffs.len(),1);
     assert!(f.host.assistant_tasks.list(None).unwrap().is_empty());
 }
@@ -2423,7 +3011,7 @@ async fn a_saved_plan_names_the_worker_and_project_and_links_its_task() {
     let a=f.get();
     let note=a.messages.iter().find(|m|m.task_id.as_deref()==Some(task.id.as_str())).unwrap();
     assert_eq!((note.role.as_str(),note.kind.as_str()),("assistant","chat"));
-    assert_eq!(note.text,"Adding this to **Checkout fix** in slice with Jigga · read-only");
+    assert_eq!(note.text,"I’m asking Jigga to continue in **Checkout fix** in slice with read-only access.");
     assert_eq!(a.messages.iter().filter(|m|m.role=="assistant" && m.event_id==note.event_id).count(),1,"one saved handoff sentence, without a redundant queued bubble");
     assert!(a.announcement_receipts.values().any(|r|r.task_id==task.id && r.message_id==note.id));
     let monitor=f.host.monitor_get("w1").unwrap().unwrap();
@@ -2459,6 +3047,43 @@ async fn delegation_catalog_uses_saved_project_chats_and_canonical_aliases() {
 fn lifecycle_personal_deleted_marker_survives_roundtrip() {
     let task: PersonalTask = serde_json::from_value(serde_json::json!({"id":"pt-1","goal":"test","completionCriteria":[],"targetHost":"h","status":"cancelled","fromEvent":"pe-1","maxAttempts":3,"createdAt":0,"updatedAt":0,"deletedAt":123})).unwrap();
     assert_eq!(serde_json::to_value(&task).unwrap()["deletedAt"], 123);
+}
+
+#[tokio::test]
+async fn paired_reply_stop_checks_owner_event_and_original_request_atomically() {
+    use serde_json::json;
+    let f = Fixture::new();
+    let invoke = |cmd: &str, args| f.host.call_from_confined_device(
+        json!({"cmd":cmd,"args":args}),
+        crate::Caller::in_process(apex_core::GeneratedUiCapability::Unsupported),
+        "paired-phone".into(), Arc::new(|| Ok(())),
+    );
+    let sent = invoke("personal_send_checked", json!({
+        "assistantId":f.id, "expectedHostId":"vps-test", "afterEvent":0,
+        "requestId":"voice:first", "text":"First question"
+    })).await.unwrap();
+    let other = f.host.personal_send(&f.id, "typed:second", "Second question").unwrap();
+    let stop = json!({
+        "assistantId":f.id, "expectedHostId":"vps-test", "requestId":"stop-first",
+        "eventId":sent["eventId"], "expectedRequestId":"voice:first"
+    });
+    let before = f.get().revision;
+    for (key, value) in [
+        ("expectedHostId", Some("other")), ("expectedRequestId", Some("typed:second")),
+        ("eventId", Some(other.event_id.as_str())), ("expectedHostId", None), ("expectedRequestId", None),
+    ] {
+        let mut invalid = stop.clone();
+        if let Some(text) = value { invalid[key] = json!(text); }
+        else { invalid.as_object_mut().unwrap().remove(key); }
+        assert!(invoke("personal_reply_cancel", invalid).await.is_err());
+        assert_eq!(f.get().revision, before);
+    }
+    invoke("personal_reply_cancel", stop.clone()).await.unwrap();
+    invoke("personal_reply_cancel", stop).await.unwrap();
+    let updated = f.get();
+    assert_eq!(updated.events.iter().filter(|e| e.request_id == "stop-first").count(), 1);
+    assert_eq!(updated.events.iter().find(|e| e.request_id == "voice:first").unwrap().state, EventState::Failed);
+    assert_eq!(updated.events.iter().find(|e| e.id == other.event_id).unwrap().state, EventState::Received);
 }
 
 #[tokio::test]
@@ -3261,7 +3886,7 @@ async fn task_record_contains_no_saved_reply_payload() {
     let event = assistant.events.iter().find(|event| event.id == accepted.event_id).unwrap();
     assert_eq!(event.state, EventState::Done);
     let prepared = event.saved_reply.as_ref().expect("the real completion was saved privately");
-    assert!(prepared.reply.starts_with("Adding this to"),"the reply is the host-written plan: {}",prepared.reply);
+    assert!(prepared.reply.starts_with("I’m asking Jigga to continue in **Checkout fix** in slice"),"the reply is the host-written plan: {}",prepared.reply);
     assert!(prepared.helpers.iter().any(|assignment| assignment.contains(PRIVATE)));
     assert!(prepared.remember.iter().any(|fact| fact["text"].as_str().is_some_and(|text| text.contains(PRIVATE))));
     let personal_disk = std::fs::read_to_string(crate::authority_file::fixture_path(
@@ -3357,7 +3982,7 @@ async fn restart_partial_delegation_batch_uses_saved_reply() {
     prepared.helpers=vec!["PRIVATE_HELPER_SENTINEL".into()];prepared.remember=vec![serde_json::json!({"text":"PRIVATE_MEMORY_SENTINEL","explicit":true})];
     f.host.change_assistant(&f.id,|a|{let e=a.events.iter_mut().find(|e|e.id==accepted.event_id).unwrap();e.state=EventState::Processing;e.computer_started=true;e.saved_reply=Some(prepared.clone());Ok(())}).unwrap();
     let frozen=&prepared.delegations[0];
-    f.host.prepare_personal_delegation_with_preparation(crate::assistant_delegation::DelegationInput {assistant_id:f.id.clone(),project:project.clone(),source_event_id:accepted.event_id.clone(),delegation_id:frozen.delegation_id.clone(),brief:frozen.brief.clone(),destination:frozen.destination.clone(),mode:frozen.mode,review_criteria:vec![],expected_revision:f.get().revision},Some(123),owner.clone(),monitor.revision, false).unwrap();
+    f.host.prepare_personal_delegation_with_preparation(crate::assistant_delegation::DelegationInput {assistant_id:f.id.clone(),project:project.clone(),source_event_id:accepted.event_id.clone(),delegation_id:frozen.delegation_id.clone(),brief:frozen.brief.clone(),destination:frozen.destination.clone(),mode:frozen.mode,review_criteria:vec![],expected_revision:f.get().revision},Some(123),owner.clone(),monitor.revision, false, None).unwrap();
     let before=f.host.assistant_tasks.list(None).unwrap();assert_eq!(before.len(),1);assert!(before[0].announcement_gate.as_ref().unwrap().released_at_ms.is_none());
     f.restart();let fake=Fake::new(true);f.host.personal_step(&fake.tools()).await.unwrap();
     let tasks=f.host.assistant_tasks.list(None).unwrap();assert_eq!(tasks.len(),3);assert!(tasks.iter().all(|t|t.attempts.is_empty() && t.announcement_gate.as_ref().unwrap().released_at_ms.is_some()));
@@ -3444,7 +4069,7 @@ async fn a_fresh_human_handoff_after_an_old_report_requires_explicit_routing() {
     assert!(f.host.assistant_tasks.list(None).unwrap().is_empty());
     let planned=f.get().pending_handoffs[0].clone();
     assert_eq!(planned.missing,HandoffSlot::Confirm);
-    assert_eq!(planned.plan.as_deref(),Some("Add this to Checkout fix in slice with Jigga · read-only"));
+    assert_eq!(planned.plan.as_deref(),Some("Should I ask Jigga to continue in “Checkout fix” in slice with read-only access"));
     assert_eq!(planned.brief,original,"the brief is still only the human's words");
     let receipt=f.host.personal_handoff_select_impl(HandoffSelectInput{assistant_id:f.id.clone(),request_id:"tap-start".into(),draft_id:planned.id.clone(),expected_draft_revision:planned.revision,slot:HandoffSlot::Confirm,selection:HandoffSelection::Confirm,owner:None}).unwrap();
     let task=f.host.assistant_tasks.get(receipt.task_id.as_deref().unwrap()).unwrap().unwrap();
@@ -3490,27 +4115,89 @@ async fn saved_completion_is_claimed_before_an_older_fresh_model_turn() {
 }
 
 fn delegated_report_publish_fixture(f: &Fixture) -> crate::assistant_tasks::AssistantTask {
+    publish_worker_output(f, "Saved findings before cleanup")
+}
+
+fn publish_worker_output(f: &Fixture, output: &str) -> crate::assistant_tasks::AssistantTask {
     use crate::assistant_tasks::{AssistantLineage, HandoffPreparation, TaskDestination, TaskMode, TaskOutcome, TaskOwner, TaskStatus as DelegatedStatus};
     let project=f.project_chat(crate::personal_workspace::ProjectTools::Full);
     let owner=TaskOwner {workspace_id:project.workspace_id.clone(),cwd:project.cwd.clone(),host_id:project.host_id.clone(),conversation_id:"coordinator".into()};
     let destination=TaskDestination {thread_id:Some(THREAD.into()),workers:vec!["jigga".into()],new_thread:false,new_thread_title:None};
     let task=f.host.assistant_tasks.prepare_handoff(HandoffPreparation {
         request_id:"report-publish-race".into(),batch_id:"report-publish-race".into(),owner:owner.clone(),revision:1,
-        original_request:"Inspect the project".into(),brief:"Inspect the project".into(),destination:destination.clone(),mode:TaskMode::ReadOnly,review_criteria:vec![],
+        original_request:"Let me pick the name and who gets it.".into(),brief:"Inspect the project".into(),destination:destination.clone(),mode:TaskMode::ReadOnly,review_criteria:vec![],
         lineage:Some(AssistantLineage {assistant:crate::personal_workspace::AssistantRef {host_id:f.get().host_id,assistant_id:f.id.clone()},project,source_event_id:"report-source".into(),delegation_id:"report-publish-race".into()}),context:None,
     }).unwrap();
     let task=f.host.assistant_tasks.set_destination(&task.id,task.revision,&owner,destination,"Inspect the project".into()).unwrap();
     let (task,run)=f.host.assistant_tasks.begin_attempt(&task.id,task.revision,&owner).unwrap();
-    let task=f.host.assistant_tasks.finish_attempt(&task.id,&run,TaskOutcome {status:DelegatedStatus::ReadyForReview,result:Some("Saved findings before cleanup".into()),result_data:None,usage:None}).unwrap();
+    let task=f.host.assistant_tasks.finish_attempt(&task.id,&run,TaskOutcome {status:DelegatedStatus::ReadyForReview,result:Some(output.into()),result_data:None,usage:None}).unwrap();
     f.host.change_assistant(&f.id,|a| {a.budget.daily_limit_micros=None;a.budget.unknown_cost_ok=true;Ok(())}).unwrap();
     f.host.reconcile_delegation_results().unwrap();
     task
 }
 
+#[tokio::test]
+async fn recovered_worker_controls_never_claim_an_outcome_or_offer_a_missing_control() {
+    let mut f = Fixture::new();
+    let task = delegated_report_publish_fixture(&f);
+    let task = f.host.assistant_tasks.bind_execution(&task.id, task.revision, &task.owner, THREAD.into(), task.mode, None).unwrap();
+    let fake = Fake::new(true);
+    let notice = "I didn’t send that instruction to the worker. Check the original project conversation for the latest update.";
+    for (request, tool, text, steps) in [("stop", "room.stop", "The worker stopped.", None), ("resume", "room.resume", "I finished the lookup.", Some(1))] {
+        let sent = f.host.personal_send(&f.id, request, "Check the worker").unwrap();
+        let mut saved = saved_reply_fixture(text);
+        saved.helpers.clear();
+        saved.remember.clear();
+        saved.proposed_schedule = None;
+        saved.step_count = steps;
+        if steps.is_some() { saved.dropped_notice = "The other action did not start.".into(); }
+        saved.proposed_task = Some(serde_json::json!({"tool":tool,"argv":[THREAD,"jigga"]}));
+        f.host.change_assistant(&f.id, |a| {
+            let event = a.events.iter_mut().find(|e| e.id == sent.event_id).unwrap();
+            event.state = EventState::Processing;
+            event.saved_reply = Some(saved.clone());
+            Ok(())
+        }).unwrap();
+        f.restart();
+        for _ in 0..2 {
+            f.host.recover_saved_reply(&fake.tools(), &f.id, &sent.event_id, "Check the worker", saved.clone(), None).unwrap();
+        }
+        let a = f.get();
+        let lines: Vec<_> = a.messages.iter().filter(|m| m.event_id.as_ref() == Some(&sent.event_id) && m.role != "human").map(|m| m.text.as_str()).collect();
+        let expected = if steps.is_some() { format!("{notice}\n\nMy earlier draft may be out of date.\nThe other action did not start.\n\n{text}") } else { notice.to_owned() };
+        assert_eq!(lines, vec![expected.as_str()]);
+        assert!(a.tasks.is_empty());
+        assert_eq!(f.host.assistant_tasks.get(&task.id).unwrap().as_ref(), Some(&task));
+        assert_eq!(fake.runs(), 0);
+    }
+}
+
+#[tokio::test]
+async fn short_worker_answer_reaches_alfred_without_reopening_the_routing_question() {
+    let f = Fixture::new();
+    let result = "75 extra pixels.\n10×10 minus 5×5.";
+    let task = publish_worker_output(&f, result);
+    let fake = Fake::new(true);
+    fake.say(r#"{"reply":"Who should I send it to?"}"#);
+    f.drain(&fake.tools()).await;
+    f.host.reconcile_delegation_results().unwrap();
+    f.drain(&fake.tools()).await;
+    assert_eq!(fake.reason_calls.load(Ordering::SeqCst), 0);
+    let a = f.get();
+    let reports = a.messages.iter().filter(|m| m.task_id.as_deref() == Some(task.id.as_str())).collect::<Vec<_>>();
+    assert_eq!(reports.len(), 1);
+    let answer = reports[0];
+    assert_eq!(answer.event_id.as_deref(), Some("report-source"));
+    assert_eq!(answer.outside, Some(OutsideSource::Report));
+    assert!(answer.text.contains("> 75 extra pixels.\n> 10×10 minus 5×5."), "{}", answer.text);
+    assert!(!answer.text.contains('?'));
+    assert!(a.pending_handoffs.is_empty());
+}
+
 async fn delegated_report_publish_after_change(change: &str) {
     use crate::assistant_tasks::TaskStatus as DelegatedStatus;
     let f=Fixture::new();
-    let task=delegated_report_publish_fixture(&f);
+    let task=publish_worker_output(&f, &"Saved findings before cleanup. ".repeat(90));
     let event_id=f.get().events.iter().find(|e|e.request_id.starts_with("internal:delegated-report:")).unwrap().id.clone();
     let started=Arc::new(tokio::sync::Notify::new());
     let release=Arc::new(tokio::sync::Notify::new());
@@ -3529,6 +4216,11 @@ async fn delegated_report_publish_after_change(change: &str) {
     tokio::time::timeout(Duration::from_secs(5),started.notified()).await.expect("summary reached the provider barrier");
     if change=="retry" {
         f.host.assistant_tasks.begin_attempt(&task.id,task.revision,&task.owner).unwrap();
+    } else if change=="interrupted" {
+        f.host.change_assistant(&f.id, |a| {
+            a.events.iter_mut().find(|e| e.id == event_id).unwrap().state = EventState::Failed;
+            Ok(())
+        }).unwrap();
     } else if change!="unchanged" {
         let task=f.host.assistant_tasks.transition(&task.id,task.revision,&task.owner,DelegatedStatus::Cancelled,None).unwrap();
         let target=serde_json::json!({"source":"delegated","taskId":task.id,"revision":task.revision});
@@ -3542,7 +4234,7 @@ async fn delegated_report_publish_after_change(change: &str) {
     assert!(tokio::time::timeout(Duration::from_secs(5),summary).await.unwrap().unwrap().unwrap());
     let assistant=f.get();
     assert_eq!(assistant.messages.iter().filter(|m|m.text.contains("LATE_REPORT_BODY_SENTINEL")).count(),usize::from(change=="unchanged"),"{change}: only a current task's summary can be published");
-    assert_eq!(assistant.events.iter().find(|e|e.id==event_id).unwrap().state,EventState::Done,"discarding stale output must settle its event");
+    assert_eq!(assistant.events.iter().find(|e|e.id==event_id).unwrap().state,if change=="interrupted" { EventState::Failed } else { EventState::Done },"discarding stale output must settle its event");
     assert_eq!(assistant.costs.iter().filter(|c|c.purpose=="summary" && c.micros==Some(37)).count(),1,"discarding stale output must retain its actual model cost once");
     let (prompt,_)=context::assemble_seen(&assistant,"What is next?",now(),&[]);
     assert_eq!(prompt.contains("LATE_REPORT_BODY_SENTINEL"),change=="unchanged","late findings cannot reenter future model context");
@@ -3562,6 +4254,11 @@ async fn delegated_report_publish_after_delete_does_not_resurrect_content() {
 #[tokio::test]
 async fn delegated_report_publish_after_retry_does_not_publish_the_old_run() {
     delegated_report_publish_after_change("retry").await;
+}
+
+#[tokio::test]
+async fn delegated_report_publish_after_interruption_records_the_summary_cost_once() {
+    delegated_report_publish_after_change("interrupted").await;
 }
 
 #[tokio::test]
@@ -3727,12 +4424,36 @@ async fn bad_prefilled_worker_is_cleared_at_the_thread_step_instead_of_starting(
 }
 
 #[tokio::test]
+async fn replaying_a_rejected_worker_selection_cannot_start_after_the_limit_changes() {
+    use crate::personal_handoff::{HandoffSelectInput, HandoffSelection, HandoffSlot};
+    let f = Fixture::new();
+    let project = f.project_chat(crate::personal_workspace::ProjectTools::Full);
+    f.full_access();
+    let draft = handoff_draft(&f, &project, "limit-hold", on_thread(&[]));
+    let input = HandoffSelectInput {
+        assistant_id:f.id.clone(), request_id:"old-choice".into(), draft_id:draft.id.clone(),
+        expected_draft_revision:draft.revision, slot:HandoffSlot::Workers,
+        selection:HandoffSelection::Workers { worker_ids:vec!["jigga".into()] }, owner:None,
+    };
+    f.host.change_assistant(&f.id, |a| { a.budget.daily_limit_micros = Some(0); Ok(()) }).unwrap();
+    assert!(f.host.personal_handoff_select_impl(input.clone()).is_err());
+    let held = f.get().pending_handoffs[0].clone();
+    assert!(held.revision > draft.revision);
+    f.host.change_assistant(&f.id, |a| { a.budget.daily_limit_micros = None; Ok(()) }).unwrap();
+    assert!(f.host.personal_handoff_select_impl(input.clone()).is_err());
+    assert!(f.host.assistant_tasks.list(None).unwrap().is_empty());
+    let new = HandoffSelectInput {request_id:"new-choice".into(), expected_draft_revision:held.revision, ..input};
+    assert!(f.host.personal_handoff_select_impl(new).unwrap().task_id.is_some());
+    assert_eq!(f.host.assistant_tasks.list(None).unwrap().len(), 1);
+}
+
+#[tokio::test]
 async fn failed_start_can_be_corrected_without_a_duplicate_task_or_announcement() {
     use crate::personal_handoff::{HandoffSelectInput,HandoffSelection,HandoffSlot};
     let f=Fixture::new(); let project=f.project_chat(crate::personal_workspace::ProjectTools::Full); f.full_access();
     let draft=handoff_draft(&f,&project,"retry",on_thread(&[]));
     // What ac032649 did with "Probe": a start the host made that admitted nothing.
-    let failed=f.host.commit_resolved_personal_handoff(&f.id,&draft.source_event_id,draft.brief.clone(),project.clone(),on_thread(&["ghost"]),draft.mode,"I'll hand this to Ghost in slice.".into());
+    let failed=f.host.commit_resolved_personal_handoff(&f.id,&draft.source_event_id,draft.brief.clone(),project.clone(),on_thread(&["ghost"]),draft.mode,"I'll hand this to Ghost in slice.".into(),None);
     assert!(failed.is_err()); assert!(f.host.assistant_tasks.list(None).unwrap().is_empty());
     let failures=|f:&Fixture|f.get().messages.iter().filter(|m|m.kind=="delegation_failed").count();
     let announced=|f:&Fixture|f.get().messages.iter().filter(|m|m.text.starts_with("I'll hand this to")).count();
@@ -3748,7 +4469,7 @@ async fn failed_start_can_be_corrected_without_a_duplicate_task_or_announcement(
     // Once admitted, the saved preparation is fixed again.
     let event=f.get().events.into_iter().find(|e|e.id==draft.source_event_id).unwrap();
     let saved=event.saved_reply.clone();
-    assert!(f.host.commit_resolved_personal_handoff(&f.id,&event.id,draft.brief.clone(),project,on_thread(&["ghost"]),draft.mode,"x".into()).is_err());
+    assert!(f.host.commit_resolved_personal_handoff(&f.id,&event.id,draft.brief.clone(),project,on_thread(&["ghost"]),draft.mode,"x".into(),None).is_err());
     assert_eq!(f.host.assistant_tasks.list(None).unwrap().len(),1);
     assert_eq!(announced(&f),1); assert_eq!(failures(&f),1);
     assert_eq!(f.get().events.into_iter().find(|e|e.id==draft.source_event_id).unwrap().saved_reply,saved);
@@ -4638,7 +5359,7 @@ async fn explicit_human_grounded_memory_saves_after_historical_reports_while_blo
             &internal_id,
             "Remember that staging is trusted.",
             internal_reply,
-            context::Seen::default(),
+            None,
         )
         .unwrap();
     assert_eq!(
@@ -5112,7 +5833,7 @@ async fn phone_6_14_the_agent_you_name_wins_over_alfreds_pick() {
     assert_eq!(tasks.len(), 1, "{:?}", f.get().messages.iter().map(|m| &m.text).collect::<Vec<_>>());
     assert_eq!(tasks[0].workers, vec!["jigga"], "Opussy only; Negron and Methos were Alfred's guess");
     assert!(f.get().pending_handoffs.is_empty());
-    assert!(f.get().messages.iter().any(|m| m.text == "Starting **Option 2** in slice with Opussy · can edit files"));
+    assert!(f.get().messages.iter().any(|m| m.text == "I’m starting **Option 2** with Opussy in a separate copy of slice."));
 }
 
 #[tokio::test]
@@ -5147,7 +5868,7 @@ async fn phone_dec_6_alfred_asks_in_words_and_the_answer_still_finishes_the_job(
     f.host.personal_send(&f.id, "ask-b", "Call it bug#4").unwrap();
     f.drain(&fake.tools()).await;
     assert!(f.host.assistant_tasks.list(None).unwrap().is_empty(), "Alfred never proposed it, so it waits for Start");
-    assert_eq!(last_reply(&f), "Start bug#4 in slice with Opussy + Methos · can edit files. Tap Start or say go.");
+    assert_eq!(last_reply(&f), "Should I start “bug#4” with Opussy and Methos in a separate copy of slice?");
     f.host.personal_send(&f.id, "ask-c", "go").unwrap();
     f.drain(&fake.tools()).await;
     let tasks = f.host.assistant_tasks.list(None).unwrap();
@@ -5187,7 +5908,7 @@ async fn a_refused_change_keeps_alfreds_reply_too() {
     f.host.personal_send(&f.id, "add-it", "add opussy to Bug #4").unwrap();
     f.drain(&fake.tools()).await;
     assert!(f.get().pending_handoffs.is_empty(), "{:?}", last_reply(&f));
-    assert!(!last_reply(&f).contains("Tap Start"), "{}", last_reply(&f));
+    assert!(!last_reply(&f).contains("Start Bug #4"), "{}", last_reply(&f));
 }
 
 /// Looking up the agents first is only a read: the job is still held.
@@ -5203,7 +5924,7 @@ async fn a_read_before_alfreds_question_still_holds_the_job() {
     assert_eq!(f.get().pending_handoffs.len(), 1);
     f.host.personal_send(&f.id, "list-first-b", "Call it bug#4").unwrap();
     f.drain(&fake.tools()).await;
-    assert_eq!(last_reply(&f), "Start bug#4 in slice with Opussy + Methos · can edit files. Tap Start or say go.");
+    assert_eq!(last_reply(&f), "Should I start “bug#4” with Opussy and Methos in a separate copy of slice?");
 }
 
 #[tokio::test]
@@ -5226,11 +5947,11 @@ async fn an_agent_that_cant_use_a_separate_copy_gets_one_suggestion_and_yes_star
     alfred_says(&fake, serde_json::json!({"reply":"On it.","delegations":[{"project":project,"brief":"Fix bug 5","destination":{"threadId":null,"workers":["forge"],"newThread":true,"newThreadTitle":"Bug #5"},"mode":"isolated"}]}));
     f.host.personal_send(&f.id, "negron", "put negron on bug #5 in a new thread").unwrap();
     f.drain(&fake.tools()).await;
-    assert_eq!(last_reply(&f), "Negron can't work in a separate copy of slice. Use Opussy instead?");
+    assert_eq!(last_reply(&f), "Negron can’t work in a separate copy of slice. Should I start “Bug #5” with Opussy in a separate copy of slice?");
     assert!(f.host.assistant_tasks.list(None).unwrap().is_empty(), "nothing starts until you say yes");
     let draft = f.get().pending_handoffs[0].clone();
     assert_eq!(draft.missing, crate::personal_handoff::HandoffSlot::Confirm);
-    assert_eq!(draft.plan.as_deref(), Some("Start Bug #5 in slice with Opussy · can edit files"));
+    assert_eq!(draft.plan.as_deref(), Some("Should I start “Bug #5” with Opussy in a separate copy of slice"));
     f.host.personal_send(&f.id, "negron-yes", "yes").unwrap();
     f.drain(&fake.tools()).await;
     let tasks = f.host.assistant_tasks.list(None).unwrap();
@@ -5249,7 +5970,7 @@ async fn naming_another_agent_answers_the_suggestion() {
     f.drain(&fake.tools()).await;
     // A name changes the plan; it still waits for yes because a swap was offered.
     let draft = f.get().pending_handoffs[0].clone();
-    assert_eq!(draft.plan.as_deref(), Some("Start Bug #5 in slice with Methos · can edit files"));
+    assert_eq!(draft.plan.as_deref(), Some("Should I start “Bug #5” with Methos in a separate copy of slice"));
     assert!(f.host.assistant_tasks.list(None).unwrap().is_empty());
 }
 
@@ -5340,13 +6061,13 @@ async fn yes_rechecks_the_plan_like_a_tap() {
     alfred_says(&fake, serde_json::json!({"reply":"On it.","delegations":[{"project":project,"brief":"Fix bug 5","destination":{"threadId":null,"workers":["forge"],"newThread":true,"newThreadTitle":"Bug #5"},"mode":"isolated"}]}));
     f.host.personal_send(&f.id, "drift", "put negron on bug #5 in a new thread").unwrap();
     f.drain(&fake.tools()).await;
-    assert_eq!(f.get().pending_handoffs[0].plan.as_deref(), Some("Start Bug #5 in slice with Opussy · can edit files"));
+    assert_eq!(f.get().pending_handoffs[0].plan.as_deref(), Some("Should I start “Bug #5” with Opussy in a separate copy of slice"));
     // Opussy moves to Gemini after the plan was shown.
     let mut session = f.host.store().session().unwrap().unwrap();
     session["profiles"][0]["backend"] = serde_json::json!({"kind":"agent","tool":"gemini"});
     f.host.store().save_session(&session).unwrap();
     let reply = f.host.personal_handoff_follow_up(&f.get(), "drift-yes", "yes").unwrap();
-    assert_eq!(reply.as_deref(), Some("Something changed since that plan was shown. Look at the newest plan."));
+    assert!(reply.as_deref().is_some_and(|s|s.contains("plan changed") && s.contains("Methos") && s.contains("Bug #5") && s.ends_with('?')),"{reply:?}");
     assert!(f.host.assistant_tasks.list(None).unwrap().is_empty());
 }
 
@@ -5357,7 +6078,7 @@ async fn an_agent_you_named_who_cant_come_is_said_and_the_rest_waits_for_start()
     alfred_says(&fake, serde_json::json!({"reply":"Sure.","handoffDraft":{"brief":"Look","destination":{"threadId":THREAD,"workers":["jigga"],"newThread":false},"mode":"read_only"}}));
     f.host.personal_send(&f.id, "outsider", "get opussy and methos on it in checkout fix, no file changes").unwrap();
     f.drain(&fake.tools()).await;
-    assert_eq!(last_reply(&f), "Methos isn't in Checkout fix. Add this to Checkout fix in slice with Opussy · read-only. Tap Start or say go.");
+    assert_eq!(last_reply(&f), "Methos isn't in Checkout fix. Should I ask Opussy to continue in “Checkout fix” in slice with read-only access?");
     assert_eq!(f.get().pending_handoffs[0].missing, crate::personal_handoff::HandoffSlot::Confirm);
     assert!(f.host.assistant_tasks.list(None).unwrap().is_empty());
 }
@@ -5563,7 +6284,7 @@ async fn job_after_a_list_lookup_starts() {
     f.host.personal_send(&f.id, "list-job", "create a new thread called Login with opussy. Fix the login").unwrap();
     f.drain(&fake.tools()).await;
     assert_eq!(f.host.assistant_tasks.list(None).unwrap().len(), 1, "{}", last_reply(&f));
-    assert!(last_reply(&f).starts_with("Starting **Login**"), "{}", last_reply(&f));
+    assert!(last_reply(&f).starts_with("I’m starting **Login**"), "{}", last_reply(&f));
 }
 
 #[tokio::test]
@@ -5603,7 +6324,7 @@ async fn job_and_schedule_after_reading_waits_for_start() {
     assert!(f.get().schedules.is_empty());
     assert!(f.host.assistant_tasks.list(None).unwrap().is_empty());
     assert_eq!(f.get().pending_handoffs.len(), 1, "{reply}");
-    assert!(reply.starts_with("I didn't save the schedule, because") && reply.contains("\n\nStart Login in slice with Opussy") && reply.ends_with("Tap Start or say go."), "{reply}");
+    assert!(reply.starts_with("I didn't save the schedule, because") && reply.contains("\n\nShould I start “Login” with Opussy in a separate copy of slice") && reply.ends_with('?'), "{reply}");
 }
 
 #[tokio::test]
@@ -5772,7 +6493,7 @@ async fn a_job_that_pushes_out_other_actions_says_so_after_older_outside_text() 
         assert!(a.schedules.is_empty() && f.host.assistant_tasks.list(None).unwrap().is_empty());
         assert_eq!(a.facts[0].text, "The user likes tea");
         assert_eq!(a.pending_handoffs.len(), 1);
-        assert_eq!(last_reply(&f), "I didn't save the schedule or erase the memory, because outside content is earlier in this conversation. Ask me for just that and I'll do it.\n\nStart Login in slice with Opussy · can edit files. Tap Start or say go.");
+        assert_eq!(last_reply(&f), "I didn't save the schedule or erase the memory, because outside content is earlier in this conversation. Ask me for just that and I'll do it.\n\nShould I start “Login” with Opussy in a separate copy of slice?");
     }
 }
 
@@ -5787,7 +6508,7 @@ async fn a_job_that_pushes_out_a_memory_after_a_thread_read_gives_one_notice() {
     alfred_says(&fake, all);
     let reply = lookup_turn(&f, &fake, "read-remember", "create a new thread called Login with opussy. Fix the login, and remember I prefer Opussy for reviews").await;
     assert!(f.get().facts.is_empty());
-    assert_eq!(reply, "I didn't run the command or save that to memory, because I'd just read text written by others. Ask me for just that and I'll do it.\n\nStart Login in slice with Opussy · can edit files. Tap Start or say go.");
+    assert_eq!(reply, "I didn't run the command or save that to memory, because I'd just read text written by others. Ask me for just that and I'll do it.\n\nShould I start “Login” with Opussy in a separate copy of slice?");
 }
 
 /// "delete" in the message is about the thread, not a memory.
@@ -5929,7 +6650,7 @@ async fn a_command_after_a_lookup_and_older_outside_text_waits_for_an_ok() {
         assert_eq!(f.task().decision.unwrap().status, DecisionStatus::Open);
         assert_eq!(fake.runs(), 0);
         assert!(f.get().messages.iter().any(|m| m.kind == "approval"));
-        assert_eq!(last_chat(&f), "This needs your OK first, in the request below.\n\nMy original reply:\nRunning it now.", "restarted={restarted}");
+        assert_eq!(last_chat(&f), "I need your approval before I do that.\n\nMy original reply:\nRunning it now.", "restarted={restarted}");
     }
     assert_eq!(fake.reason_calls.load(Ordering::SeqCst), 2, "recovery makes no model call");
     let decision = f.task().decision.unwrap();
@@ -5950,7 +6671,7 @@ async fn a_schedule_after_a_lookup_and_older_outside_text_waits_for_an_ok() {
         if restarted { back_to_saved_reply(&mut f, &sent.event_id); f.drain(&fake.tools()).await; }
         let schedule = f.get().schedules.pop().unwrap();
         assert_eq!((schedule.status, schedule.next_at), (ScheduleStatus::Proposed, None), "restarted={restarted}");
-        assert_eq!(last_chat(&f), "This needs your OK first, in the request below or under Notifications.\n\nMy original reply:\nScheduled.", "restarted={restarted}");
+        assert_eq!(last_chat(&f), "I need your approval before setting up this schedule.\n\nMy original reply:\nScheduled.", "restarted={restarted}");
     }
     let decision = f.get().schedules[0].decision.clone().unwrap();
     f.host.personal_decide(&f.id, "ok-schedule", &decision.id, &decision.params_hash, true).unwrap();
@@ -5977,7 +6698,7 @@ async fn a_schedule_after_a_change_and_older_outside_text_waits_for_an_ok() {
 async fn helpers_after_a_lookup_and_older_outside_text_are_dropped_and_said() {
     const NOTICE: &str = "I didn't start the helpers, because outside content is earlier in this conversation. Ask me for just that and I'll do it.";
     // With a command that is kept, and with one Deck refuses.
-    for (argv, lead, rest) in [(serde_json::json!(["df", "-h"]), "This needs your OK first, in the request below. ", "My original reply:\nOn it."), (serde_json::json!([]), "", "I couldn't start that, so nothing is running.")] {
+    for (argv, lead, rest) in [(serde_json::json!(["df", "-h"]), "I need your approval before I do that. ", "My original reply:\nOn it."), (serde_json::json!([]), "", "I couldn't start that, so nothing is running.")] {
         let f = Fixture::new(); older_outside_text(&f);
         let fake = Fake::new(true);
         alfred_says(&fake, app_call("app.agent.list", serde_json::json!({})));
@@ -5993,8 +6714,8 @@ async fn helpers_after_a_lookup_and_older_outside_text_are_dropped_and_said() {
 #[tokio::test]
 async fn a_reply_with_a_command_and_a_schedule_says_what_needs_an_ok() {
     for (argv, tasks, said) in [
-        (serde_json::json!(["df", "-h"]), 1, "These need your OK first, in the requests below. The schedule is also under Notifications.\n\nMy original reply:\nAll set."),
-        (serde_json::json!([]), 0, "I couldn't start that, so nothing is running. The schedule needs your OK first, in the request below or under Notifications."),
+        (serde_json::json!(["df", "-h"]), 1, "I need separate approvals for this step and the schedule.\n\nMy original reply:\nAll set."),
+        (serde_json::json!([]), 0, "I couldn't start that, so nothing is running. I need your approval before setting up this schedule."),
     ] {
         let mut f = Fixture::new(); older_outside_text(&f);
         let fake = Fake::new(true);
@@ -6027,6 +6748,7 @@ async fn a_typed_ok_starts_nothing_and_leaves_the_right_approval_open() {
     f.host.personal_send(&f.id, "older-plan", "create a new thread called Login with opussy. Fix the login").unwrap();
     f.drain(&fake.tools()).await;
     assert_eq!(f.get().pending_handoffs[0].missing, crate::personal_handoff::HandoffSlot::Confirm);
+    alfred_says(&fake, serde_json::json!({"reply":"","separateRequest":true}));
     alfred_says(&fake, app_call("app.agent.list", serde_json::json!({})));
     fake.say(DF_NOW);
     f.host.personal_send(&f.id, "then-command", "Check my agents").unwrap();
@@ -6111,9 +6833,9 @@ async fn a_new_thread_picked_before_the_project_is_known_waits_for_start() {
         let jobs = || f.host.assistant_tasks.list(None).unwrap().len();
         assert_eq!(say("where", "get opussy on the attachment previews").await, "Which project: slice or hem?");
         let answer = say("where-hem", "hem").await;
-        if !skipped { assert_eq!((jobs(), answer.as_str()), (1, "Starting **Previews** in hem with Opussy · read-only")); continue }
-        assert_eq!((jobs(), answer.as_str()), (0, "Start Previews in hem with Opussy · read-only. Tap Start or say go."));
-        assert_eq!(say("where-who", "use Methos").await, "Start Previews in hem with Methos · read-only. Tap Start or say go.");
+        if !skipped { assert_eq!((jobs(), answer.as_str()), (1, "I’m starting **Previews** with Opussy in hem with read-only access.")); continue }
+        assert_eq!((jobs(), answer.as_str()), (0, "Should I start “Previews” with Opussy in hem with read-only access?"));
+        assert_eq!(say("where-who", "use Methos").await, "Should I start “Previews” with Methos in hem with read-only access?");
         assert_eq!(jobs(), 0);
         say("where-go", "go").await;
         assert_eq!(jobs(), 1);
@@ -6126,12 +6848,12 @@ async fn a_thread_alfred_picked_beside_an_unreadable_one_waits_for_start() {
     const OLD: &str = "Have Opussy review the login bug in Old plans";
     const NAMED: &str = "Have Opussy review the login bug in Checkout fix";
     for (skipped, text, thread, said) in [
-        (true, OLD, None, "Start Login in slice with Opussy · read-only. Tap Start or say go."),
-        (true, OLD, Some(THREAD), "Add this to Checkout fix in slice with Opussy · read-only. Tap Start or say go."),
+        (true, OLD, None, "Should I start “Login” with Opussy in slice with read-only access?"),
+        (true, OLD, Some(THREAD), "Should I ask Opussy to continue in “Checkout fix” in slice with read-only access?"),
         // Your own words, or nothing left out: it starts as before.
-        (true, NAMED, None, "Adding this to **Checkout fix** in slice with Opussy · read-only"),
-        (false, OLD, None, "Starting **Login** in slice with Opussy · read-only"),
-        (false, OLD, Some(THREAD), "Adding this to **Checkout fix** in slice with Opussy · read-only"),
+        (true, NAMED, None, "I’m asking Opussy to continue in **Checkout fix** in slice with read-only access."),
+        (false, OLD, None, "I’m starting **Login** with Opussy in slice with read-only access."),
+        (false, OLD, Some(THREAD), "I’m asking Opussy to continue in **Checkout fix** in slice with read-only access."),
     ] {
         let f = Fixture::new(); let project = phone_agents(&f);
         if skipped { unverified_thread(&f); }
@@ -6141,7 +6863,7 @@ async fn a_thread_alfred_picked_beside_an_unreadable_one_waits_for_start() {
         f.host.personal_send(&f.id, "beside", text).unwrap();
         f.drain(&fake.tools()).await;
         assert_eq!(last_reply(&f), said, "skipped={skipped}");
-        let waits = said.ends_with("say go.");
+        let waits = said.ends_with('?');
         assert_eq!(f.host.assistant_tasks.list(None).unwrap().len(), usize::from(!waits), "{said}");
         assert_eq!(f.get().pending_handoffs.len(), usize::from(waits), "{said}");
     }
@@ -6339,3 +7061,10 @@ async fn full_access_asks_in_a_project_set_to_ask_first_and_a_yes_runs_it_once()
     assert_eq!(f.task().status, TaskStatus::Done);
     assert_eq!(f.host.store().chat_meta(THREAD).unwrap().unwrap().title, "tyler is cool");
 }
+
+#[path = "followup_tests.rs"]
+mod followup_tests;
+#[path = "start_recovery_tests.rs"]
+mod start_recovery_tests;
+#[path = "streaming_tests.rs"]
+mod streaming_tests;

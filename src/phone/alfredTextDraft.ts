@@ -18,7 +18,9 @@ class AlfredTextDraft {
   // A composer still on screen for an unpaired machine must not write its text back.
   private discarded = false;
 
-  constructor(private readonly key: string) {
+  private readonly key: string;
+  constructor(key: string) {
+    this.key = key;
     try { this.text = localStorage.getItem(key) ?? ''; } catch { /* Storage can be unavailable. */ }
   }
 

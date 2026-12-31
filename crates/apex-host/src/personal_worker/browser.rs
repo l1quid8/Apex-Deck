@@ -18,6 +18,7 @@ use tokio_tungstenite::tungstenite::Message;
 use tabs::{Control, Info, PendingCut, Saved, SavedTab, Scope, HEIGHT, WIDTH};
 
 pub(crate) mod tabs;
+pub(super) mod reader;
 pub(crate) mod work;
 
 static PROFILE: OnceLock<PathBuf> = OnceLock::new();

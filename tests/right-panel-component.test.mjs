@@ -63,6 +63,15 @@ test('only the active tab body is shown, others stay mounted but hidden', () => 
   assert.match(html, /tasks:true/);
 });
 
+test('Alfred hides the task manager and its flag while keeping the saved project tab intact', () => {
+  const state = { ...model.defaultPanel(), open: true, active: 'tasks' };
+  const html = render(state, { tasks: () => 'private tasks', details: (_, visible) => 'details:' + visible },
+    { inAssistant: true, taskAttention: { count: 2, details: 'waiting' } });
+  assert.doesNotMatch(html, /right-tab-tasks|right-body-tasks|private tasks|waiting/);
+  assert.match(html, /details:true/);
+  assert.equal(state.active, 'tasks');
+});
+
 test('the Tasks flag shows while tasks wait, whether or not Tasks is in front', () => {
   const attention = { count: 2, details: 'Null needs an answer in 2 threads' };
   const behind = render({ ...model.defaultPanel(), open: true, active: 'details' }, {}, { taskAttention: attention });

@@ -1,4 +1,5 @@
 import { channel } from './channel.mjs';
+import { installProjectService } from './projectDesktop.mjs';
 import { installApexDriver } from './apexDriver.mjs';
 // Apex Deck's Electron main process: the windows, the app:// protocol that
 // serves the built UI, and a byte pipe between each window and apex-daemon.
@@ -6,7 +7,9 @@ import { installApexDriver } from './apexDriver.mjs';
 // relays lines and does what needs the machine with the screen. Each window
 // runs on one host, this Mac or another machine, so two can sit side by side.
 
-import { app, BrowserWindow, clipboard, dialog, ipcMain, Menu, net, powerMonitor, protocol, screen, session, shell, systemPreferences, WebContentsView, webContents } from 'electron';
+import { app, BrowserWindow, clipboard, dialog, ipcMain, Menu, net, powerMonitor, protocol, safeStorage, screen, session, shell, systemPreferences, Tray, WebContentsView, webContents } from 'electron';
+import { installMachineService } from './machineDesktop.mjs';
+import { createTextEditSelection } from './textEditSelection.mjs';
 import { VoiceRuntimeManager } from './voiceRuntime.mjs';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -21,7 +24,7 @@ import { LOCAL, LOCAL_NAME, loadHosts, saveHosts, validHost, assertHostUnused } 
 import { openTauriApps, tauriStorage } from './legacy.mjs';
 import { savedSshLink, socketLink, sshLink } from './link.mjs';
 import { createHostLinks } from './hostLinks.mjs';
-import { applyHostUpdate, bindHostIdentity, checkWelcome, probeWelcome, verifiedLink } from './hostIdentity.mjs';
+import { applyHostUpdate, bindHostIdentity, checkWelcome, probeWelcome, verifiedLink, usesPairedAlfred } from './hostIdentity.mjs';
 import { QuitGate, editsElsewhere, unsavedFile } from './quit.mjs';
 import { answers, daemonBinary, daemonEndpoint, dataFolder, localDaemon } from './sidecar.mjs';
 import { agentPlist, agentPlistPath, daemonBuild, installAgent, removeAgent, startAgentDaemon, usesLaunchAgent } from './launchAgent.mjs';
@@ -32,6 +35,7 @@ import { callDaemon, hasRemoteAccessKey, importSavedRemoteAccess, setPhoneConnec
 import { renderDesignExport } from './designExport.mjs';
 import { beginPdfExport, pdfPageSize, pdfRequestAllowed } from './pdfExport.mjs';
 import * as devTest from './dev-test/profile.mjs';
+import { createDeckViewer } from './deckViewer.mjs';
 import { assertTrustedStartup, attestFrame, needsAttestation, printGrantMutations, protectWindowsProcess, requestUpdate } from './provenance.mjs';
 import { printGrantConfirmation } from './printGrantConfirmation.mjs';
 import { createLinuxSaves } from './linuxSaves.mjs';
@@ -369,9 +373,55 @@ ipcMain.handle('daemon:connect', async (event, hostId = LOCAL) => {
   }
   return links.connect(contents.id, hostId);
 });
+async function localSubmission(frame) {
+  if (plan.protectedSubmissionError) throw new Error(plan.protectedSubmissionError);
+  const folder = plan.scope?.role === 'app' ? plan.dataDir : fs.realpathSync(await dataFolder(bin, dataDir));
+  const profile = { platform: process.platform, packaged: app.isPackaged, dataDir: folder, binary: bin, repo };
+  if (devTest.hmrSelected(profile)) {
+    if (!devTest.hmrAllowed(frame)) throw new Error('Protected actions are disabled in unprivileged Dev HMR mode.');
+    return { folder, hmr: true, ordinary: true };
+  }
+  const testProfile = devTest.selected(profile);
+  const ordinary = testProfile && await devTest.ordinaryPost(frame, async id => callDaemon(await socketFile(), 'room_state', { id }));
+  if (testProfile && !ordinary) throw new Error('Protected Dev Test actions are disabled.');
+  return { folder, hmr: false, ordinary };
+}
+
+async function authorizeLocal(frame) {
+  const { folder, ordinary } = await localSubmission(frame);
+  return ordinary ? frame : attestFrame(frame, { dataDir: folder });
+}
+
+const viewerBlocks = new Set();
+const viewer = createDeckViewer({
+  open: async handlers => socketLink((await ensureLocal()).socket, handlers),
+  unlocked: () => !viewerBlocks.size && powerMonitor.getSystemIdleState(300) === 'active',
+  confirm: (win, options) => dialog.showMessageBox(win, options),
+  changed: () => Menu.setApplicationMenu(menu()),
+  report: (win, message) => void dialog.showMessageBox(win, { type: 'info', message }),
+  attest: authorizeLocal,
+});
+ipcMain.on('viewer:region', (event, token, value) => {
+  if (fromUi(event)) viewer.region(event.sender, token, value);
+});
+ipcMain.on('viewer:stop', event => viewer.takeover(event.sender));
+app.on('will-quit', viewer.stop);
+
 ipcMain.on('daemon:send', async (event, hostId, gen, line) => {
   if (!fromUi(event) || typeof line !== 'string') return;
   let frame; try { frame = JSON.parse(line); } catch { return; }
+  if (['deck_viewer_offer', 'deck_viewer_desktop', 'deck_viewer_phone'].includes(frame.cmd)) {
+    event.sender.send('daemon:line', hostId, gen, JSON.stringify({ id: frame.id, err: 'Start sharing from the View menu.' }));
+    return;
+  }
+  if (frame.cmd === 'alfred_selection' || frame.cmd === 'personal_machine_service') {
+    event.sender.send('daemon:line', hostId, gen, JSON.stringify({ id: frame.id, err: 'Use the folder service on this computer.' }));
+    return;
+  }
+  if (usesPairedAlfred(frame.cmd) && (hostId !== LOCAL || frame.cmd === 'personal_machine_copy' || frame.cmd === 'personal_project_request')) {
+    links.sendPairedAlfred(event.sender.id, hostId, gen, frame, remoteHost(hostId));
+    return;
+  }
   if (hostId !== LOCAL && (printGrantMutations.has(frame.cmd) || frame.cmd === 'print_grant_list')) {
     event.sender.send('daemon:line', hostId, gen, JSON.stringify({ id: frame.id, err: 'Print grants are managed on the local computer.' }));
     return;
@@ -380,26 +430,19 @@ ipcMain.on('daemon:send', async (event, hostId, gen, line) => {
     event.sender.send('daemon:line', hostId, gen, JSON.stringify({ id: frame.id, err: `App preferences are owned by ${LOCAL_NAME}.` }));
     return;
   }
-  if (hostId === LOCAL && linuxSaves?.outgoing(event.sender.id, gen, frame)) return;
-  if (hostId !== LOCAL && frame.cmd === 'personal_send_checked') {
-    links.sendPairedMessage(event.sender.id, hostId, gen, frame, remoteHost(hostId));
+  if (frame.cmd === 'personal_project_bridge') {
+    event.sender.send('daemon:line', hostId, gen, JSON.stringify({ id: frame.id, err: 'Link projects on the computer that owns them.' }));
     return;
   }
+  if (hostId === LOCAL && linuxSaves?.outgoing(event.sender.id, gen, frame)) return;
   if (needsAttestation(frame.cmd, hostId !== LOCAL)) {
     try {
-      if (hostId === LOCAL && plan.protectedSubmissionError) throw new Error(plan.protectedSubmissionError);
       if (hostId !== LOCAL) throw new Error('Protected assistant submissions currently require the installed UI on the same Mac as the project host.');
-      const folder = plan.scope?.role==='app' ? plan.dataDir : fs.realpathSync(await dataFolder(bin, dataDir));
-      const hmrProfile = devTest.hmrSelected({platform: process.platform, packaged: app.isPackaged, dataDir: folder, binary: bin, repo});
+      const { folder, hmr: hmrProfile, ordinary } = await localSubmission(frame);
       if (hmrProfile) {
-        if (!devTest.hmrAllowed(frame)) throw new Error('Protected actions are disabled in unprivileged Dev HMR mode.');
         if (event.sender.isDestroyed() || !fromUi(event)) return;
         line = JSON.stringify(frame);
       } else {
-        const testProfile = devTest.selected({platform: process.platform, packaged: app.isPackaged, dataDir: folder, binary: bin});
-        const ordinary = testProfile && await devTest.ordinaryPost(frame, async id =>
-          callDaemon(await socketFile(), 'room_state', { id }));
-        if (testProfile && !ordinary) throw new Error('Protected Dev Test actions are disabled.');
         if (printGrantMutations.has(frame.cmd)) {
           const entry = deckWindow(event);
           if (!entry) return;
@@ -500,6 +543,10 @@ app.on('web-contents-created', (_event, contents) => {
   });
 });
 app.whenReady().then(() => {
+  for (const [blocked, restored] of [['suspend', 'resume'], ['lock-screen', 'unlock-screen'], ['user-did-resign-active', 'user-did-become-active']]) {
+    powerMonitor.on(blocked, () => { viewerBlocks.add(blocked); viewer.stop(); });
+    powerMonitor.on(restored, () => viewerBlocks.delete(blocked));
+  }
   powerMonitor.on('suspend', () => {
     for (const {win} of windows.values()) win.webContents.send('voice:suspend');
     void localVoice.shutdown();
@@ -707,6 +754,24 @@ const remoteKey = () => desktopKey(app.getPath('userData'));
 const openRemoteHost = (host, handlers) => host.transport === 'paired'
   ? pairedLink(bin, remoteKey(), host, handlers)
   : savedSshLink({ ...host, knownHostsFile: connectionKnownHosts() }, handlers);
+const folders = installMachineService({
+  selection: process.platform === 'darwin' && app.isPackaged ? createTextEditSelection({
+    open: async handlers => socketLink((await ensureLocal()).socket, handlers),
+    attest: authorizeLocal,
+  }) : null,
+  app, Menu, Tray, dialog, safeStorage, powerMonitor, handle, route: remoteHost,
+  open: (host, handlers, signal) => pairedLink(bin, remoteKey(), host, handlers, signal),
+  localId: async signal => checkWelcome(undefined, await probeWelcome(
+    async handlers => socketLink((await ensureLocal()).socket, handlers), { signal })),
+  showWindow: () => {
+    if (finishing || systemQuitting) return;
+    const entry = windows.values().next().value;
+    if (entry) front(entry); else createWindow(LOCAL);
+  },
+  onIdle: () => {
+    if (!windows.size && !unsavedEdits.size && !systemQuitting && !folders.background()) void finishQuit();
+  },
+});
 const probeHost = (host, signal) => probeWelcome((handlers) => sshLink({ ...host, knownHostsFile: connectionKnownHosts() }, handlers), { signal });
 const hostPairings = new Map();
 function hostPairing(entry) {
@@ -822,7 +887,23 @@ handle('connection:remove', async (entry, id) => {
   catch (error) { if (error.code === 'ENOENT') session = { workspaces: [] }; else throw new Error('Could not read the saved workspace list; the server was kept.'); }
   assertHostUnused(id, session, entry.references);
   const next = { ...hosts, hosts: hosts.hosts.filter(h => h.id !== id), last: LOCAL, windows: [LOCAL] };
-  saveHosts(hostsFile(), next); hosts = next; links.removeHost(id);
+  const changes = [];
+  try {
+    changes.push(projects?.prepareRemoval(id));
+    changes.push(folders?.prepareRemoval(id));
+    saveHosts(hostsFile(), next);
+  } catch (error) {
+    let lost = false;
+    for (const change of changes) {
+      try { change?.rollback(); }
+      catch { change.commit(); lost = true; }
+    }
+    if (lost) throw new Error('The server was kept. Some Alfred links could not be restored. Check folder and project access in Alfred.');
+    throw error;
+  }
+  hosts = next;
+  for (const change of changes) change?.commit();
+  links.removeHost(id);
   Menu.setApplicationMenu(menu());
   return hostList();
 });
@@ -852,9 +933,13 @@ handle('shell:startupFolders', async () => startupFolders(process.argv, app.isPa
 let finishing = false;
 
 /** Quit now: the person chose to, nothing was running, the window never answered, or the system is logging out. */
+let projects;
 async function finishQuit() {
   if (finishing) return;
   finishing = true;
+  viewer.stop();
+  folders?.shutdown();
+  projects?.shutdown();
   gate.confirm();
   // app.exit() skips will-quit; stop the voice helper on this path too.
   await localVoice.shutdown();
@@ -1065,6 +1150,10 @@ function menu() {
     {
       label: 'View',
       submenu: [
+        ...(mac || process.platform === 'win32' ? [{
+          label: viewer.active() ? 'Stop sharing Alfred' : 'Share Alfred…',
+          click: () => viewer.active() ? viewer.stop() : void viewer.start(windows.get(BrowserWindow.getFocusedWindow()?.id)?.win),
+        }, { type: 'separator' }] : []),
         { role: 'reload' }, ...(!app.isPackaged ? [{ role: 'toggleDevTools' }] : []), { type: 'separator' },
         { role: 'resetZoom' }, { role: 'zoomIn' }, { role: 'zoomOut' }, { type: 'separator' }, { role: 'togglefullscreen' },
       ],
@@ -1161,6 +1250,7 @@ function createWindow(host, beside) {
   // Closing the last window asks it first, like Quit. Any other just closes:
   // its host's work goes on, there or in this Mac's daemon.
   win.on('close', (event) => {
+    if (folders?.background() && !unsavedEdits.size && !gate.confirmed) return;
     if (windows.size === 1 && askToQuit(entry)) event.preventDefault();
   });
   win.on('closed', () => {
@@ -1445,7 +1535,14 @@ app.whenReady().then(async () => {
   }
   const { state, warnings } = loadHosts(hostsFile());
   hosts = state;
+  projects = installProjectService({
+    app, dialog, safeStorage, powerMonitor, handle, route: remoteHost, projectMenu: folders?.projectMenu,
+    openLocal: async handlers => socketLink((await ensureLocal()).socket, handlers),
+    openPaired: (host, handlers, signal) => pairedLink(bin, remoteKey(), host, handlers, signal),
+    authorize: authorizeLocal,
+  });
   warnings.forEach((warning) => console.warn(`hosts: ${warning}`));
+  await folders?.boot();
   Menu.setApplicationMenu(menu());
   // The LaunchAgent always runs on a packaged Mac. The daemon reads whether phone connections are on.
   if (agentWanted()) ensureLocal().catch((e) => console.warn(`apex-daemon: ${e.message}`));
@@ -1471,7 +1568,7 @@ app.whenReady().then(async () => {
 // it goes the one way that stops the daemon Deck started.
 app.on('before-quit', (event) => {
   if (systemQuitting) return;
-  if (gate.confirmed) {
+  if (gate.confirmed || (windows.size === 0 && folders?.background())) {
     if (finishing) return;
     event.preventDefault();
     void finishQuit();
@@ -1486,5 +1583,8 @@ app.on('before-quit', (event) => {
 let systemQuitting = false;
 app.whenReady().then(() => powerMonitor.on('shutdown', () => {
   systemQuitting = true;
+  viewer.stop();
+  folders?.shutdown();
+  projects?.shutdown();
   gate.confirm();
 }));

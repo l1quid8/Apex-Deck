@@ -87,3 +87,20 @@ test('only schedules can be cancelled, including paused and unconfirmed ones', (
   assert.deepEqual(cancelled, ['active','paused','pending']);
   assert.equal(rows.filter(n => n.type === 'switch').length, 3);
 });
+
+test('Connections only advertises available readers and keeps local sandbox mail separate', () => {
+  for (const localOnly of [true, false]) {
+    const list = [{ kind: 'document', connected: true }, { kind: 'sandbox', connected: true }];
+    const { Connections } = load('Connections.tsx', 'Connections', {
+      useState: initial => [initial && typeof initial === 'object' ? { list } : initial, () => {}],
+      useRef: current => ({ current }), useEffect() {}, useCallback: fn => fn,
+      useAlfred: () => ({ lane: {}, record: { hostId: 'owner', privacy: { localOnly } }, machineName: 'Owner' }),
+      Group: 'group', Row: 'row', LinkRow: 'link-row', Status: 'status', GitBranch: 'git', Globe: 'globe', Laptop: 'laptop', TITLE: {},
+    });
+    const rows = nodes(Connections()).filter(n => n.type === 'row');
+    assert.equal(rows.length, 2);
+    const doc = rows.find(n => n.props.label === 'Document reader');
+    assert.match(doc.props.note, localOnly ? /Paused/ : /text after approval/);
+    assert.match(rows.find(n => n.props.label === 'Sandbox mail').props.note, /No external email/);
+  }
+});

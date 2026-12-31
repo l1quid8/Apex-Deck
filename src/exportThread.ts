@@ -1,20 +1,19 @@
-import { agentLabel } from "./copyNames.ts";
-import { identiconCells, legacyAppearance } from "./identicon.ts";
+import { speakerLabel, threadNames, type ThreadRoster } from "./copyNames.ts";
+import { GRID, identiconCells, legacyAppearance } from "./identicon.ts";
 import { parseBlocks, parseInline, type Inline } from "./markdownText.ts";
 import type { AnswerEntry } from "./interactiveAnswers/contract.ts";
 import { cardFallbackSummary, cardMarkdown, withCardSummaries } from "./interactiveAnswers/share.ts";
 import { readCard } from "./interactiveAnswers/schema.ts";
 import { cardKey, fingerprint } from "./interactiveAnswers/contract.ts";
 import type { Compaction, Message, ParticipantConfig } from "./types";
-import { mentionFor } from "./slug.ts";
+import { mentionable, mentionFor } from "./slug.ts";
 
 /** Blocks remote loads. Inline styles are the only exception, and there is no script. */
 export const PDF_CSP = "default-src 'none'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'";
 
 /** What an export needs from a thread. */
-export interface ThreadExport {
+export interface ThreadExport extends ThreadRoster<ParticipantConfig> {
   title: string;
-  participants: ParticipantConfig[];
   transcript: Message[];
   pins: string[];
   compaction: Compaction | null;
@@ -29,19 +28,27 @@ function printed(message: Message, t: ThreadExport): string {
   return message.speaker.kind === "bot" ? withCardSummaries(message.text, message.seq, t.answers) : message.text;
 }
 
-function speakerName(message: Message, participants: ParticipantConfig[]): string {
+function speakerName(message: Message, names: ReadonlyMap<string, string>): string {
   if (message.speaker.kind === "human") return "Human";
   const id = message.speaker.id;
-  return agentLabel(id, participants);
+  return speakerLabel(id, names.get(id));
+}
+
+function rosterLine(participants: ParticipantConfig[]): string {
+  return participants.map(p => {
+    const name = speakerLabel(p.id, p.display_name);
+    return name === p.display_name.trim() && mentionable(name) ? `${name} (@${mentionFor(p)})` : name;
+  }).join(", ") || "none";
 }
 
 /** A readable copy of every saved message, without the model compaction summary. */
 export function exportMarkdown(t: ThreadExport, at: Date): string {
-  const who = t.participants.map((p) => `${p.display_name} (@${mentionFor(p)})`).join(", ") || "none";
+  const who = rosterLine(t.participants);
   const parts = [`# ${t.title.trim() || "Thread"}`, `Exported from Apex Deck on ${day(at)}. Participants: ${who}.`];
   if (t.pins.length > 0) parts.push(`## Pinned\n\n${t.pins.map((p) => `- ${p}`).join("\n")}`);
   parts.push("---");
-  for (const message of t.transcript) parts.push(`### ${speakerName(message, t.participants)}\n\n${printed(message, t)}`);
+  const names = threadNames(t);
+  for (const message of t.transcript) parts.push(`### ${speakerName(message, names)}\n\n${printed(message, t)}`);
   return parts.join("\n\n") + "\n";
 }
 
@@ -121,27 +128,34 @@ function stamp(at: number | undefined, exported: Date): string {
   return `<time datetime="${esc(when.toISOString())}">${esc(shown)}</time>`;
 }
 
-/** The bot's 5×5 avatar as inline SVG, so the offline window can draw it. */
+/** The bot's 10×10 avatar as inline SVG, so the offline window can draw it. */
 function avatarSvg(id: string, participants: ParticipantConfig[]): string {
   const look = participants.find((p) => p.id === id)?.appearance ?? legacyAppearance(id);
   const color = /^#[0-9a-f]{3,8}$/i.test(look.color) ? look.color : "#91a0af";
-  const cells = identiconCells(look.seed).map((cell, i) => {
-    const x = 7 + (i % 5) * 6;
-    const y = 7 + Math.floor(i / 5) * 6;
-    return `<rect x="${x}" y="${y}" width="5" height="5" rx="1" fill="${color}"${cell.on ? "" : ' fill-opacity="0.09"'}/>`;
-  }).join("");
+  // Each reply repeats its avatar. Share one path per opacity instead of
+  // repeating the full SVG element and colour for every square.
+  let lit = "", dim = "";
+  identiconCells(look.seed).forEach((cell, i) => {
+    const x = 7 + (i % GRID) * 3;
+    const y = 7 + Math.floor(i / GRID) * 3;
+    const square = `M${x} ${y}h2v2h-2z`;
+    if (cell.on) lit += square;
+    else dim += square;
+  });
+  const cells = `<path fill="${color}" d="${lit}"/><path fill="${color}" fill-opacity="0.09" d="${dim}"/>`;
   return `<svg class="avatar" viewBox="0 0 43 43" width="32" height="32" aria-hidden="true"><rect x="0.5" y="0.5" width="42" height="42" rx="10" fill="#0e141b" stroke="${color}" stroke-opacity="0.32"/>${cells}</svg>`;
 }
 
 /** A printable page of the chat. No scripts, no remote URLs, no raw HTML from messages. */
 export function exportHtml(t: ThreadExport, at: Date): string {
+  const names = threadNames(t);
   const title = t.title.trim() || "Thread";
-  const who = t.participants.map((p) => `${p.display_name} (@${mentionFor(p)})`).join(", ") || "none";
+  const who = rosterLine(t.participants);
   const pins = t.pins.length
     ? `<section class="pins"><h2>Pinned</h2><ul>${t.pins.map((pin) => `<li>${esc(pin)}</li>`).join("")}</ul></section>`
     : "";
   const messages = t.transcript.map((message) => {
-    const name = esc(speakerName(message, t.participants));
+    const name = esc(speakerName(message, names));
     const short = message.text.length < 1200 ? " short" : "";
     const header = `<header><strong>${name}</strong>${stamp(message.at, at)}</header>`;
     if (message.speaker.kind === "human") {

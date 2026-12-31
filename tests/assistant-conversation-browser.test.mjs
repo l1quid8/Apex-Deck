@@ -63,7 +63,7 @@ test('round 1 handoff replies, pills, and popover stay literal', () => {
   assert.equal(deriveHandoffPopover(handoffTask(), undefined, []).steps.length, 0);
 });
 
-test('real assistant chat and companion keep outcomes conversational, decisions intact, and execution history in Tasks', { timeout: 120000 }, async () => {
+test('desktop and popout chat keep work conversational, send typed answers, and leave timing in the separate project sidebar', { timeout: 120000 }, async () => {
   const temp = fs.mkdtempSync(path.join(os.tmpdir(), 'deck-conversation-ui-'));
   const html = '<div id="root"></div><script type="module" src="/tests/helpers/assistant-conversation-browser.jsx"></script>';
   const server = await createServer({ cacheDir: path.join(temp, 'vite-cache'), server: { port: 0 }, logLevel: 'error', plugins: [{ name: 'conversation-ui-test', configureServer(s) { s.middlewares.use('/__conversation_ui', async (_q, res) => { res.setHeader('Content-Type', 'text/html'); res.end(await s.transformIndexHtml('/__conversation_ui', html)); }); } }] });
@@ -80,22 +80,43 @@ test('real assistant chat and companion keep outcomes conversational, decisions 
       const text=()=>run('document.querySelector('+JSON.stringify(selector)+').textContent');
       const routine=await text();assert.match(routine,/Permanently deleted all 2 selected threads\\./,companion?'companion outcome':'main outcome');assert.doesNotMatch(routine,/exited with|room\\.deleteMany|Completed IDs|Remaining IDs|Approved\\.|Allowed once|Open details|Running|Command/);assert.ok(routine.indexOf('What next?')<routine.indexOf('Permanently deleted'),'outcome stays at completion time');
       assert.equal(await run('document.querySelectorAll('+JSON.stringify(selector+' details,'+selector+' .apex-agent-task-link')+').length'),0,'routine execution has no inline dropdown or task link');
-      if(!companion){await run('openTask()');await frame();assert.match(await text(),/Command/);assert.match(await text(),/Completed IDs: one, two/);assert.match(await text(),/Request to plan3 ms/);assert.match(await text(),/Waiting to start6 ms/);assert.match(await text(),/Latest action10 ms/);await run('document.querySelector(".apex-agent-back").click()');await frame();}
+      const noCards=async()=>{
+        assert.equal(await run('document.querySelectorAll(".apex-agent-task-card,.apex-agent-task-link,.dot-actions,.assistant-float-log button,.assistant-chat-transcript details,.apex-agent-view-tab").length'),0);
+        assert.doesNotMatch(await text(),/Allow once|Review task|Cancel task|Open details|Latest action|Completed IDs/);
+      };
+      if(!companion){await run('openTask()');await frame();await noCards();}
+
       await run('setScenario("ask")');await frame();assert.match(await text(),/One/);assert.match(await text(),/Two/);
-      if(companion){assert.equal(await run('document.querySelectorAll(".assistant-float-log button").length'),1);await run('document.querySelector(".assistant-float-log button").click()');await frame();assert.equal(await run('calls.at(-1).type'),'assistant-details');}
-      else {assert.equal(await run('[...document.querySelectorAll(".dot-actions button")].filter(b=>b.textContent==="Allow once").length'),1,'one approval binds the entire bulk set');await run('[...document.querySelectorAll(".dot-actions button")].find(b=>b.textContent==="Allow once").click()');await frame();assert.deepEqual(await run('calls'),[['approval','sha256:exact-batch',true]]);}
-      await run('setScenario("failed")');await frame();assert.match(await text(),/outcome is uncertain/);assert.doesNotMatch(await text(),/Permanently deleted all|exited with|Completed IDs|Remaining IDs/);assert.equal(await run('document.querySelectorAll('+JSON.stringify(selector+' button')+').length>0'),true,'problem offers task review');
-      if(!companion){await run('[...document.querySelectorAll(".assistant-chat-transcript button")].find(b=>b.textContent==="Review task").click()');await frame();assert.match(await text(),/Remaining IDs: two/);await run('document.querySelector(".apex-agent-back").click()');await frame();}
-      if (!companion) {
-        await run('setScenario("watch")'); await frame();
-        const buttons = '.assistant-entry-group[data-message-id="risk"] .dot-actions button';
-        assert.deepEqual(await run('Array.from(document.querySelectorAll('+JSON.stringify(buttons)+'), b=>b.textContent)'), ['Ask Maya','Wait']);
-        await run('document.querySelector('+JSON.stringify(buttons)+').click()'); await frame();
-        assert.deepEqual(await run('window.calls.at(-1)'), ['risk','Ask Maya']);
-      }
+      await noCards();
+      assert.match(await text(),/This cannot be undone/);
+      assert.doesNotMatch(await text(),/An older approval|Permanently deleted/);
+      await run('window.submitAnswer=()=>{const field=document.querySelector("textarea");Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype,"value").set.call(field,"Yes");field.dispatchEvent(new Event("input",{bubbles:true}))};submitAnswer()');
+      await frame();
+      await run('document.querySelector("textarea").closest("form").requestSubmit()');
+      await frame();
+      const calls=await run('window.calls');
+      assert.equal(calls.length,1);
+      assert.equal(calls[0].type,companion?'assistant-send':'send');
+      assert.equal(calls[0].text,'Yes');
+      await run('setScenario("failed")');await frame();assert.match(await text(),/outcome is uncertain/);
+      assert.doesNotMatch(await text(),/Permanently deleted all|exited with|Completed IDs|Remaining IDs/);
+      await noCards();
+      await run('setScenario("watch")');await frame();
+      assert.match(await text(),/Ask Maya/);
+      await noCards();
       await run('setScenario("unverified")');await frame();assert.match(await text(),/couldn.t verify/i);assert.doesNotMatch(await text(),/It is done|Permanently deleted all/);
-      await run('setScenario("helperFailure")');await frame();assert.match(await text(),/The provider is unavailable/);assert.equal(await run('document.querySelectorAll('+JSON.stringify(selector+' button')+').length>0'),true,'automatic helper failure offers review without a task-linked log message');
-      if(!companion){await run('setScenario("routine");popup()');await frame();assert.doesNotMatch(await text(),/Open details|Task ·|exited with|Completed IDs/);await run('[...document.querySelectorAll("button[role=tab]")].find(b=>b.textContent.startsWith("Tasks")).click()');await frame();await run('[...document.querySelectorAll(".apex-agent-task-row")].find(b=>b.textContent.includes("Done")).click()');await frame();assert.match(await text(),/Completed IDs: one, two/);await run('showTaskSidebar()');await frame();const timing=await run('document.querySelector(\".assistant-personal-task-detail\").textContent');assert.match(timing,/Request to plan3 ms/);assert.match(timing,/Waiting to start6 ms/);assert.match(timing,/Latest action10 ms/);await run('setScenario("pruned")');await frame();const pruned=await run('document.querySelector(\".assistant-personal-task-detail\").textContent');assert.doesNotMatch(pruned,/Waiting to start/);assert.match(pruned,/Latest action10 ms/);}
+      await run('setScenario("helperFailure")');await frame();assert.match(await text(),/The provider is unavailable/);await noCards();
+      await run('window.calls=[];setScenario("brief")');
+      if(companion){await frame();assert.match(await text(),/One thing needs you: Claude needs your OK\\. 2 finished\\./,'the pop-out keeps the brief as words');}
+      else{
+        for(let i=0;i<200&&!await run('!!document.querySelector(".al-brief .al-work-row")');i++)await new Promise(r=>setTimeout(r,25));
+        assert.deepEqual(await run('[...document.querySelectorAll(".al-brief button")].map(b=>b.querySelector(".al-work-text>span")?.textContent??b.textContent)'),['Publish the new prices','Signup form','Homepage copy','Search index'],'the newest brief names each thread, and nothing in it answers for you');
+        assert.match(await text(),/Nothing needs you right now\\. 1 finished\\./,'an older brief keeps its own words');
+        await run('[...document.querySelectorAll(".al-brief button")].find(b=>b.textContent.includes("Signup form")).click()');
+        assert.deepEqual(await run('window.calls'),[{type:'thread',id:'signup'}]);
+      }
+      await noCards();
+      if(!companion){await run('setScenario("routine");popup()');await frame();assert.doesNotMatch(await text(),/Open details|Task ·|exited with|Completed IDs/);await noCards();await run('showTaskSidebar()');await frame();const timing=await run('document.querySelector(\".assistant-personal-task-detail\").textContent');assert.match(timing,/Request to plan3 ms/);assert.match(timing,/Waiting to start6 ms/);assert.match(timing,/Latest action10 ms/);await run('setScenario("pruned")');await frame();const pruned=await run('document.querySelector(\".assistant-personal-task-detail\").textContent');assert.doesNotMatch(pruned,/Waiting to start/);assert.match(pruned,/Latest action10 ms/);}
       win.destroy();
     }
     app.exit(0);

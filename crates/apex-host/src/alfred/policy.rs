@@ -19,7 +19,7 @@ mod tests;
 pub enum Ask { Send, Browser, Commands, Files, Apps, Reading, Delete, Tidy, Work, Approve, Deck }
 
 /// Every exception, most telling first: the first one on the list is the reason given.
-const EVERY: [Ask; 11] = [Ask::Send, Ask::Delete, Ask::Approve, Ask::Deck, Ask::Browser, Ask::Apps, Ask::Tidy, Ask::Work, Ask::Files, Ask::Reading, Ask::Commands];
+pub(crate) const EVERY: [Ask; 11] = [Ask::Send, Ask::Delete, Ask::Approve, Ask::Deck, Ask::Browser, Ask::Apps, Ask::Tidy, Ask::Work, Ask::Files, Ask::Reading, Ask::Commands];
 const DEFAULT_ASKS: [Ask; 2] = [Ask::Send, Ask::Delete];
 const MAX_PREFERENCES: usize = 40;
 const MAX_PREFERENCE_CHARS: usize = 300;
@@ -134,9 +134,11 @@ fn touched(op: &OperationSpec) -> Vec<Ask> {
     if tool.starts_with("computer.") { return vec![Send, Delete, Browser, Apps, Files, Commands]; }
     match tool {
         crate::personal_worker::COMMAND_TOOL => command::operation(op),
-        "browser.open" => vec![Browser, Send],
+        "browser.open" | "document.read" => vec![Browser, Send],
+        "sandbox.draft" | "sandbox.send" => vec![Apps, Send],
         "room.status" | "room.read" | "room.search" => vec![],
-        "room.readFile" | "github.get" | "gmail.search" | "gmail.read" | "drive.search" | "drive.read" | "file.read" => vec![Reading],
+        "room.readFile" | "github.get" | "gmail.search" | "gmail.read" | "gmail.thread"
+        | "drive.search" | "drive.read" | "drive.metadata" | "file.read" | "machine.read" | "machine.search" => vec![Reading],
         "room.editFile" => vec![Files],
         "room.send" | "room.assign" | "room.resume" | "room.stop" | "room.create" | "room.addParticipant" | "room.removeParticipant" => vec![Work],
         "room.rename" | "room.organize" | "room.archive" | "room.trash" | "room.restore" => vec![Tidy],

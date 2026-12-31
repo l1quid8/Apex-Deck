@@ -32,3 +32,32 @@ test('a provider with nothing to pick stays in the list and says why', async () 
     Grok: [['Not installed on this machine', true]],
   });
 });
+
+test('Windows host marks Antigravity unsupported instead of offering selectable models', async () => {
+  const saved = {id: 'a', display_name: 'A', access: 'ask', effort: null, backend: {kind: 'agent', tool: 'codex', model: 'gpt'}};
+  let askedGeminiModels = false;
+  const backend = {
+    supports: () => true,
+    sessionLoad: async () => ({profiles: []}),
+    detectAgents: async () => [
+      {key: 'codex', label: 'Codex', program: 'codex', found: true},
+      {key: 'gemini', label: 'Antigravity / Gemini', program: 'agy', found: true, assistantUnsupported: "Antigravity can't answer as an assistant on Windows yet. Choose another provider."},
+    ],
+    agentModels: async tool => {
+      if (tool === 'gemini') { askedGeminiModels = true; return [{id: 'gemini-helium'}]; }
+      return [{id: 'gpt'}];
+    },
+    apiModels: async () => { throw Error('refused'); },
+    apiKeyStatus: async names => names.map(() => 'missing'),
+  };
+  const alfred = {backend, record: {profile: saved}, name: 'A', lane: {}, machineName: 'Windows PC', offline: false};
+  const deps = {...runtime, Row, Select, useAlfred: () => alfred, useState: v => [v, () => {}], useEffect: () => {}, _jsx: jsx, _jsxs: jsx, _Fragment: 'fragment'};
+  const {Model, loadLists} = new Function(...Object.keys(deps), `${code};return {Model, loadLists};`)(...Object.values(deps));
+  await loadLists(backend, saved);
+  assert.equal(askedGeminiModels, false);
+  const groups = nodes(Model({})).filter(n => n.type === 'optgroup').map(n => [n.props.label, nodes(n.props.children).map(o => [o.props.children, !!o.props.disabled])]);
+  assert.deepEqual(Object.fromEntries(groups), {
+    Codex: [['gpt', false]],
+    Gemini: [['Not supported on Windows yet', true]],
+  });
+});

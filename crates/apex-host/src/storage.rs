@@ -205,6 +205,51 @@ fn crash_here(at: PromoteCrash) -> Result<(), String> {
 #[inline(always)]
 fn crash_here(_: PromoteCrash) -> Result<(), String> { Ok(()) }
 
+impl ChatRoomMeta {
+    pub(crate) fn can_name_task_thread(&self) -> bool {
+        !self.title_managed && (self.title.trim().is_empty() || self.title == "New chat")
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct CatalogTask {
+    pub assistant_task_id: String,
+    pub assistant_task_mode: crate::assistant_tasks::TaskMode,
+    pub assistant_task_status: crate::assistant_tasks::TaskStatus,
+    pub assistant_task_workers: Vec<String>,
+    pub assistant_task_attempts: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub assistant_task_hidden: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub assistant_task_linked: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub assistant_task_can_remove_original: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub assistant_task_settled_read_only_review: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub assistant_task_reopenable: Option<bool>,
+}
+
+impl CatalogTask {
+    fn from_task(task: &crate::assistant_tasks::AssistantTask) -> Self {
+        let hidden = task.lineage.is_some() && task.destination.as_ref().is_some_and(|d| !d.new_thread);
+        Self {
+            assistant_task_id: task.id.clone(),
+            assistant_task_mode: task.mode,
+            assistant_task_status: task.status,
+            assistant_task_workers: task.workers.clone(),
+            assistant_task_attempts: task.attempts.len(),
+            assistant_task_hidden: hidden.then_some(true),
+            assistant_task_linked: task.linked_project_request().then_some(true),
+            assistant_task_can_remove_original: task.can_remove_original_worker().then_some(true),
+            assistant_task_settled_read_only_review: (!hidden && !crate::assistant_tasks::is_deleted(task)
+                && crate::assistant_tasks::settled_read_only_review(task)).then_some(true),
+            assistant_task_reopenable: (crate::assistant_service::reopen_offer(task) == Some("reopenable")).then_some(true),
+        }
+    }
+}
+
 /// One row returned by `chat_list`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -228,6 +273,8 @@ pub struct ChatListEntry {
     pub cwd: Option<String>,
     /// Stable project root; a registered worktree mount keeps its original project.
     pub project_cwd: Option<String>,
+    #[serde(flatten, default, skip_serializing_if = "Option::is_none")]
+    pub(crate) assistant_task: Option<CatalogTask>,
     /// Advisory folder availability, checked on the owning host. Unknown errors
     /// must not be mistaken for a deleted project or remove saved history.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -425,6 +472,7 @@ pub use lifecycle::ProjectEntry;
 
 pub struct Store {
     root: PathBuf,
+    assistant_tasks: Option<crate::assistant_tasks::AssistantTasks>,
     writes: Mutex<()>,
     // Hold only this gate while the broker admits a print turn. Unrelated
     // room and settings writes can proceed while the broker is responding.
@@ -448,6 +496,7 @@ impl Store {
     pub fn new(root: PathBuf) -> Self {
         Self {
             root,
+            assistant_tasks: None,
             writes: Mutex::new(()),
             profile_changes: RwLock::new(()),
             catalog_generation: Default::default(),
@@ -460,6 +509,11 @@ impl Store {
             #[cfg(test)]
             after_room_file: Default::default(),
         }
+    }
+
+    pub(crate) fn with_assistant_tasks(mut self, tasks: &crate::assistant_tasks::AssistantTasks) -> Self {
+        self.assistant_tasks = Some(tasks.clone());
+        self
     }
 
     #[cfg(test)]
@@ -898,12 +952,18 @@ impl Store {
     pub fn personal(&self) -> Result<Option<crate::personal::PersonalDocument>, String> {
         let mut document = crate::personal::PersonalDocument::read_optional(&self.root.join("personal-assistants.json"))
             .map_err(|e| e.to_string())?;
-        if let Some(document) = &mut document { crate::alfred::update::give_back(document); }
+        if let Some(document) = &mut document {
+            document.clear_work_views();
+            crate::alfred::update::give_back(document);
+        }
         Ok(document)
     }
 
     pub fn save_personal(&self, document: &crate::personal::PersonalDocument) -> Result<(), String> {
-        let kept = crate::alfred::update::with_kept(document);
+        let mut kept = crate::alfred::update::with_kept(document);
+        if document.has_work_views() {
+            kept.get_or_insert_with(|| document.clone()).clear_work_views();
+        }
         kept.as_ref().unwrap_or(document).write_to(&self.root.join("personal-assistants.json")).map_err(|e| e.to_string())
     }
 
@@ -2035,15 +2095,24 @@ impl Store {
                 .max()
                 .unwrap_or(0);
             let updated_at = meta.updated_at.max(last_msg_at);
-            let title_explicit = (meta.title_managed || meta.title_auto) && !meta.title.trim().is_empty();
-            let title = if meta.title.trim().is_empty() {
+            let execution = self.assistant_tasks.as_ref().and_then(|tasks| {
+                tasks.for_execution_room(&id, saved.cwd.as_deref(), |task| {
+                    (task.owner.cwd.clone(), task.new_thread_title(), CatalogTask::from_task(task))
+                })
+            });
+            let project_cwd = execution.as_ref().map(|(root, _, _)| root.clone())
+                .or_else(|| saved.mounts.first().map(|m| m.from.clone())).or_else(|| saved.cwd.clone());
+            let chosen_title = execution.as_ref().and_then(|(_, title, _)| title.as_ref())
+                .filter(|_| meta.can_name_task_thread());
+            let title_explicit = chosen_title.is_some() || ((meta.title_managed || meta.title_auto) && !meta.title.trim().is_empty());
+            let title = if let Some(title) = chosen_title {
+                title.clone()
+            } else if meta.title.trim().is_empty() {
                 "New chat".to_string()
             } else {
                 meta.title
             };
-            let folder_name = saved
-                .cwd
-                .as_deref()
+            let folder_name = execution.as_ref().map(|(root, _, _)| root.as_str()).or(saved.cwd.as_deref())
                 .and_then(|p| Path::new(p).file_name())
                 .and_then(|n| n.to_str())
                 .map(str::to_owned);
@@ -2081,7 +2150,8 @@ impl Store {
                 updated_at,
                 archived: meta.archived,
                 trashed_at: meta.trashed_at,
-                project_cwd: saved.mounts.first().map(|m|m.from.clone()).or_else(||saved.cwd.clone()),
+                project_cwd,
+                assistant_task: execution.map(|(_, _, task)| task),
                 cwd: saved.cwd,
                 cwd_available,
                 folder_name,
@@ -2208,6 +2278,19 @@ impl RoomReader<'_> {
     }
 
     pub(crate) fn meta(&self, id: &str) -> Option<&ChatRoomMeta> { self.metas.get(id) }
+
+    pub(crate) fn has_room_record(&self, id: &str) -> Result<bool, String> {
+        Ok(self.meta(id).is_some() || self.authority.get(id)?.is_some())
+    }
+
+    pub(crate) fn worker_roster(&self, id: &str) -> Result<(String, Vec<apex_core::ParticipantConfig>), String> {
+        let entry = self.authority.get(id)?.ok_or(UNVERIFIED_ROOM)?;
+        let trusted: RoomAuthority = serde_json::from_value(entry.clone()).map_err(|e| e.to_string())?;
+        if trusted.legacy.is_some() || trusted.kind.is_chat() || !trusted.mounts.is_empty() || !self.file(id).is_file() {
+            return Err(UNVERIFIED_ROOM.into());
+        }
+        Ok((trusted.cwd.ok_or(UNVERIFIED_ROOM)?, trusted.participants))
+    }
 
     /// The room file alone, for a caller that keeps it and applies `settled` on each use.
     pub(crate) fn file_room(&self, id: &str) -> Result<Option<SavedRoom>, String> { self.store.room_file(id) }

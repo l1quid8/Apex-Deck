@@ -3,8 +3,20 @@
 use crate::{Host, personal::{EventSource, EventState, PersonalEvent, TaskStatus, DecisionStatus, now}, personal_settings::Changed};
 impl Host {
     pub(crate) fn personal_reply_cancel(&self,id:&str,request:&str,event_id:&str)->Result<Changed,String>{
+        self.personal_reply_cancel_guarded(id, request, event_id, None)
+    }
+    pub(crate) fn personal_reply_cancel_guarded(
+        &self, id: &str, request: &str, event_id: &str, expected: Option<(&str, &str)>,
+    ) -> Result<Changed, String> {
         if request.is_empty()||request.len()>128||!request.bytes().all(|c|c.is_ascii_alphanumeric()||b"-_:".contains(&c)){return Err("Invalid stop request id".into());}
         self.change_assistant(id,|a|{
+            if let Some((host, original)) = expected {
+                if host != a.host_id || host != self.local_host_id()? || original.is_empty()
+                    || !a.events.iter().any(|e| e.id == event_id && e.request_id == original && matches!(e.source, EventSource::Human { .. }))
+                {
+                    return Err("This reply no longer matches the original message on this machine.".into());
+                }
+            }
             let what=format!("reply-stop:{event_id}");
             if let Some(old)=a.events.iter().find(|e|e.request_id==request){
                 return if old.source==(EventSource::Internal{what:what.clone()}){Ok(())}else{Err("That request id was already used for something else.".into())};

@@ -45,7 +45,7 @@ test("resolveBackAction dismisses keyboard, then top sheet, then detail, then ba
   assert.equal(resolveBackAction(baseBack({ tab: "machines" })), "tab-machines-return");
   assert.equal(resolveBackAction(baseBack({ tab: "code", terminalViewing: true })), "terminal-home");
   assert.equal(resolveBackAction(baseBack({ tab: "code", terminalViewing: false })), "tab-more");
-  assert.equal(resolveBackAction(baseBack({ tab: "tasks" })), "tab-tasks-return");
+  assert.equal(resolveBackAction(baseBack({ tab: "tasks" })), "minimize");
   assert.equal(resolveBackAction(baseBack({ tab: "finance", financePage: "spending" })), "finance-home");
   assert.equal(resolveBackAction(baseBack({ tab: "finance", financePage: "home" })), "tab-more");
   assert.equal(resolveBackAction(baseBack({ tab: "agents" })), "tab-more");

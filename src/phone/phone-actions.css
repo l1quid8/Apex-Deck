@@ -1,0 +1,13 @@
+.ph-local-plan{display:grid;gap:14px;min-width:0;padding:12px 16px 22px;overflow-wrap:anywhere}
+.ph-local-plan fieldset{display:grid;gap:12px;min-width:0;border:0;padding:0;margin:0}
+.ph-local-plan label{display:grid;grid-template-columns:minmax(0,1fr);gap:6px;min-width:0;font-size:14px;font-weight:550}
+.ph-local-plan [role=group]{display:flex;gap:4px;min-width:0}
+.ph-local-plan [role=group] button{flex:1;min-width:0;min-height:44px;padding:6px 2px;font-size:14px;font-weight:600;border-radius:11px;background:var(--panel-2);color:inherit}
+.ph-local-plan [role=group] button[aria-pressed=true]{background:var(--mint);color:#10271f}
+.ph-local-plan button:disabled{opacity:.48}
+.ph-local-plan input,.ph-local-plan select{width:100%;min-width:0;min-height:44px;box-sizing:border-box;font-size:16px;line-height:1.35;color:inherit;background:var(--panel-2);border:1px solid var(--line);border-radius:11px;padding:8px}
+.ph-local-plan input[type="datetime-local"]{max-width:100%;justify-self:stretch}
+.ph-local-plan p,.ph-local-plan small{font-size:14px;line-height:1.45;color:var(--muted);margin:0}
+.ph-local-plan p[role]{color:inherit}
+.ph-local-plan strong{font-size:15px}
+.ph-local-plan button.primary{width:100%;min-height:46px;border-radius:13px;font-size:16px;font-weight:600}

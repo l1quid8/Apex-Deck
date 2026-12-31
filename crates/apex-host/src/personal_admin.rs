@@ -237,7 +237,7 @@ pub use catalog::{admin_tool_schemas, tool_risk};
 
 #[derive(Default)]
 pub(crate) struct AdminState {
-    admission: tokio::sync::Mutex<()>,
+    pub(crate) admission: tokio::sync::Mutex<()>,
     inline_read_tasks: std::sync::Mutex<std::collections::HashSet<String>>,
     /// Full text of an inline read for the model. The task receipt keeps only
     /// its short excerpt, so the model's copy waits here until it is taken.

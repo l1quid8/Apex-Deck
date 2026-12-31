@@ -37,6 +37,22 @@ const commands = (host) => {
   };
 };
 
+test('phone: restored and live departures use the last thread name without reviving former members', { timeout: 90000 }, async () => {
+  const old = 'claude-copy2-123abc';
+  const missing = 'agent-aaa-copy2-456def';
+  const transcript = [old, missing, claude.id].map((id, seq) => ({ seq, speaker: { kind: 'bot', id }, text: 'Reply ' + seq }));
+  const room = { ...machine.rooms.room, transcript, formerParticipants: [{ id: old, display_name: 'Nova', mention: 'nova' }] };
+  await withPhoneApp('phone-former-names', { ...machine, rooms: { room } }, commands, String.raw`
+    await open('My thread');
+    const labels = '[...document.querySelectorAll(".ph-said .ph-by-name")].map(el=>el.textContent)';
+    await until(labels+'.length===3','three replies');
+    assert.deepEqual(await run(labels),['Nova','Former agent','Claude']);
+    await run('window.host.setAgent({display_name:"Atlas"});window.host.emit("room-event",{room:"room",event:{type:"participants_changed",participants:[]}});0');
+    await until('!document.querySelector(".ph-crew-pill")','no live agents');
+    assert.deepEqual(await run(labels),['Nova','Former agent','Atlas']);
+  `);
+});
+
 test('phone: an agent change keeps to what the person saw, wherever the thread now works', { timeout: 150000 }, async () => {
   await withPhoneApp('phone-agent-changes', machine, commands, String.raw`
     const agent=()=>run('window.host.rooms.room.participants[0]');
@@ -109,6 +125,21 @@ test('phone: a picture agent can be copied, but not after its provider changed u
 
 /** Runs in the page: a machine that adds and removes agents, in a Work thread and in a talk-only chat. */
 const rosterCommands = (host) => {
+  host.watchUndo = () => {
+    const start = window.setTimeout, stop = window.clearTimeout;
+    host.timers = new Map();
+    window.setTimeout = (fn, ms, ...args) => {
+      const id = start(fn, ms, ...args);
+      if (ms === 8000) host.timers.set(id, fn);
+      return id;
+    };
+    window.clearTimeout = (id) => { host.timers.delete(id); stop(id); };
+    host.expireUndo = () => {
+      const [[id, expire]] = host.timers;
+      clearTimeout(id);
+      expire();
+    };
+  };
   const change = (id, next) => { const room = host.rooms[id]; room.participants = next(room.participants); host.emit('room-event', { room: id, event: { type: 'participants_changed', participants: room.participants } }); };
   const without = (participant) => (list) => list.filter((agent) => agent.id !== participant);
   return {
@@ -118,7 +149,11 @@ const rosterCommands = (host) => {
       if (host.refuse) throw new Error('Deliver or remove held messages first.');
       change(id, without(participant));
     },
-    room_add_participant: ({ id, participant }) => { host.calls.push(['add', id, participant]); change(id, (list) => [...list, participant]); },
+    room_add_participant: async ({ id, participant }) => {
+      host.calls.push(['add', id, participant]);
+      if (host.holdRestore) await new Promise((_, reject) => { host.failRestore = () => reject(new Error('Try again.')); });
+      change(id, (list) => [...list, participant]);
+    },
     room_dismiss_agent_copy: ({ id, participant }) => { host.calls.push(['dismiss', id, participant]); change(id, without(participant)); },
     chat_list: () => ({ rooms: [{ id: 'talk', kind: 'chat', title: 'My chat', updatedAt: 1, archived: false, participants: host.rooms.talk.participants, profiles: { claude: 'claude', nova: 'saved-nova' } }] }),
     chat_remove_participant: ({ id, participant }) => { host.calls.push(['chat remove', id, participant]); change(id, without(participant)); },
@@ -136,6 +171,7 @@ test('phone: an agent is kicked from its own card, and Undo brings it back as it
     const here=(name)=>'[...document.querySelectorAll(".ph-crew-pill")].some(b=>b.innerText.includes('+JSON.stringify(name)+'))';
     const card=async(name)=>{ await until(here(name),name); await run('[...document.querySelectorAll(".ph-crew-pill")].find(b=>b.innerText.split("\\n").some(t=>t.trim()==='+JSON.stringify(name)+')).dispatchEvent(new MouseEvent("contextmenu",{bubbles:true,cancelable:true}))'); await until('!!document.querySelector(".ph-sheet")','the card'); };
     await open('My thread');
+    await run('window.host.watchUndo()');
     await card('Nova');
     await shot('kick-card');
     await press('.ph-sheet','Kick Nova');
@@ -143,8 +179,21 @@ test('phone: an agent is kicked from its own card, and Undo brings it back as it
     assert.deepEqual(await calls(),[['remove','room','nova']]);
     assert.ok(!await run('!!document.querySelector(".ph-sheet")'),'the card closes');
     await shot('kick-undo');
+    await until('window.host.timers.size===1','the eight-second undo window');
+    const timer=await run('[...window.host.timers.keys()][0]');
+    await run('window.host.holdRestore=true');
+    await press('.ph-undo','Undo');
+    await until('!!window.host.failRestore','restore to reach the host');
+    assert.ok(await run('!!document.querySelector(".ph-undo button:disabled")'),'no second restore while waiting');
+    await run('window.host.holdRestore=false;window.host.failRestore();0');
+    await until('document.body.innerText.includes("Could not bring Nova back")','restore refusal');
+    assert.ok(await run('!!document.querySelector(".ph-undo button:not(:disabled)")'),'a failed restore leaves Undo available');
+    assert.deepEqual(await run('[...window.host.timers.keys()]'),[timer],'retry never extends the window');
+    assert.deepEqual(await calls(),[['add','room',await run('window.host.nova')]]);
     await press('.ph-undo','Undo');
     await until(here('Nova'),'Nova to come back');
+    await until('!document.querySelector(".ph-undo") && !window.host.timers.size','successful restore to retire Undo');
+    assert.ok(!await run('document.body.innerText.includes("Could not bring Nova back")'));
     assert.deepEqual(await calls(),[['add','room',await run('window.host.nova')]]);
     assert.ok(!await run('!!document.querySelector(".ph-undo")'),'Undo is used once');
 
@@ -162,6 +211,15 @@ test('phone: an agent is kicked from its own card, and Undo brings it back as it
     assert.deepEqual(await calls(),[['dismiss','room','claude-copy2-abc123']]);
     assert.ok(!await run('!!document.querySelector(".ph-undo")'));
 
+    await run('window.host.refuse=false;window.host.holdRestore=true;window.host.failRestore=null');
+    await card('Nova'); await press('.ph-sheet','Kick Nova');
+    await press('.ph-undo','Undo');
+    await until('!!window.host.failRestore','the second restore to reach the host');
+    await run('window.host.expireUndo();window.host.failRestore();0');
+    await until('document.body.innerText.includes("Could not bring Nova back")','the late refusal');
+    assert.ok(!await run('!!document.querySelector(".ph-undo")'),'late failures never restart Undo');
+    assert.deepEqual((await calls()).map(c=>c[0]),['remove','add']);
+
     // A talk-only chat has its own commands, takes the agent back from its saved profile, and keeps its last agent.
     await run('document.querySelector(".ph-back, [aria-label^=Back]").click()');
     await open('My chat');
@@ -175,5 +233,12 @@ test('phone: an agent is kicked from its own card, and Undo brings it back as it
     const asked=await calls();
     assert.deepEqual(asked.map(c=>c[0]),['chat remove','chat add']);
     assert.equal(asked[1][2].profile,'saved-nova'); assert.equal(asked[1][2].id,'nova'); assert.equal(asked[1][2].effort,'high');
+    await card('Nova'); await press('.ph-sheet','Kick Nova');
+    await until('!!document.querySelector(".ph-undo") && window.host.timers.size===1','another undo window');
+    await run('document.querySelector(".ph-back, [aria-label^=Back]").click()');
+    await until('!window.host.timers.size','leaving the thread to cancel its timer');
+    await open('My chat');
+    await until(here('Claude'),'the remaining agent');
+    assert.ok(!await run('!!document.querySelector(".ph-undo")'),'returning to the thread cannot revive an old Undo');
   `);
 });

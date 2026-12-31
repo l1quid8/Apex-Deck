@@ -25,7 +25,7 @@ test('the first Send creates the room with the chosen agents and an empty select
   const { transform } = createRequire(import.meta.url)('sucrase');
   const source = fs.readFileSync(new URL('../src/phone/PhoneApp.tsx', import.meta.url), 'utf8');
   const start = source.indexOf('      if (viewingPending && pending) {', source.indexOf('  async function send()'));
-  const end = source.indexOf('      } else if (pane && room?.id !== pane.id)', start);
+  const end = source.indexOf('      } else if (pane && ', start);
   assert.ok(start >= 0 && end > start);
   const code = transform(source.slice(start, end) + '\n}', { transforms: ['typescript'] }).code;
   const create = new Function('env', `with(env){return (async()=>{${code}})()}`);
@@ -36,6 +36,7 @@ test('the first Send creates the room with the chosen agents and an empty select
     const { profileHostId, profiles: draftProfiles } = agentEdit.resolveDraftRoster(hostId, cachedMac, { hostId, profiles });
     const opened = [];
     const env = {
+    activeBox: { current: 'draft' }, lock: { reserve: () => true },
       openWorkspace:{id:"ws",path:"/project"}, canStartOn:()=>({ok:true}), viewingPending:true, pending:{id:'draft',workspaceId:'ws',agents:picked},
       pendingAgents:agentEdit.draftAgents(draftProfiles,picked), pendingRoomIds:{current:{}},
       pane:null, participants:[], transcriptLength:0, serverCatalog:machine === 'vps', profileHostId,
@@ -57,7 +58,7 @@ test('the first Send creates the room with the chosen agents and an empty select
       threadTitleFromMessage:text=>text,
       toPerson:config=>config, threadKey:(pane,host)=>`${host}:${pane.id}`,
       setDrafts:update=>{env.drafts=update(env.drafts);}, tldrOf:()=>false,
-      setPending:value=>{env.nextPending=value;}, setPendingDraftPlans:()=>{},
+      setPending:value=>{env.nextPending=value(env.pending);}, setPendingDraftPlans:()=>{},
       setOpenHost:id=>{env.openHost=id;}, setOpenId:id=>{env.openId=id;},
       setNotice:text=>{env.notice=text;}, setMenu:value=>{env.menu=value;},
     };
@@ -94,7 +95,7 @@ test('a new Work thread can choose its agents and its worktree before its first 
     import {ThreadView} from '/src/phone/PhoneApp.tsx';
     import {WorktreeSheet} from '/src/phone/WorktreesPane.tsx';
     import '/src/phone/phone.css';
-    window.opens = 0;
+    window.opens = 0; window.reads = 0;
     const root = createRoot(document.getElementById('root'));
     window.render = (participants, more = {}) => root.render(React.createElement(ThreadView, {
       paneId:'draft', link:{id:'mac',status:'online'}, messages:[], draft:{text:'hello',files:[]},
@@ -109,7 +110,13 @@ test('a new Work thread can choose its agents and its worktree before its first 
     window.render([]);
     const list = createRoot(document.body.appendChild(Object.assign(document.createElement('div'), {id:'list'})));
     window.renderList = (listing, error = '') => list.render(React.createElement(WorktreeSheet, {
-      state:{listing, error, mounted:'', async load(){}, mountedTo(){}}, choices:[], current:'/p', project:'/p', query:'', onQuery(){}, onPick(){}
+      backend:{async worktreeAdd(root, request){
+        window.added = [root, request];
+        if (window.refuse) throw Error('Could not fetch before creating');
+        return {path:'/trees/actual',branch:request.branch};
+      }},
+      state:{listing, error, mounted:'', async load(){window.reads++}, mountedTo(){}}, choices:listing?.items ?? [],
+      current:'/p', project:'/p', query:'', onQuery(){}, onPick(item){window.picked = item.path}
     }));
   </script>`;
   const server = await createServer({ cacheDir:path.join(temp,'cache'), server:{port:0}, logLevel:'error', plugins:[{
@@ -133,7 +140,7 @@ test('a new Work thread can choose its agents and its worktree before its first 
         assert.equal(await run('document.querySelector(".ph-crew-add").closest("[inert]") === null'),true,'draft picker is usable');
         await run('document.querySelector(".ph-crew-add").click()');
         assert.equal(await run('window.opens'),1,'tap opens agent selection');
-        assert.equal(await run('!!document.querySelector(".ph-empty-tree")'),false,'one folder: no worktree to choose');
+        assert.equal(await run('!!document.querySelector(".ph-empty-tree")'),false,'no worktree listing yet');
         const paint=()=>new Promise(r=>setTimeout(r,60));
         const long='fix/a-worktree-name-far-too-long-to-fit-across-one-iphone-screen';
         await run('window.render([],{startIn:'+JSON.stringify(long)+'})'); await paint();
@@ -168,6 +175,20 @@ test('a new Work thread can choose its agents and its worktree before its first 
         assert.equal(await listed(null),'Loading worktrees…');
         assert.equal(await listed({root:'/p',items:[]}),'No worktrees found.','an empty answer is not still loading');
         assert.equal(await listed(null,'The Mac is offline.'),'The Mac is offline.');
+        await listed({root:'/p',items:[{path:'/p',branch:'main',main:true}]});
+        assert.equal(await run('document.querySelector("#list button").textContent'),'Add new worktree');
+        await run('document.querySelector("#list button").click()'); await paint();
+        assert.equal(await run('document.querySelector("#list button[type=submit]").disabled'),true);
+        await run('window.reads=0;window.refuse=true;const input=document.querySelector("#list input");Object.getOwnPropertyDescriptor(HTMLInputElement.prototype,"value").set.call(input," feat/new ");input.dispatchEvent(new Event("input",{bubbles:true}))');
+        await paint();
+        const submit=async()=>{await run('document.querySelector("#list button[type=submit]").click()');await paint();};
+        await submit();
+        assert.match(await run('document.querySelector("#list [role=alert]").textContent'),/fetch from the remote/);
+        assert.equal(await run('window.picked'),undefined);
+        await run('window.refuse=false'); await submit();
+        assert.deepEqual(await run('window.added'),['/p',{branch:'feat/new',newBranch:true,base:'main',folder:null}]);
+        assert.equal(await run('window.picked'),'/trees/actual');
+        assert.equal(await run('window.reads'),1);
         win.destroy(); app.exit(0);
       }catch(error){console.error(error.stack);app.exit(1);}});
     `);

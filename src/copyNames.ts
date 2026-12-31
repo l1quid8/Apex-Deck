@@ -1,7 +1,5 @@
-// A temporary agent copy ("Thadious 2") leaves the thread when its work is done,
-// but its replies stay. Its id is `<original id>-copy<N>-<6 hex>` (see
-// crates/apex-core/src/agent_copies.rs), so the label can be rebuilt from the
-// original's name even after the copy is gone from the roster.
+// The id identifies a copy's original, but neither its last nickname nor
+// which other copies have used the same number.
 import { mentionFor, type Mentionable } from "./slug.ts";
 const COPY_ID = /^(.+)-copy([2-9]|[1-9]\d+)-[0-9a-f]{6}$/;
 
@@ -60,11 +58,36 @@ export function requestedCopyOriginal(word: string, people: readonly Mentionable
   return original ? original.id : null;
 }
 
-/** The label for `id`: the roster name, else "<original name> <N>" for a copy that left, else the id. */
-export function agentLabel(id: string, people: ReadonlyArray<{ id: string; display_name: string }>): string {
-  const known = people.find((p) => p.id === id);
-  if (known) return known.display_name;
-  const match = COPY_ID.exec(id);
-  const original = match && people.find((p) => p.id === match[1]);
-  return original ? `${original.display_name} ${match[2]}` : id;
+export interface ThreadRoster<T extends Mentionable = Mentionable> {
+  participants: T[];
+  formerParticipants?: Mentionable[];
+}
+
+/** Roster events only carry live participants. Capture departures from the
+ * previous state, even when React batches a rename and removal together. */
+export function changeRoster<T extends Mentionable>(before: ThreadRoster<T>, participants: T[]): ThreadRoster<T> {
+  const former = new Map(before.formerParticipants?.map(p => [p.id, p]));
+  for (const { id, display_name } of before.participants) former.set(id, { id, display_name });
+  for (const p of participants) former.delete(p.id);
+  return { participants, formerParticipants: [...former.values()] };
+}
+
+/** Keep in sync with apex_core::agent_label. Never use an id as a display fallback. */
+export function speakerLabel(id: string, saved?: string): string {
+  if (id === "deck") return "Deck";
+  const name = saved?.trim();
+  return !name || (name === id && (id.startsWith("agent-") || isCopyId(id))) ? "Former agent" : name;
+}
+
+export function agentLabel(id: string, people: readonly Mentionable[], former?: readonly Mentionable[]): string {
+  const person = people.find(p => p.id === id) ?? former?.find(p => p.id === id);
+  return speakerLabel(id, person?.display_name);
+}
+
+/** For transcript display and search only. Addressing and retrying use the live roster. */
+export function threadNames({ participants, formerParticipants = [] }: ThreadRoster): Map<string, string> {
+  const names = new Map<string, string>();
+  for (const p of formerParticipants) names.set(p.id, speakerLabel(p.id, p.display_name));
+  for (const p of participants) names.set(p.id, speakerLabel(p.id, p.display_name));
+  return names;
 }

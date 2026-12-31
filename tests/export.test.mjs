@@ -1,5 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { identiconCells } from '../src/identicon.ts';
 import { exportMarkdown, exportHtml, exportJson, exportFileName } from '../src/exportThread.ts';
 
 const at = new Date('2026-10-03T15:00:00Z');
@@ -22,14 +23,29 @@ test('markdown has a title, pins and every message under its speaker', () => {
   assert.ok(md.includes('## Pinned\n\n- we are on Tauri 2'));
   assert.ok(md.includes('### Human\n\nPlan /pin'));
   assert.ok(md.includes('### Jigga\n\n**Plan**\n\n- one'));
-  assert.ok(md.includes('### gone\n\nleft the room'));
+  assert.ok(md.includes('### Former agent\n\nleft the room'));
   assert.ok(!md.includes('secret summary'));
+});
+
+test('readable exports use former names only for attribution, and keep message text intact', () => {
+  const saved = { ...thread, formerParticipants: [{ id: 'gone', display_name: 'Nova' }, { id: 'jigga', display_name: 'Legacy' }] };
+  for (const text of [exportMarkdown(saved, at), exportHtml(saved, at)]) {
+    assert.match(text, /Nova/);
+    assert.match(text, /left the room/);
+    assert.doesNotMatch(text, /Legacy|@nova|\bgone\b/);
+  }
 });
 
 test('a renamed bot is listed with the mention it answers to now', () => {
   const renamed = { ...thread, participants: [{ ...thread.participants[0], display_name: 'Atlas' }] };
   assert.ok(exportMarkdown(renamed, at).includes('Participants: Atlas (@atlas).'));
   assert.ok(exportHtml(renamed, at).includes('Atlas (@atlas)'));
+});
+
+test('a legacy roster with an opaque id stored as its own name does not print that id', () => {
+  const id = 'agent-00000000-0000-4000-8000-000000000001';
+  const saved = { ...thread, participants: [{ ...thread.participants[0], id, display_name: id }] };
+  for (const text of [exportMarkdown(saved, at), exportHtml(saved, at)]) assert.ok(!text.includes(id));
 });
 
 test('json preserves the full thread for later re-import', () => {
@@ -89,6 +105,12 @@ test('the PDF page draws bot avatars inline and keeps the user side plain', () =
     pins: [], compaction: null,
   }, new Date());
   assert.equal((html.match(/<svg class="avatar"/g) ?? []).length, 1);
-  assert.match(html, /fill="#22c55e"/);
+  const paths = [...html.matchAll(/<path fill="#22c55e"( fill-opacity="0.09")? d="([^"]+)"\/>/g)];
+  assert.equal(paths.length, 2);
+  const pixels = paths.flatMap(([, dim, path]) =>
+    [...path.matchAll(/M(\d+) (\d+)h2v2h-2z/g)].map(([, x, y]) => [+x, +y, !dim]));
+  assert.equal(pixels.length, 100);
+  pixels.sort(([x1, y1], [x2, y2]) => y1 - y2 || x1 - x2);
+  assert.deepEqual(pixels, identiconCells('s').map(({ on }, i) => [7 + (i % 10) * 3, 7 + Math.floor(i / 10) * 3, on]));
   assert.doesNotMatch(html, /https?:|src=/);
 });

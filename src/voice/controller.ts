@@ -124,6 +124,7 @@ export function createVoiceController<R = VoiceRuntime>(
     log: note,
   });
   let reconnecting = false;
+  let connection = 0;
   function error(e: Error) {
     if (state.status === "off" || state.status === "error") return;
     if (e.name === "VoiceDisconnected" && callId) {
@@ -131,9 +132,11 @@ export function createVoiceController<R = VoiceRuntime>(
       return;
     }
     const scope = state.scope;
-    void end("error: " + e.message)
-      .catch(() => {})
-      .finally(() => set({ status: "error", scope, error: e.message }));
+    const stopping = end("error: " + e.message);
+    const failed = epoch;
+    void stopping.catch(() => {}).finally(() => {
+      if (epoch === failed) set({ status: "error", scope, error: e.message });
+    });
   }
   function detach() {
     if (!active) return;
@@ -168,6 +171,8 @@ export function createVoiceController<R = VoiceRuntime>(
           JSON.stringify({ callId, reason, status: state.status }),
       );
     epoch++;
+    connection++;
+    reconnecting = false;
     const owned = runtimeAcquired;
     runtimeAcquired = undefined;
     callId = "";
@@ -205,6 +210,7 @@ export function createVoiceController<R = VoiceRuntime>(
   async function reconnect(cause: Error) {
     if (reconnecting) return;
     reconnecting = true;
+    connection++;
     const myEpoch = epoch,
       scope = state.scope;
     note("helper disconnected", { reason: cause.message });
@@ -216,6 +222,7 @@ export function createVoiceController<R = VoiceRuntime>(
     set({ status: "warming", reconnecting: true });
     try {
       for (let attempt = 1; attempt <= 2; attempt++) {
+        if (epoch !== myEpoch) return;
         try {
           const runtime = await deps.runtime.start();
           if (myEpoch !== epoch || !callId || !scope) {
@@ -249,18 +256,21 @@ export function createVoiceController<R = VoiceRuntime>(
         );
       }
     } finally {
-      reconnecting = false;
-      if (state.reconnecting) set({ status: flow.status, reconnecting: false });
+      if (myEpoch === epoch) {
+        reconnecting = false;
+        if (state.reconnecting) set({ status: flow.status, reconnecting: false });
+      }
     }
   }
   function connectHelper(runtime: R) {
+    const mine = ++connection;
     return deps.connect(
       runtime,
-      helper,
+      event => { if (mine === connection) helper(event); },
       (pcm, gen) => {
-        if (callId && gen === generation) audio?.play(pcm, gen);
+        if (mine === connection && callId && gen === generation) audio?.play(pcm, gen);
       },
-      error,
+      reason => { if (mine === connection) error(reason); },
     );
   }
   function sendStart(scope: CallScope) {
@@ -692,20 +702,21 @@ export function createVoiceController<R = VoiceRuntime>(
       utterances.clear();
       const opened = await deps.openAudio(
         (pcm) => {
-          if (!state.muted && callId) client?.audio(pcm, generation);
+          if (myEpoch === epoch && !state.muted && callId) client?.audio(pcm, generation);
         },
         (id) => {
+          if (myEpoch !== epoch) return;
           control({ type: "playbackComplete", segmentId: id });
           if (callId) flow.drained();
         },
         () => {
-          if (callId) {
+          if (myEpoch === epoch && callId) {
             if (playbackRequest) sinceSubmit("playback-start", playbackRequest);
             flow.playing();
           }
         },
-        error,
-        (bytes) => control({ type: "playbackProgress", bytes }),
+        reason => { if (myEpoch === epoch) error(reason); },
+        bytes => { if (myEpoch === epoch) control({ type: "playbackProgress", bytes }); },
       );
       if (myEpoch !== epoch) {
         opened.close();

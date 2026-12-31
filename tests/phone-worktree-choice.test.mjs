@@ -13,8 +13,8 @@ const ROOT = '/Users/you/apex-deck', TREES = '/Users/you/apex-deck-worktrees';
 const tree = (over = {}) => ({ path: `${TREES}/feat-x`, head: 'abcdef1234', branch: 'feat/x', main: false, locked: false, prunable: false, changes: 0, task: false, copy: null, ...over });
 const main = tree({ path: ROOT, branch: 'main', main: true });
 
-test('the choice shows once there is something to choose between, and starts on the project folder', () => {
-  assert.equal(draftWorktrees([main], ROOT, undefined).label, null, 'one folder: nothing to choose');
+test('the picker is available to add the first linked worktree and defaults to the project folder', () => {
+  assert.equal(draftWorktrees([main], ROOT, undefined).label, 'main');
   assert.equal(draftWorktrees([], ROOT, undefined).label, null, 'the list has not arrived');
   const both = draftWorktrees([main, tree()], ROOT, undefined);
   assert.equal(both.label, 'main');
@@ -49,7 +49,7 @@ test('a worktree is named by its branch, or by its folder when it has none', () 
 const { transform } = createRequire(import.meta.url)('sucrase');
 const source = fs.readFileSync(new URL('../src/phone/PhoneApp.tsx', import.meta.url), 'utf8');
 const start = source.indexOf('      if (viewingPending && pending) {', source.indexOf('  async function send()'));
-const end = source.indexOf('      } else if (pane && room?.id !== pane.id)', start);
+const end = source.indexOf('      } else if (pane && ', start);
 assert.ok(start >= 0 && end > start);
 const code = transform(source.slice(start, end) + '\n}', { transforms: ['typescript'] }).code;
 const create = new Function('env', `with(env){return (async()=>{${code}})()}`);
@@ -80,6 +80,7 @@ function machine(kind) {
 
 function sending(box, kind, tree) {
   const env = {
+    activeBox: { current: 'draft' }, lock: { reserve: () => true },
     openWorkspace: { id: 'ws', name: 'apex-deck', path: ROOT }, canStartOn: () => ({ ok: true }), viewingPending: true,
     pending: { id: 'draft', workspaceId: 'ws', tree }, pendingAgents: [{ id: 'opussy', backend: { kind: 'agent' } }], pendingRoomIds: { current: {} },
     pane: null, participants: [], transcriptLength: 0, serverCatalog: kind === 'server', profileHostId: kind === 'server' ? 'server' : null, host: box.host,
@@ -90,7 +91,7 @@ function sending(box, kind, tree) {
     async saveSession(update) { env.saved = update(env.saved); },
     async refreshChats() { env.listed = Object.entries(box.rooms).map(([id, room]) => ({ id, kind: 'work', ...room })); return env.listed; },
     threadTitleFromMessage: (text) => text, toPerson: (config) => config, threadKey: (pane, host) => `${host}:${pane.id}`, movedRef: { current: {} }, shareDrafts: { move() {} },
-    setDrafts: (update) => { env.drafts = update(env.drafts); }, tldrOf: () => false, setPending: (value) => { env.nextPending = value; }, setPendingDraftPlans() {},
+    setDrafts: (update) => { env.drafts = update(env.drafts); }, tldrOf: () => false, setPending: (value) => { env.nextPending = value(env.pending); }, setPendingDraftPlans() {},
     setOpenHost() {}, setOpenId: (id) => { env.openId = id; }, setNotice() {}, setMenu() {},
   };
   return env;
@@ -179,4 +180,19 @@ test('any other refusal to open the thread is shown, and is not tried again', as
   await assert.rejects(create(env), /Connection lost/);
   await assert.rejects(create(env), /Connection lost/);
   assert.equal(opens, 2, 'one try for each Send');
+});
+
+test('first send reserves the room before publication and leaves a different thread open', async () => {
+  const box = machine('mac'), env = sending(box, 'mac', undefined);
+  let reserved;
+  env.lock.reserve = key => { reserved = key; return true; };
+  env.saveSession = async update => {
+    env.saved = update(env.saved);
+    assert.equal(reserved, 'mac:' + env.saved.panes[0].id);
+    env.activeBox.current = 'mac:another';
+  };
+  await create(env);
+  assert.equal(env.openId, undefined);
+  assert.equal(env.drafts[reserved].text, 'hello');
+  assert.equal(env.nextPending, null);
 });

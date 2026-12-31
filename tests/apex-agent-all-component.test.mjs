@@ -1,3 +1,6 @@
+import { messageWork } from '../src/alfred/messageWork.ts';
+import { draftTurn, editDraft, draftProblem } from '../src/alfred/draftTurn.ts';
+import { cancellationPending, operationArguments } from '../src/alfred/taskControls.ts';
 import { DEFAULT_THINKING_INDICATOR } from '../src/thinkingMotion.ts';
 import { observeDesignContext, captureDesignContext, publishDesignContext } from '../src/designContext.ts';
 import { historyHookFor } from './helpers/composer-history-hook.mjs';
@@ -29,6 +32,9 @@ const { transform } = require('sucrase');
 const source = ['alfred/useRetainedHistory.ts','ApexAgentAll.tsx'].map(file => fs.readFileSync(new URL(`../src/${file}`, import.meta.url), 'utf8')).join('\n');
 const compiled = transform(source.replace(/^import .*;\n/gm, '').replace(/^export /gm, ''), { transforms: ['typescript', 'jsx'], jsxRuntime: 'classic' }).code;
 const { React, ThreadComposerBox, ComposerModeControls } = sharedComposerSurface();
+const readerSource = fs.readFileSync(new URL('../src/alfred/DocumentReader.tsx', import.meta.url), 'utf8');
+const readerCompiled = transform(readerSource.replace(/^import .*;\n/gm, '').replace(/^export /gm, ''), { transforms: ['typescript', 'jsx'], jsxRuntime: 'classic' }).code;
+const documentReader = useState => new Function('React', 'useState', readerCompiled + '\nreturn DocumentReader;')(React, useState);
 const textOf = node => node?.type === LegacyBadgeStub ? 'Imported · unverified' : typeof node === 'string' || typeof node === 'number' ? String(node) : node?.type === MarkdownStub ? node.props.text : node?.children?.map(textOf).join('') ?? '';
 const find = (node, predicate) => !node || typeof node !== 'object' ? null : predicate(node) ? node : (node.type === ApexAgentComposerToolsStub && node.props?.render && !node.props.phone ? [node.props.render(null, null)] : (node.children ?? [])).map(child => find(child, predicate)).find(Boolean) ?? null;
 const evidence = { sourceId: 'file:test-report.md', label: 'test-report.md', observedAt: 1, excerpt: 'Login tests failed.' };
@@ -73,9 +79,11 @@ function harness(props, { effects = false, voice = {} } = {}) {
     const settings = readVoiceSettings(input.settings);
     return { settings, candidates: [], slot: { live: false, look: settings.look }, hint: undefined, who: () => undefined, ...voice };
   };
-  const bindings = { observeDesignContext, captureDesignContext, HandoffPillView: HandoffPillStub, HandoffDraftView: HandoffDraftStub, HandoffTaskQuestion: HandoffQuestionStub, HandoffControlConfirmationView: () => null, useShipOffers: () => ({ offers: [], refresh() {} }), ShipOfferCard: () => null, projectTaskKey, useComposerHistory: historyHookFor(hooks), assistantHistoryTexts, PersonalTaskTiming: () => null, retainedConversationMessages, PersonalAlwaysPermission: () => null, assistantComposerDraftFor, useAssistantComposerDraftState: draftHookFor(hooks), React, Markdown: MarkdownStub, LegacyBadge: LegacyBadgeStub, ...hooks, mergeProjectConversations, replyTarget, laneMentions, mentionedLane, mentionsAll, withoutLaneMentions, PersonalPanels: PersonalPanelsStub, PersonalCall: PersonalCallStub, TaskViewContext, personalTaskGroup, personalTaskKey, ApexAgentMessageActions: ApexAgentMessageActionsStub, ApexAgentReplyQuote: ApexAgentReplyQuoteStub, ApexAgentComposerTools: ApexAgentComposerToolsStub, findTrigger, mentionFor, parseComposer, assistantDisplayName, formatApexAgentQuote, messageStateKey, retryMessageText, LandingTexture: LandingTextureStub, useAssistantVoice, composerButton, withTldr, ThreadComposerBox, ComposerModeControls, VoiceCallBar: VoiceCallBarStub, VoiceCallControls: VoiceCallControlsStub, VoiceCallCapsule: VoiceCallCapsuleStub, VoiceSessionStrip: VoiceSessionStripStub, createPortal: children => children };
+  const bindings = { messageWork, useMachineCopy: () => ({ submit: () => undefined }), draftTurn,editDraft,draftProblem, DocumentReader: documentReader(hooks.useState), cancellationPending, operationArguments, observeDesignContext, captureDesignContext, HandoffPillView: HandoffPillStub, HandoffDraftView: HandoffDraftStub, HandoffTaskQuestion: HandoffQuestionStub, HandoffControlConfirmationView: () => null, useShipOffers: () => ({ offers: [], refresh() {} }), ShipOfferCard: () => null, projectTaskKey, useComposerHistory: historyHookFor(hooks), assistantHistoryTexts, PersonalTaskTiming: () => null, retainedConversationMessages, PersonalAlwaysPermission: () => null, assistantComposerDraftFor, useAssistantComposerDraftState: draftHookFor(hooks), React, Markdown: MarkdownStub, LegacyBadge: LegacyBadgeStub, ...hooks, mergeProjectConversations, replyTarget, laneMentions, mentionedLane, mentionsAll, withoutLaneMentions, PersonalPanels: PersonalPanelsStub, PersonalCall: PersonalCallStub, TaskViewContext, personalTaskGroup, personalTaskKey, ApexAgentMessageActions: ApexAgentMessageActionsStub, ApexAgentReplyQuote: ApexAgentReplyQuoteStub, ApexAgentComposerTools: ApexAgentComposerToolsStub, findTrigger, mentionFor, parseComposer, assistantDisplayName, formatApexAgentQuote, messageStateKey, retryMessageText, LandingTexture: LandingTextureStub, useAssistantVoice, composerButton, withTldr, ThreadComposerBox, ComposerModeControls, VoiceCallBar: VoiceCallBarStub, VoiceCallControls: VoiceCallControlsStub, VoiceCallCapsule: VoiceCallCapsuleStub, VoiceSessionStrip: VoiceSessionStripStub, createPortal: children => children };
   Object.assign(bindings, { PhoneComposerRow: 'phone-composer-row', PhoneHandset: 'phone-handset', CompactMenu: 'compact-menu', ArrowUp: 'arrow-up', Plan: 'plan-icon', Bell: 'bell-icon', Clock: 'clock-icon', Coins: 'coins-icon', useSuggestionsMode: () => ({ mode: null }), getSpeech, mergeDictatedDraft });
   Object.assign(bindings, { AlfredProvider: 'alfred-provider', AssistantWorkspaceAvatar: 'assistant-avatar', workspaceAvatarLook: () => ({look:{color:'#123456'}}), DEFAULT_THINKING_INDICATOR, WorkingReplyActions: 'working-reply-actions', ParticleActivity: 'particle-activity' });
+  bindings.HandoffPullRequestDecision = 'worker-decision';
+  bindings.MachineWaiting = 'machine-waiting';
   const component = new Function(...Object.keys(bindings), `${compiled}\nreturn ApexAgentAll;`)(...Object.values(bindings));
   const replies = [], mutations = [];
   const callbacks = { onReply: async (...args) => { replies.push(args); }, onMutate: async (...args) => { mutations.push(args); }, onSetUp() {}, onClose() {} };
@@ -301,16 +309,34 @@ const personalLane = (tasks = [], messages = [], extras = {}) => {
     send: async (text) => { calls.push(['send', text]); }, decide: async (...args) => { calls.push(['decide', ...args]); }, cancel: async (id) => { calls.push(['cancel', id]); }, ...extras } };
 };
 const pm = (id, role, kind, at, text, taskId) => ({ id, role, kind, at, text, ...(taskId ? { taskId } : {}) });
+test('the desktop viewer identifies eligible chat and ignores legacy task navigation', () => {
+  const { lane, calls } = personalLane([personalTask('needs_you')]);
+  const h = harness({ embedded: true, workspaces: [], monitors: [], personal: lane }, { effects: true });
+  const panel = () => find(h.render(), node => node.props?.className === 'apex-agent-tabpanel').props;
+  const dom = Object.assign(new EventTarget(), { scrollTop: 0 });
+  panel().ref.current = dom;
+  h.flushEffects();
+  assert.equal(panel()['data-deck-view'], 'chat');
+  dom.dispatchEvent(new Event('deck-viewer-tasks'));
+  assert.equal(panel()['data-deck-view'], 'chat');
+  assert.ok(find(h.render(), node => node.props?.className === 'assistant-chat-transcript'));
+  assert.equal(find(h.render(), node => node.type === 'form' && node.props.className.includes('assistant-thread-composer')).props.hidden, false);
+  dom.dispatchEvent(new Event('deck-viewer-chat'));
+  assert.equal(panel()['data-deck-view'], 'chat');
+  assert.deepEqual(calls, []);
+  const owner = panel()['data-deck-viewer'];
+  lane.assistant.conversationFrom = 100;
+  assert.notEqual(panel()['data-deck-viewer'], owner);
+  lane.offline = true;
+  assert.equal(panel()['data-deck-viewer'], undefined);
+  lane.offline = false;
+  h.props.phone = true;
+  assert.equal(panel()['data-deck-viewer'], undefined);
+  h.props.phone = false;
+  lane.assistant.privacy = { localOnly: true };
+  assert.equal(panel()['data-deck-viewer'], undefined);
+});
 // Routine execution details remain reachable through Tasks after leaving chat.
-const openFirstTaskLink = (h) => {
-  const link = find(h.render(), node => node.props?.className === 'apex-agent-task-link');
-  if (link) link.props.onClick();
-  else {
-    find(h.render(), node => node.type === 'button' && node.props.role === 'tab' && /^Tasks/.test(textOf(node))).props.onClick();
-    find(h.render(), node => node.props?.className === 'apex-agent-task-row').props.onClick();
-  }
-  return h.render();
-};
 const collectAll = (tree, predicate) => { const found = []; const walk = (node) => { if (node && typeof node === 'object') { if (predicate(node)) found.push(node); node.children?.forEach(walk); } }; walk(tree); return found; };
 
 test('with no watched project, a message goes to the personal assistant', async () => {
@@ -490,42 +516,53 @@ test('a second Reply stacks instead of replacing, and sending carries both quote
   assert.equal(find(tree, node => node.type === ApexAgentReplyQuoteStub).props.quotes.length, 0, 'a sent reply clears its quotes');
 });
 
-test('an open approval is one link in the conversation; its detail shows the exact command, folder and machine, and Approve sends its hash', async () => {
-  const messages = [pm('pm-1', 'human', 'chat', 1, 'Disk?'), pm('pm-2', 'system', 'approval', 2, 'Approval needed: Run `df -h /`?', 'pt-1')];
-  const { calls, lane } = personalLane([personalTask('needsYou')], messages);
-  const h = harness({ workspaces: projects, monitors: [], personal: lane });
-  const chat = h.render();
-  assert.equal(find(chat, node => node.type === 'button' && textOf(node) === 'Allow once'), null, 'no approval buttons in the conversation');
-  assert.match(textOf(chat), /Task · Waiting for you · Report free disk space ›/);
-  const tree = openFirstTaskLink(h);
-  const text = textOf(tree);
-  assert.match(text, /df -h \//);
-  assert.match(text, /\/root\/apex-assistant-slice/);
-  assert.match(text, /apex-terminal/);
-  assert.match(text, /Waiting for you/);
-  find(tree, node => node.type === 'button' && textOf(node) === 'Allow once').props.onClick();
-  await new Promise(resolve => setImmediate(resolve));
-  assert.deepEqual(calls, [['decide', 'pd-1', 'sha256:abc', true]]);
-});
+const chatModes = [{ embedded:true }, { phone:true,phoneTab:true }, {}];
+function chatInput(tree) {
+  const field = node => find(node,n=>n.type==='textarea');
+  return field(tree) ?? field(find(tree,n=>n.type===ApexAgentComposerToolsStub)?.props.render(null,null));
+}
+function assertConversationOnly(tree) {
+  const workButton = find(tree, n => n.type === 'button' && /^(Tasks|Approvals?|Open details|Review changes|Approve|Allow once|Cancel task|Attach a copy|Notifications|Stop task|Review task|I did it|Decline)/.test(textOf(n)));
+  assert.equal(workButton, null);
+  assert.equal(find(tree,n=>n.type === HandoffPillStub || n.type === HandoffDraftStub || n.type === HandoffQuestionStub),null);
+  assert.equal(find(tree,n=>/apex-agent-task-|assistant-activity|assistant-schedule|ph-working-toggle|alfred-dot-menu/.test(n.props?.className??'')),null);
+  assert.ok(chatInput(tree));
+}
 
-test('a settled or superseded approval has no buttons, and only the newest line asks', () => {
-  const messages = [pm('pm-2', 'system', 'approval', 2, 'Approval needed: old', 'pt-1'), pm('pm-3', 'system', 'approval', 3, 'Approval needed: new', 'pt-1')];
-  const asking = openFirstTaskLink(harness({ workspaces: projects, monitors: [], personal: personalLane([personalTask('needsYou')], messages).lane }));
-  assert.equal(collectAll(asking, node => node.type === 'button' && textOf(node) === 'Allow once').length, 1);
-  for (const task of [personalTask('done', 'approved'), personalTask('needsYou', 'superseded'), personalTask('cancelled', 'denied')]) {
-    const tree = openFirstTaskLink(harness({ workspaces: projects, monitors: [], personal: personalLane([task], messages).lane }));
-    assert.equal(find(tree, node => node.type === 'button' && textOf(node) === 'Allow once'), null, task.status);
+test('desktop, phone and standalone personal chat ask with the entire literal host question and use only the composer to answer', async () => {
+  const text = 'May I read **invoice3.txt** on your Mac?\n[Local file](https://example.invalid/) ' + 'x'.repeat(1100);
+  const messages = [pm('pm-1','human','chat',1,'Compare these.'),pm('pm-2','system','approval',2,'internal','pt-1')];
+  for (const [index,mode] of chatModes.entries()) {
+    const {lane,calls} = personalLane([personalTask('needsYou')],messages,{canAnswerWork:true,workQuestion:{messageId:'pm-2',text,replaces:[]}});
+    const h = harness({ workspaces:[],monitors:[],personal:lane,draftKey:mode.phone?undefined:'answer-'+index,...mode },{effects:true});
+    const tree=h.render();
+    assertConversationOnly(tree);
+    const paragraph=find(tree,n=>n.type==='p'&&textOf(n)===text);
+    assert.ok(paragraph);
+    assert.equal(paragraph.props.style.whiteSpace,'pre-wrap');
+    assert.equal(paragraph.props.style.overflowWrap,'anywhere');
+    assert.equal(find(tree,n=>n.type===MarkdownStub&&n.props.text===text),null);
+    assert.doesNotMatch(textOf(tree),/internal|df -h|Approve|steps finished/);
+    chatInput(tree).props.onChange({target:{value:'Yes'}});
+    find(h.render(),n=>n.type==='form').props.onSubmit({preventDefault(){}});
+    await new Promise(resolve=>setImmediate(resolve));
+    assert.deepEqual(calls,[['send','Yes']]);
   }
 });
 
-test('a result shows its status and output, and app notes are labelled App, not the assistant', () => {
-  const messages = [pm('pm-4', 'assistant', 'result', 4, '`df -h /` exited with 0.\n```\n/dev/sda1 75G 20G 55G\n```', 'pt-1'), pm('pm-5', 'system', 'update', 5, 'Approved.', 'pt-1')];
-  const h = harness({ workspaces: projects, monitors: [], personal: personalLane([personalTask('done', 'approved')], messages).lane });
-  assert.equal(find(h.render(), node => node.type === 'pre'), null, 'the conversation shows no output');
-  const tree = openFirstTaskLink(h);
-  assert.match(textOf(find(tree, node => node.type === 'pre')), /\/dev\/sda1/);
-  assert.match(textOf(tree), /Done/);
-  assert.match(textOf(tree), /App · /);
+test('a missing saved prompt blocks a bare approval while a review request still goes through', async () => {
+  const {lane,calls}=personalLane([personalTask('needsYou')],[pm('pm-1','human','chat',1,'Read this.')],{
+    canAnswerWork:true,workQuestion:{messageId:'removed',text:'Do not resurrect me',replaces:[]},
+  });
+  const h=harness({embedded:true,personal:lane,workspaces:[],monitors:[],draftKey:'missing-prompt'});
+  for (const value of ['Yes','What needs approval?']) {
+    const tree=h.render();
+    assert.doesNotMatch(textOf(tree),/Do not resurrect me/);
+    find(tree,n=>n.type==='textarea').props.onChange({target:{value}});
+    find(h.render(),n=>n.type==='form').props.onSubmit({preventDefault(){}});
+    await new Promise(resolve=>setImmediate(resolve));
+  }
+  assert.deepEqual(calls,[['send','What needs approval?']]);
 });
 
 test('the menu pauses and resumes the personal assistant, and the header says when it is paused', async () => {
@@ -543,73 +580,18 @@ test('the menu pauses and resumes the personal assistant, and the header says wh
   assert.deepEqual(calls, [['pause', true], ['pause', false]]);
 });
 
-test('an approved or running task has one Stop task button on its newest line, and a finished one has none', async () => {
-  const messages = [pm('pm-2', 'system', 'approval', 2, 'Approval needed: Run `df -h /`?', 'pt-1'), pm('pm-3', 'system', 'update', 3, 'Approved.', 'pt-1')];
-  for (const status of ['queued', 'running']) {
-    const { calls, lane } = personalLane([personalTask(status, 'approved')], messages);
-    const tree = openFirstTaskLink(harness({ workspaces: projects, monitors: [], personal: lane }));
-    const stops = [];
-    const collect = (node) => { if (node && typeof node === 'object') { if (node.type === 'button' && textOf(node) === 'Stop task') stops.push(node); node.children?.forEach(collect); } };
-    collect(tree);
-    assert.equal(stops.length, 1, status);
-    stops[0].props.onClick();
-    await new Promise(resolve => setImmediate(resolve));
-    assert.deepEqual(calls, [['cancel', 'pt-1']], status);
+test('approvals, handoffs, schedules and reminders stay out of chat controls on old and current hosts', () => {
+  const messages = [pm('pm-1','human','chat',1,'Check tomorrow.'),pm('pm-2','system','approval',2,'internal','pt-1'),pm('pm-3','system','notice',3,'hidden notice')];
+  for (const mode of chatModes) for(const canAnswerWork of [false,true]) {
+    const {lane}=personalLane([personalTask('needsYou','open','handOff')],messages,{canAnswerWork});
+    lane.assistant.notices=[{id:'n',text:'hidden notice',status:'delivered'}];
+    lane.assistant.schedules=[{id:'s',goal:'hidden schedule',status:'proposed',runs:0}];
+    lane.assistant.pendingHandoffs=[{id:'p',missing:'confirm',plan:'hidden plan'}];
+    const tree=harness({workspaces:[],monitors:[],personal:lane,...mode}).render();
+    assertConversationOnly(tree);
+    assert.match(textOf(tree),canAnswerWork?/What needs approval/:/Update Apex Deck on apex-terminal to answer here/);
+    assert.doesNotMatch(textOf(tree),/internal|hidden notice|hidden schedule|hidden plan/);
   }
-  for (const status of ['done', 'failed', 'cancelled']) {
-    const tree = openFirstTaskLink(harness({ workspaces: projects, monitors: [], personal: personalLane([personalTask(status, 'approved')], messages).lane }));
-    assert.equal(find(tree, node => node.type === 'button' && textOf(node) === 'Stop task'), null, status);
-  }
-});
-
-test('a hand-off card says it is your turn, and "I did it" approves its hash', async () => {
-  const task = { id: 'ho-1', goal: 'Export the report', completionCriteria: [], targetHost: 'vps', status: 'needsYou', class: 'write', kind: 'command', operation, decision: { id: 'hd-1', kind: 'handOff', paramsHash: 'sha256:ho', prompt: '', status: 'open', openedAt: 2 }, receipts: [], updatedAt: 2 };
-  const { calls, lane } = personalLane([task], [pm('ho-m1', 'system', 'approval', 2, 'Hand-off: export the report', 'ho-1')]);
-  const tree = openFirstTaskLink(harness({ workspaces: projects, monitors: [], personal: lane }));
-  assert.match(textOf(tree), /Your turn: run this yourself, then tell me\./);
-  find(tree, node => node.type === 'button' && textOf(node) === 'I did it').props.onClick();
-  await new Promise(resolve => setImmediate(resolve));
-  assert.deepEqual(calls, [['decide', 'hd-1', 'sha256:ho', true]]);
-});
-
-test('a proposed schedule shows a confirmation card that decides with its hash', async () => {
-  const { calls, lane } = personalLane();
-  lane.assistant.schedules = [{ id: 'sc-1', goal: 'Check disk every morning', argv: ['df', '-h', '/'], dailyAt: '08:00', status: 'proposed', createdAt: 1, runs: 0, paramsHash: 'sha256:sc', decision: { id: 'sd-1', kind: 'schedule', paramsHash: 'sha256:sc', prompt: '', status: 'open', openedAt: 2 } }];
-  const h = harness({ workspaces: projects, monitors: [], personal: lane });
-  let tree = h.render();
-  find(tree, node => node.type === 'button' && node.props.role === 'tab' && /Notifications/.test(textOf(node))).props.onClick();
-  tree = h.render();
-  assert.match(textOf(tree), /Daily at 08:00/);
-  find(tree, node => node.type === 'button' && textOf(node) === 'Confirm schedule').props.onClick();
-  await new Promise(resolve => setImmediate(resolve));
-  assert.deepEqual(calls, [['decide', 'sd-1', 'sha256:sc', true]]);
-});
-
-test('Notifications owns approvals, proposed schedules and delivered notices; opening it marks personal notices seen', async () => {
-  const seen = [];
-  const { lane } = personalLane([personalTask('needsYou')], [pm('pm-1', 'assistant', 'chat', 5, 'What do you need?')], { seeNotices: async () => seen.push('seen') });
-  lane.assistant.notices = [{ id: 'notice-1', text: 'Disk check completed.', urgent: false, at: 7, deliverAt: 7, deliveredAt: 7, fingerprint: 'disk' }];
-  lane.assistant.schedules = [{ id: 'schedule-1', goal: 'Check disk every morning', argv: ['df', '-h', '/'], dailyAt: '08:00', status: 'proposed', createdAt: 1, runs: 0, paramsHash: 'sha256:schedule', decision: { id: 'schedule-decision', kind: 'schedule', paramsHash: 'sha256:schedule', prompt: '', status: 'open', openedAt: 2 } }];
-  const h = harness({ workspaces: projects, monitors: [], personal: lane });
-  let tree = h.render();
-  assert.doesNotMatch(textOf(tree), /Confirm schedule|Allow once|Disk check completed/);
-  find(tree, node => node.type === 'button' && node.props.role === 'tab' && /Notifications/.test(textOf(node))).props.onClick();
-  await new Promise(resolve => setImmediate(resolve));
-  tree = h.render();
-  assert.deepEqual(seen, ['seen']);
-  assert.match(textOf(tree), /Confirm schedule/);
-  assert.match(textOf(tree), /Allow once/);
-  assert.match(textOf(tree), /Disk check completed/);
-  assert.match(textOf(tree), /Notifications · 2/);
-  assert.match(find(tree, node => node.type === 'article' && /Disk check completed/.test(textOf(node))).props.className, /is-seen/);
-});
-
-test('an approval with a repeat plan lists how often it runs and when it stops', () => {
-  const task = { ...personalTask('needsYou'), operation: { ...operation, plan: { everyMs: 600000, maxRuns: 4, until: { outputContains: 'OK' } } } };
-  const { lane } = personalLane([task], [pm('pl-1', 'system', 'approval', 2, 'Approval needed', 'pt-1')]);
-  const tree = openFirstTaskLink(harness({ workspaces: projects, monitors: [], personal: lane }));
-  assert.match(textOf(tree), /every 10 min, up to 4 runs/);
-  assert.match(textOf(tree), /output contains “OK”/);
 });
 
 test('the menu opens the Memory panel over the transcript', () => {
@@ -624,7 +606,7 @@ test('the menu opens the Memory panel over the transcript', () => {
   assert.equal(panel.props.lane, lane);
 });
 
-test('a finished action returns one conversational result at completion and keeps its original history in Tasks', () => {
+test('a finished action returns one conversational result at completion without action history', () => {
   const messages = [pm('pm-1', 'human', 'chat', 1, 'Disk?'), pm('pm-2', 'system', 'approval', 2, 'Approval needed', 'pt-1'), pm('pm-3', 'system', 'update', 3, 'Approved.', 'pt-1'), pm('pm-4', 'human', 'chat', 4, 'Thanks'), pm('pm-5', 'assistant', 'result', 5, '`df -h /` exited with 0.\n```\n55G free\n```', 'pt-1')];
   const task = {...personalTask('done', 'approved'), receipts:[{opId:'op',phase:'verified',exitCode:0,outputExcerpt:'55G free',rerunAfterRestart:false,startedAt:3,finishedAt:5}]};
   const h = harness({ workspaces: projects, monitors: [], personal: personalLane([task], messages).lane });
@@ -637,61 +619,7 @@ test('a finished action returns one conversational result at completion and keep
   assert.match(text, /Thanks/);
   assert.match(text, /55G free/);
   assert.doesNotMatch(text, /Approved\.|exited with|Open details|Allowed once/);
-  const detail = openFirstTaskLink(h);
-  const cards = collectAll(detail, node => node.type === 'article' && /apex-agent-task-card/.test(node.props.className ?? ''));
-  assert.equal(cards.length, 1);
-  assert.equal(collectAll(detail, node => node.type === 'span' && /apex-agent-task-chip/.test(node.props.className ?? '')).length, 1);
-  assert.match(textOf(find(cards[0], node => node.type === 'h3')), /Report free disk space/);
-  assert.match(textOf(find(cards[0], node => node.type === 'div' && /apex-agent-task-history/.test(node.props.className ?? ''))), /Approved\.[\s\S]*55G free/);
-});
-
-test('a personal task renders as one short link in chat; clicking it switches to Tasks with that task open', () => {
-  const messages = [pm('pm-2', 'system', 'approval', 2, 'Approval needed', 'pt-1')];
-  const h = harness({ workspaces: projects, monitors: [], personal: personalLane([personalTask('needsYou')], messages).lane });
-  const chat = h.render();
-  const link = find(chat, node => node.props?.className === 'apex-agent-task-link');
-  assert.equal(link.type, 'button');
-  assert.equal(link.props.role, undefined);
-  assert.equal(find(chat, node => node.type === 'article' && /apex-agent-task-card/.test(node.props.className ?? '')), null);
-  link.props.onClick();
-  const tasks = h.render();
-  assert.equal(find(tasks, node => node.type === 'button' && node.props['aria-selected'] === true && /Tasks/.test(textOf(node)))?.type, 'button');
-  assert.match(textOf(find(tasks, node => node.type === 'button' && node.props.className === 'apex-agent-back')), /Tasks/);
-  assert.match(textOf(find(tasks, node => node.type === 'article')), /Report free disk space/);
-});
-
-test('Tasks groups rows into Waiting for you, Active and Finished; the hidden composer keeps its draft', () => {
-  const messages = [pm('pm-1', 'human', 'chat', 1, 'Disk?')];
-  const tasks = [personalTask('needsYou'), { ...personalTask('running', 'approved'), id: 'pt-2', goal: 'Watch the queue' }, { ...personalTask('done', 'approved'), id: 'pt-3', goal: 'Check uptime' }];
-  const h = harness({ workspaces: projects, monitors: [], personal: personalLane(tasks, messages).lane });
-  let tree = h.render();
-  find(tree, node => node.type === 'textarea').props.onChange({ target: { value: 'Keep this draft' } });
-  tree = h.render();
-  assert.match(textOf(tree), /To Assistant · apex-terminal/);
-  find(tree, node => node.type === 'button' && node.props['aria-selected'] === false && /Tasks/.test(textOf(node))).props.onClick();
-  tree = h.render();
-  const headings = collectAll(tree, node => node.type === 'h2').map(textOf);
-  assert.deepEqual(headings, ['Waiting for you', 'Active', 'Finished']);
-  assert.equal(find(tree, node => node.type === 'form')?.props.hidden, true, 'no composer shown in Tasks');
-  assert.equal(find(tree, node => node.type === 'textarea').props.value, 'Keep this draft', 'the hidden composer retains its draft');
-  assert.match(textOf(tree), /Tasks · 1/);
-  find(tree, node => node.type === 'button' && node.props.role === 'tab' && /^Chat/.test(textOf(node))).props.onClick();
-  tree = h.render();
-  assert.equal(find(tree, node => node.type === 'textarea').props.value, 'Keep this draft');
-  assert.match(textOf(tree), /To Assistant · apex-terminal/);
-});
-
-test('Tasks home lists personal rows with place, worker and result; an empty filter says so', () => {
-  const h = harness({ workspaces: projects, monitors: [], personal: personalLane([{ ...personalTask('done', 'approved'), kind: 'helper' }], [pm('pm-1', 'assistant', 'result', 2, 'Found it.', 'pt-1')]).lane });
-  h.render();
-  const tabs = () => find(h.render(), node => node.type === 'button' && node.props.role === 'tab' && /Tasks/.test(textOf(node)));
-  tabs().props.onClick();
-  const row = find(h.render(), node => node.props?.className === 'apex-agent-task-row');
-  assert.match(textOf(row), /Report free disk space/);
-  assert.match(textOf(row), /apex-terminal · Helper/);
-  assert.match(textOf(row), /Found it\./);
-  assert.match(textOf(row), /Result ready/);
-  assert.doesNotMatch(textOf(h.render()), /No tasks yet/);
+  assertConversationOnly(chat);
 });
 
 test('a project task component reports rows by store; the same id on two hosts gives two rows', () => {
@@ -728,8 +656,10 @@ test('project approvals appear in Notifications and open their exact row in Task
 });
 
 test('the place filter only changes the list, never the composer destination', () => {
-  const messages = [pm('pm-1', 'human', 'chat', 1, 'Disk?')];
-  const h = harness({ workspaces: projects, monitors: [], personal: personalLane([personalTask('needsYou')], messages).lane });
+  const h=harness({workspaces:projects,monitors:[monitor('mobile',[message('hi','assistant',1)])]});
+  const row={key:'project:mac:mobile:x',source:'project',hostId:'mac',workspaceId:'mobile',id:'x',title:'Example',place:'apex-terminal',worker:'Null',status:'running',statusLabel:'Running',group:'active',result:'',updatedAt:5};
+  find(h.render(),n=>n.type===TaskViewContext.Provider).props.value.report('project:mac:mobile',[row]);
+  const before=find(h.render(),n=>n.type==='textarea').props.placeholder;
   let tree = h.render();
   find(tree, node => node.type === 'button' && node.props.role === 'tab' && /Tasks/.test(textOf(node))).props.onClick();
   tree = h.render();
@@ -738,21 +668,22 @@ test('the place filter only changes the list, never the composer destination', (
   assert.equal(collectAll(tree, node => node.props?.className === 'apex-agent-task-row').length, 1);
   find(tree, node => node.type === 'button' && node.props.role === 'tab' && /^Chat/.test(textOf(node))).props.onClick();
   tree = h.render();
-  assert.match(textOf(tree), /To Assistant · apex-terminal/);
+  assert.equal(find(tree,n=>n.type==='textarea').props.placeholder,before);
 });
 
 test('the place filter shows an honest empty state for a place with no tasks', () => {
-  const h = harness({ workspaces: projects, monitors: [], personal: personalLane([], [pm('pm-1', 'assistant', 'chat', 1, 'Hi')]).lane });
+  const h=harness({workspaces:projects,monitors:[]});
   let tree = h.render();
   find(tree, node => node.type === 'button' && node.props.role === 'tab' && /Tasks/.test(textOf(node))).props.onClick();
-  assert.match(textOf(h.render()), /No tasks yet\. Ask Assistant/);
+  assert.match(textOf(h.render()), /No tasks yet/);
 });
 
 test('Escape closes a detail to the list, then the list to the conversation, and stops there', () => {
-  const messages = [pm('pm-2', 'system', 'approval', 2, 'Approval needed', 'pt-1')];
-  const h = harness({ workspaces: projects, monitors: [], personal: personalLane([personalTask('needsYou')], messages).lane });
+  const h = harness({ workspaces: projects, monitors: [monitor('mobile',[message('hi','assistant',1)])] });
+  const provider=find(h.render(),n=>n.type===TaskViewContext.Provider).props.value;
+  provider.report('project:mac:mobile',[{key:'project:mac:mobile:x',source:'project',hostId:'mac',workspaceId:'mobile',id:'x',title:'Example',place:'apex-terminal',worker:'Null',status:'running',statusLabel:'Running',group:'active',result:'',updatedAt:5}]);
   const escape = (tree) => { const event = { key: 'Escape', stopped: false, stopPropagation() { this.stopped = true; } }; find(tree, node => node.props?.role === 'region').props.onKeyDown(event); return event; };
-  openFirstTaskLink(h);
+  provider.openTask('project:mac:mobile:x');
   let event = escape(h.render());
   assert.equal(event.stopped, true);
   let tree = h.render();
@@ -1022,21 +953,17 @@ test('embedded chat ignores a stored tasks view and keeps its composer', () => {
  assert.equal(find(tree,n=>n.props?.className==='assistant-chat-back'),null);
 });
 
-test('embedded chat renders tasks as plain messages with at most two action buttons and a details disclosure', async () => {
- const messages=[pm('pm-1','human','chat',1,'Disk?'),pm('pm-2','system','approval',2,'Approval needed: Run `df -h /`?','pt-1')];
- const {lane,calls}=personalLane([personalTask('needsYou')],messages);const key='task-detail-owner';
- const h=harness({embedded:true,personal:lane,draftKey:key,personalLaneId:key,workspaces:[],monitors:[]});
- const tree=h.render();
- assert.equal(find(tree,n=>n.props?.className==='apex-agent-task-link'),null,'no boxed task link or pill');
- assert.equal(find(tree,n=>/apex-agent-task-card/.test(n.props?.className??'')),null,'no bulky task card');
- const buttons=collectAll(tree,n=>n.type==='button'&&(textOf(n)==='Allow once'||textOf(n)==='Decline'));
- assert.equal(buttons.length,2,'at most two decision buttons');
- const details=find(tree,n=>n.type==='details'&&n.props?.className==='dot-details');
- assert.ok(details,'details disclosure is present');
- assert.match(textOf(details),/df -h \//);
- buttons[0].props.onClick();
- await new Promise(resolve=>setImmediate(resolve));
- assert.equal(calls.filter(c=>c[0]==='decide').length,1,'decide was called');
+test('a rebound question replaces only a matching literal assistant message, and newer unrelated replies suppress old prompts', () => {
+  const messages = [pm('m1','human','chat',1,'Disk?'),pm('m2','system','approval',2,'internal','pt-1'),pm('m3','human','chat',3,'What needs approval?'),pm('m4','assistant','chat',4,'May I read **this**?')];
+  const {lane}=personalLane([personalTask('needsYou')],messages,{canAnswerWork:true});
+  const render=()=>harness({embedded:true,personal:lane,workspaces:[],monitors:[]}).render();
+  assert.equal((textOf(render()).match(/What needs approval/g)??[]).length,1);
+  lane.workQuestion={text:messages[3].text,messageId:'m4',replaces:[]};
+  const tree=render();
+  assert.equal(collectAll(tree,n=>n.type==='p'&&textOf(n)===messages[3].text).length,1);
+  assert.equal(find(tree,n=>n.type===MarkdownStub&&n.props.text===messages[3].text),null);
+  assert.doesNotMatch(textOf(tree),/internal|df -h/);
+  assertConversationOnly(tree);
 });
 
 test('answered decisions hide approval controls and do not invent a user receipt bubble in embedded chat', () => {
@@ -1057,16 +984,15 @@ test('a new teammate opens on the rain empty state with its name', () => {
  const first=find(tree,n=>n.props?.className==='assistant-first-run');assert.ok(first);
  assert.equal(find(first,n=>n.type===LandingTextureStub).props.settings,rain);
  assert.match(textOf(first),/New teammate/);assert.match(textOf(first),/Fidelity QA is ready\./);
- assert.match(textOf(first),/Tell it what to own\. It plans the work, runs your agents in its projects, and brings results back here\./);
- assert.equal(find(tree,n=>n.type==='textarea').props.placeholder,'Give Fidelity QA its first brief');
+ assert.match(textOf(first),/What would you like to talk about/);
+ assert.equal(find(tree,n=>n.type==='textarea').props.placeholder,'Message Fidelity QA…');
 });
-test('a suggestion fills the composer and never sends', () => {
+test('the first conversation starts with a blank composer and no suggested actions', () => {
  const {lane,calls}=personalLane([],[]);const key='first-run-suggest';
  const h=harness({embedded:true,personal:lane,draftKey:key,personalLaneId:key,workspaces:[],monitors:[],landingTexture:rain});
  const suggestions=collectAll(h.render(),n=>n.type==='button'&&n.props?.className==='assistant-first-run-suggestion');
- assert.deepEqual(suggestions.map(textOf),['Review this project and tell me what to fix first.','Run the tests every morning and tell me what broke.','Check each new branch before I merge it.']);
- suggestions[1].props.onClick();const tree=h.render();
- assert.equal(find(tree,n=>n.type==='textarea').props.value,'Run the tests every morning and tell me what broke.');
+ assert.deepEqual(suggestions,[]);
+ assert.equal(find(h.render(),n=>n.type==='textarea').props.value,'');
  assert.equal(calls.length,0);assert.equal(h.replies.length,0);
 });
 test('the first message replaces the empty state', () => {
@@ -1078,12 +1004,12 @@ test('LandingTexture listens on the new-teammate surface', () => {
  assert.match(fs.readFileSync(new URL('../src/landing/LandingTexture.tsx', import.meta.url),'utf8'),/\.assistant-first-run/);
 });
 
-test('Work can open a personal task in embedded chat, once', () => {
+test('a stale task deep link is consumed once without opening details', () => {
  const messages=[pm('pm-1','human','chat',1,'Disk?'),pm('pm-2','system','approval',2,'Approval needed: Run `df -h /`?','pt-1')];
  const {lane}=personalLane([personalTask('needsYou')],messages);const key='focus-owner';const handled=[];
  const h=harness({embedded:true,personal:lane,draftKey:key,personalLaneId:key,workspaces:[],monitors:[],focusTask:{key:personalTaskKey('vps','pt-1',undefined),nonce:1},onFocusHandled:()=>handled.push(1)},{effects:true});
  h.render();h.flushEffects();const tree=h.render();
- assert.ok(find(tree,n=>n.props?.className==='apex-agent-back'),'task details are open');
+ assertConversationOnly(tree);
  assert.equal(find(tree,n=>n.props?.className==='assistant-chat-back'),null,'no duplicate back control');
  assert.equal(handled.length,1);h.flushEffects();h.render();h.flushEffects();assert.equal(handled.length,1);
 });
@@ -1297,19 +1223,20 @@ test('Alfred composer mic dictates into the draft without shifting controls, com
     composer = row();
     assert.equal(find(composer, node => node.type === 'textarea').props.value, 'Check PR 121 now', 'late speech after manual edit cannot overwrite user text');
 
-    // Dictation errors render inline in .ph-dictate-error (not .apex-agent-error above the transcript) and can be dismissed.
+    // Dictation failures remain dismissible above the conversation, outside the composer.
     dictateBtn().props.onClick();
     await flush();
     rejectListen(new Error('Microphone permission is off.'));
     await flush();
     composer = row();
     assert.equal(find(lastTree, node => node.props?.className === 'apex-agent-error'), null, 'dictation errors do not inject .apex-agent-error under the Dot header');
-    const inlineError = find(composer, node => node.props?.className?.includes('ph-dictate-error'));
+    assert.equal(find(composer, node => node.props?.className?.includes('ph-dictate-error')), null);
+    const inlineError = find(lastTree, node => node.props?.className?.includes('ph-dictate-error'));
     assert.ok(inlineError);
     assert.match(textOf(inlineError), /Microphone permission is off\./);
     find(inlineError, node => node.props?.className === 'ph-dictate-error-dismiss').props.onClick();
     composer = row();
-    assert.equal(find(composer, node => node.props?.className?.includes('ph-dictate-error')), null);
+    assert.equal(find(lastTree, node => node.props?.className?.includes('ph-dictate-error')), null);
 
     // Sending while dictating sends the draft and prevents late speech from refilling the box.
     dictateBtn().props.onClick();
@@ -1460,16 +1387,34 @@ test('attachment ownership takes priority over a different mentioned project dur
 });
 
 
-test('real conversation handoff Stop and Retry use captured host task revisions', async () => {
+test('desktop and phone show a delegated decision only for the active assistant and a verified worker', () => {
+  const { lane } = personalLane([], [], { handoffControl: async () => {} });
+  const task = { id: 'task', owner: { hostId: 'mac', workspaceId: 'mobile' }, executionThreadId: 'room',
+    lineage: { assistant: { hostId: 'vps', assistantId: 'asst-1' } } };
+  const backend = {};
+  for (const mode of [{ embedded: true }, { phone: true, phoneTab: true }]) {
+    const h = harness({ ...mode, workspaces: projects, monitors: [], personal: lane, delegatedTasks: [task],
+      decisionBackendForTask: job => job === task ? backend : null });
+    const decision = () => find(h.render(), node => node.type === 'worker-decision');
+    const card = decision();
+    assert.equal(card.props.backend, backend);
+    assert.equal(card.props.task, task);
+    assert.equal(!!card.props.phone, !!mode.phone);
+    h.props.decisionBackendForTask = () => null;
+    assert.equal(decision(), null);
+    h.props.decisionBackendForTask = () => backend;
+    h.props.personal = { ...lane, offline: true };
+    assert.equal(decision(), null);
+    h.props.personal = { ...lane, assistant: { ...lane.assistant, id: 'other' } };
+    assert.equal(decision(), null);
+  }
+});
+
+test('delegated work never inserts separate Stop or Retry controls in personal chat', () => {
  const {lane}=personalLane();const controls=[];lane.handoffControl=async input=>{controls.push(input);return {taskId:input.taskId,outcome:'stopped'}};
  const task={id:'delegated-1',workspaceId:'mobile',owner:{hostId:'vps',workspaceId:'mobile'},lineage:{assistant:{hostId:'vps',assistantId:'asst-1'}},revision:8,status:'running',workers:['worker'],attempts:[],resultData:{},conversationProgress:{taskId:'delegated-1',runId:'run-1',participantId:'worker',latestActivity:'Ran harmless check'}};
  const h=harness({workspaces:projects,monitors:[],personal:lane,embedded:true,delegatedTasks:[task]});
- const pill=find(h.render(),node=>node.type===HandoffPillStub);assert.ok(pill);
- assert.equal(pill.props.progress,task.conversationProgress);
- pill.props.onStop(task.id,task.revision);await new Promise(resolve=>setImmediate(resolve));
- assert.deepEqual(controls,[{taskId:'delegated-1',expectedTaskRevision:8,action:'stop'}]);
- pill.props.onRetry(task.id,task.revision);await new Promise(resolve=>setImmediate(resolve));
- assert.deepEqual(controls[1],{taskId:'delegated-1',expectedTaskRevision:8,action:'retry'});
+ assertConversationOnly(h.render()); assert.deepEqual(controls,[]);
 });
 
 test('older personal hosts keep existing conversation without unsupported handoff pills', () => {
@@ -1477,13 +1422,12 @@ test('older personal hosts keep existing conversation without unsupported handof
  assert.equal(find(h.render(),node=>node.type===HandoffPillStub),null);
 });
 
-test('real conversation passes lane and project disconnection into its handoff pill',()=>{
+test('offline assistants and disconnected projects also stay conversational',()=>{
  const {lane}=personalLane([],[],{handoffControl:async()=>{throw new Error('offline command must not run')}});
  const task={id:'offline-task',workspaceId:'mobile',owner:{hostId:'vps',workspaceId:'mobile'},lineage:{assistant:{hostId:'vps',assistantId:'asst-1'}},revision:8,status:'running',workers:['worker'],attempts:[],resultData:{}};
  for(const props of [{personal:{...lane,offline:true}},{personal:lane,offlineWorkspaceIds:['mobile']}]){
    const h=harness({workspaces:projects,monitors:[],embedded:true,delegatedTasks:[task],...props});
-   const pill=find(h.render(),n=>n.type===HandoffPillStub);
-   assert.ok(pill);assert.equal(pill.props.offline,true);
+   assertConversationOnly(h.render());
  }
 });
 
@@ -1654,9 +1598,185 @@ test('handoff start bubble renders markdown bold title instead of literal asteri
     const body = find(tree, n => n.type === 'div' && n.props?.className === expectedBodyClass && find(n, c => c.type === MarkdownStub && c.props?.text === startText));
     assert.ok(body, `expected ${expectedBodyClass} wrapping Markdown`);
     const attached = find(tree, n => n.type === 'div' && n.props?.className === 'assistant-handoff-attached');
-    assert.ok(attached, 'expected attached handoff container');
-    const pill = find(attached, n => n.type === HandoffPillStub);
-    assert.ok(pill, 'expected HandoffPillView');
-    assert.equal(pill.props.sentence, '', 'pill must not repeat raw markdown text');
+    assert.equal(attached,null); assertConversationOnly(tree);
   }
+});
+
+test('outside project replies and saved card text stay literal, without source links or controls', () => {
+  const text='[outside](https://example.invalid/) **external**';
+  for(const mode of chatModes) for(const flag of [{outside:'project'}, {card:{kind:'decision'}}]) {
+    const {lane}=personalLane([],[{...pm('m','assistant','chat',1,text),...flag},{...pm('next','assistant','chat',2,'**Normal**'),stepCount:6}]);
+    const tree=harness({workspaces:[],monitors:[],personal:lane,...mode}).render();
+    assertConversationOnly(tree);
+    assert.equal(find(tree,n=>n.type===MarkdownStub&&n.props.text===text),null);
+    assert.equal(collectAll(tree,n=>n.type==='p'&&textOf(n)===text).length,1);
+    assert.ok(find(tree,n=>n.type===MarkdownStub&&n.props.text==='**Normal**'));
+    assert.doesNotMatch(textOf(tree),/6 steps/);
+  }
+});
+
+test('a mixed read shows one short wait, no action history, controls, or full request echo', () => {
+  const goal='Compare the reports for me.';
+  const parent={id:'parent',kind:'goal',goal,status:'waiting',wait:{kind:'children',taskIds:['mac','quote']},lastUpdate:'1 of 2 steps finished.'};
+  const child={goal,parent:'parent',decision:{status:'approved'},receipts:[]};
+  const mac={...child,id:'mac',kind:'command',status:'waiting',wait:{kind:'machine',hostId:'laptop'},operation:{host:'laptop',tool:'machine.read',argv:['invoice3.txt']}};
+  const quote={...child,id:'quote',kind:'parallelRead',status:'done',receipts:[{phase:'verified',exitCode:0}],operation:{host:'vps',tool:'host.command',argv:['cat','quote.txt']}};
+  const messages=[pm('m1','human','chat',1,goal),pm('m2','system','approval',2,goal,'mac'),pm('m3','system','approval',3,goal,'quote'),pm('m4','system','progress',4,'1 of 2 steps finished.','parent')];
+  const {lane}=personalLane([parent,mac,quote],messages,{taskControls:true});
+  lane.assistant.machines=[{hostId:'laptop',name:'Mac',service:{availability:'stopped'}}];
+  for(const mode of chatModes){
+    const tree=harness({workspaces:[],monitors:[],personal:lane,...mode}).render();
+    assertConversationOnly(tree);
+    assert.equal((textOf(tree).match(/Compare the reports for me/g)??[]).length,1);
+    assert.equal((textOf(tree).match(/I’ve read “quote.txt”. I’ll finish when your Mac connects./g)??[]).length,1);
+    assert.doesNotMatch(textOf(tree),/Approved|Stopped|1 of 2|Cancel step|Waiting for your Mac/);
+  }
+});
+
+test('an unavailable personal conversation never asks for a project to watch', () => {
+  for(const mode of chatModes) {
+    const tree=harness({workspaces:[],monitors:[],personal:{name:'Alfred',hostName:'Mac',offline:true},...mode}).render();
+    assert.doesNotMatch(textOf(tree),/Pick a project|watch from/);
+  }
+});
+
+test('an answer belongs to the turn visible when typing began, not a later question',async()=>{
+ for(const [index,mode] of chatModes.entries()) {
+   const {lane,calls}=personalLane([],[pm('a','system','approval',1,'internal')],{
+     canAnswerWork:true,workQuestion:{messageId:'a',text:'May I read invoice.txt?',replaces:[]},
+   });
+   lane.assistant.counters={event:1,message:1};
+   const h=harness({workspaces:[],monitors:[],personal:lane,draftKey:mode.phone?undefined:'fresh-'+index,...mode},{effects:true});
+   const edit=value=>chatInput(h.render()).props.onChange({target:{value}});
+   const send=async()=>{find(h.render(),n=>n.type==='form').props.onSubmit({preventDefault(){}});await new Promise(resolve=>setImmediate(resolve))};
+   edit('Y');
+   lane.assistant={...lane.assistant,messages:[pm('b','system','approval',2,'internal')],counters:{event:2,message:2}};
+   lane.workQuestion={messageId:'b',text:'May I delete invoice.txt?',replaces:[]};
+   edit('Yes');await send();
+   assert.match(textOf(h.render()),/clear and retype/);
+   assert.equal(chatInput(h.render()).props.value,'Yes');
+   assert.deepEqual(calls,[]);
+   edit('');edit('Yes');
+   lane.assistant.counters.message++;
+   await send();
+   assert.deepEqual(calls,[]);
+   edit('');edit('Please check this later.');
+   lane.assistant.counters.event++;
+   await send();
+   assert.deepEqual(calls,[['send','Please check this later.']]);
+   edit('Yes');
+   lane.assistant.messages[0].reactions=['ok'];
+   await send();
+   assert.deepEqual(calls.at(-1),['send','Yes']);
+ }
+});
+
+test('restored and failed control drafts need a new edit after a question changes',async()=>{
+ const key='restored-control';
+ const {lane}=personalLane([],[pm('a','system','approval',1,'internal')],{
+   canAnswerWork:true,workQuestion:{messageId:'a',text:'May I read a?',replaces:[]},
+ });
+ let calls=0;
+ lane.send=async()=>{calls++;throw new Error('No acknowledgement')};
+ setAssistantComposerField(key,'text','Yes');
+ const h=harness({embedded:true,workspaces:[],monitors:[],personal:lane,draftKey:key},{effects:true});
+ const edit=value=>chatInput(h.render()).props.onChange({target:{value}});
+ const send=async()=>{find(h.render(),n=>n.type==='form').props.onSubmit({preventDefault(){}});await new Promise(resolve=>setImmediate(resolve))};
+ await send();assert.equal(calls,0);
+ edit('Yes!');await send();assert.equal(calls,0);
+ edit('');edit('Yes');await send();assert.equal(calls,1);
+ assert.equal(chatInput(h.render()).props.value,'Yes');
+ lane.workQuestion.text='May I write b?';await send();
+ assert.equal(calls,1);
+ edit('');edit('Yes');h.props.localExchange={request:'Local',reply:'Private',revision:2};
+ await send();assert.equal(calls,1);
+});
+
+test('a renamed linked project never turns a drafted project command into an ordinary message',async()=>{
+ const {lane,calls}=personalLane([],[pm('a','assistant','chat',1,'Ready')]);
+ lane.assistant.remoteProjects={grants:[{id:'id-1',project:'Quartz',worker:'Jack',computer:'Mac'}],jobs:[]};
+ const h=harness({embedded:true,workspaces:[],monitors:[],personal:lane,draftKey:'project-rename'},{effects:true});
+ chatInput(h.render()).props.onChange({target:{value:'Ask Quartz to review the log'}});
+ lane.assistant.remoteProjects.grants.length=0;
+ find(h.render(),n=>n.type==='form').props.onSubmit({preventDefault(){}});
+ await new Promise(resolve=>setImmediate(resolve));
+ assert.deepEqual(calls,[]);
+ assert.match(textOf(h.render()),/clear and retype/);
+});
+
+test('only exact host-linked requests and answers expose worker actions on both chat surfaces', async () => {
+  for (const mode of [{ embedded: true }, { phone: true, phoneTab: true }]) {
+    const request = { ...pm('ask', 'human', 'chat', 1, 'Study the sample'), eventId: 'event' };
+    const report = { ...pm('result', 'assistant', 'result', 2, 'Ready', 'job'), eventId: 'event', outside: 'report' };
+    const work = { taskId: 'job', sourceEventId: 'event', revision: 4, executionThreadId: 'worker', status: 'running', canStop: true, canRemove: false, deleted: false };
+    const { lane, calls } = personalLane([], [request, report, { ...request, id: 'other', eventId: 'other', at: 3 }], {
+      ref: { hostId: 'vps', assistantId: 'asst-1' },
+      manageChatWork: async (action, current) => { calls.push([action, current]); },
+    });
+    lane.assistant.delegatedWork = [work];
+    const h = harness({workspaces:[], monitors:[], personal:lane, ...mode, onAlfredThread: id => calls.push(['open',id])}, {effects:true});
+    const actions = () => collectAll(h.render(), node => node.type === ApexAgentMessageActionsStub).map(node => node.props.work);
+    const [first, result, other] = actions();
+    assert.equal(other, undefined);
+    assert.equal(first.remove, undefined);
+    result.open();
+    first.stop();
+    await Promise.resolve();
+    assert.deepEqual(calls,[['open','worker'],['stop',work]]);
+    const settled = {...work, status:'done', revision:5, canStop:false, canRemove:true};
+    lane.assistant = {...lane.assistant, delegatedWork:[settled]};
+    const [finished] = actions();
+    assert.equal(finished.stop, undefined);
+    first.stop();
+    result.open();
+    assert.equal(calls.length,2,'callbacks drawn before a new revision are stale');
+    finished.remove();
+    await Promise.resolve();
+    assert.deepEqual(calls.at(-1),['delete',settled]);
+    const removed = {...settled,revision:6,deleted:true,canRemove:false};
+    lane.assistant = {...lane.assistant, delegatedWork:[removed]};
+    const [original,oldResult] = actions();
+    assert.equal(oldResult,undefined);
+    assert.equal(original.open,undefined);
+    original.restore();
+    await Promise.resolve();
+    assert.deepEqual(calls.at(-1),['restore',removed]);
+    h.props.personal = {...lane,offline:true};
+    assert.ok(actions().every(work=>!work));
+    original.restore();
+    assert.equal(calls.length,4);
+  }
+});
+
+test('a message menu cannot infer work from text, conflicting links, screen output, or old identity', () => {
+  const request = {...pm('request','human','chat',1,'Stop this work'),eventId:'event'};
+  const {lane} = personalLane([], [request], {ref:{hostId:'vps',assistantId:'asst-1'}});
+  const link = {taskId:'job',sourceEventId:'event',revision:4,status:'running',executionThreadId:'worker',canStop:true,canRemove:false,deleted:false};
+  const menu = (item=request) => messageWork(item, {current:{personal:lane, onAlfredThread(){}, from:0}});
+  assert.equal(menu(),undefined);
+  lane.assistant.delegatedWork=[link];
+  assert.ok(menu().open);
+  assert.equal(menu().stop,undefined,'read-only view');
+  const report={role:'assistant',kind:'result',outside:'report',id:'outcome',at:3,taskId:'job'};
+  assert.ok(menu(report).open);
+  assert.ok(menu({...report,eventId:'later'}).open);
+  lane.manageChatWork=async()=>{};
+  link.canRemove=true;
+  assert.ok(menu(report).remove);
+  lane.assistant.messages=[report];
+  assert.equal(menu(report).remove,undefined,'no surviving restore point after clearing the source');
+  lane.assistant.messages=[request,{...request,id:'second'}];
+  assert.equal(menu(),undefined);
+  lane.assistant.messages=[request];
+  assert.equal(menu({...request,legacy:{}}),undefined);
+  assert.equal(menu({...request,role:'assistant',outside:'screen',taskId:'job'}),undefined);
+  assert.equal(menu({...request,role:'assistant',taskId:'other'}),undefined);
+  lane.assistant.delegatedWork=[link,{...link,taskId:'second'}];
+  assert.equal(menu(),undefined);
+  lane.assistant.delegatedWork=[link];
+  lane.assistant.archivedAt=1;
+  assert.equal(menu(),undefined);
+  delete lane.assistant.archivedAt;
+  lane.ref.hostId='other';
+  assert.equal(menu(),undefined);
 });

@@ -1,6 +1,7 @@
 //! Unified Computer Use authority belongs to a live host turn, never a server name.
 #[cfg(windows)]
 mod windows;
+pub mod textedit;
 #[cfg(unix)]
 use crate::personal_worker::browser::work as browser;
 use crate::Host;

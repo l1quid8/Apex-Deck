@@ -243,6 +243,28 @@ impl Fixture {
         self.host.proposal_human(&self.get(), &event, text).unwrap()
     }
 
+    fn text(&self) -> String {
+        self.get().messages.last().unwrap().text.clone()
+    }
+
+    /// Something that arrives by itself between an offer and the reply.
+    fn note(&self, role: &str, kind: &str) {
+        self.host
+            .change_assistant("a", |a| {
+                a.post(role, kind, "Opussy finished.".into(), None, None, now());
+                Ok(())
+            })
+            .unwrap();
+    }
+
+    fn offers(&self) -> Vec<Option<bool>> {
+        let card = |m: crate::personal::PersonalMessage| match m.card {
+            Some(Card::Proposal { proposal }) => Some(proposal.accepted),
+            _ => None,
+        };
+        self.get().messages.into_iter().filter_map(card).collect()
+    }
+
     fn last(&self) -> (String, Proposal) {
         let message = self.get().messages.last().unwrap().clone();
         let Some(Card::Proposal { proposal }) = message.card else { panic!("no card on {}", message.text) };
@@ -259,12 +281,12 @@ async fn a_setting_sentence_posts_one_card_and_settles_without_a_model() {
     assert_eq!(a.events[0].state, EventState::Done);
     let message = &a.messages[1];
     assert_eq!((message.role.as_str(), message.kind.as_str()), ("assistant", "chat"));
-    assert_eq!(message.text, "I can lock that in. Deck will ask you before I delete anything, in every thread, even with Full access.");
+    assert_eq!(message.text, "I can lock that in. Deck will ask you before I delete anything, in every thread, even with Full access. Say “yes” to save it.");
     let (_, proposal) = f.last();
     assert_eq!(proposal, Proposal { change: rule(Ask::Delete), words: "Never delete anything without asking me.".into(), accepted: None });
-    assert_eq!(a.policy, None, "nothing changes before the button");
+    assert_eq!(a.policy, None, "an offer saves nothing by itself");
     assert!(f.say("two", "never email Sam without asking me"));
-    assert_eq!(f.get().messages.last().unwrap().text, "I can keep that in mind, but it won't be a lock.");
+    assert_eq!(f.get().messages.last().unwrap().text, "I can keep that in mind, but it won't be a lock. Say “yes” to save it.");
     assert!(!f.say("three", "you don't always have to ask before deleting"));
     assert_eq!(f.get().events[2].state, EventState::Processing);
 }
@@ -330,4 +352,126 @@ async fn an_existing_rule_is_accepted_without_trouble() {
     f.host.personal_proposal_decide("a", &id, true).unwrap();
     assert_eq!(f.last().1.accepted, Some(true));
     assert_eq!(f.get().policy.unwrap().always_ask, vec![Ask::Delete]);
+}
+
+#[tokio::test]
+async fn a_typed_yes_saves_the_offer_just_before_it() {
+    let f = Fixture::new("yes");
+    assert!(f.say("rule", "always ask me before running commands"));
+    assert_eq!(f.get().policy, None);
+    assert!(f.say("rule-yes", "Yes."), "the Host answers this, not the model");
+    assert_eq!(f.text(), "Locked in. Deck will ask you before I run commands, in every thread, even with Full access.");
+    let a = f.get();
+    assert!(a.policy.unwrap().always_ask.contains(&Ask::Commands));
+    assert_eq!(a.events.last().unwrap().state, EventState::Done);
+    assert_eq!(a.messages.len(), 4, "one offer and one confirmation");
+
+    assert!(f.say("preference", "never email Sam without asking me"));
+    assert!(f.say("preference-yes", "save it"));
+    assert_eq!(f.text(), "Saved as a preference. It isn't a lock, so I could miss one.");
+    assert_eq!(f.get().policy.unwrap().preferences[0].text, "never email Sam without asking me");
+
+    assert!(f.say("attention", "keep me posted"));
+    assert!(f.say("attention-yes", "sounds good!"));
+    assert_eq!(f.text(), "Done. I'll keep you posted as work starts and finishes.");
+    let policy = f.get().policy.unwrap();
+    assert_eq!(policy.attention, Attention::Posted);
+    assert!(policy.always_ask.contains(&Ask::Commands), "earlier answers are kept");
+    assert_eq!(f.offers(), vec![Some(true); 3]);
+}
+
+#[tokio::test]
+async fn a_typed_no_saves_nothing_and_a_stop_is_never_swallowed() {
+    let f = Fixture::new("no");
+    assert!(f.say("rule", "always ask me before running commands"));
+    assert!(f.say("rule-no", "No thanks."));
+    assert_eq!(f.text(), "Okay, I left it as it was.");
+    assert_eq!((f.get().policy, f.offers()), (None, vec![Some(false)]));
+    assert!(!f.say("late", "yes"), "it was already answered");
+
+    // These may be about work that is running, so they go where they always did.
+    for (key, text) in [("stop", "stop"), ("cancel", "cancel that")] {
+        assert!(f.say(&format!("{key}-offer"), "keep me posted"));
+        assert!(!f.say(key, text), "{text}");
+        assert_eq!(f.offers().last(), Some(&None), "{text}");
+    }
+    assert_eq!(f.get().policy, None);
+}
+
+#[tokio::test]
+async fn yes_only_answers_an_offer_nothing_else_came_after() {
+    let offer = "always ask me before running commands";
+    let f = Fixture::new("update-between");
+    assert!(f.say("offer", offer));
+    f.note("system", "update");
+    assert!(f.say("yes", "yes"), "a note is not a question");
+    assert_eq!(f.offers(), vec![Some(true)]);
+
+    for (name, role, kind) in [("approval-between", "system", "approval"), ("reply-between", "assistant", "chat")] {
+        let f = Fixture::new(name);
+        assert!(f.say("offer", offer));
+        f.note(role, kind);
+        assert!(!f.say("yes", "yes"), "{name}: this could be about the newer message");
+        assert_eq!((f.get().policy, f.offers()), (None, vec![None]), "{name}");
+    }
+
+    let f = Fixture::new("moved-on");
+    assert!(f.say("offer", offer));
+    assert!(!f.say("other", "what is Opussy doing?"));
+    assert!(!f.say("yes", "yes"));
+    assert_eq!((f.get().policy, f.offers()), (None, vec![None]));
+
+    let f = Fixture::new("new-conversation");
+    assert!(f.say("offer", offer));
+    f.host
+        .change_assistant("a", |a| {
+            a.conversation_from = now() + 60_000;
+            Ok(())
+        })
+        .unwrap();
+    assert!(!f.say("yes", "yes"));
+    assert_eq!((f.get().policy, f.offers()), (None, vec![None]));
+}
+
+#[tokio::test]
+async fn an_ignored_offer_stops_holding_up_other_answers() {
+    let waits = |f: &Fixture| crate::personal::controls::competing_non_handoff(&f.get());
+    let f = Fixture::new("ignored");
+    assert!(!waits(&f));
+    assert!(f.say("offer", "keep me posted"));
+    assert!(waits(&f), "a yes now is about the offer");
+    f.note("system", "approval");
+    assert!(waits(&f), "nothing has been said since, so a yes could mean either");
+    f.event("other", "How about we get Methos to check the avatar?");
+    assert!(!waits(&f), "the conversation moved on");
+    f.note("assistant", "chat");
+    assert!(!waits(&f), "and it stays that way");
+    assert_eq!((f.get().policy, f.offers()), (None, vec![None]), "ignoring it saved nothing");
+}
+
+#[tokio::test]
+async fn a_setting_that_is_already_on_asks_for_nothing() {
+    let f = Fixture::new("already");
+    f.host
+        .change_assistant("a", |a| {
+            a.policy = Some(Policy {
+                always_ask: vec![Ask::Delete],
+                attention: Attention::Posted,
+                preferences: vec![Preference { id: "p1".into(), text: "never email Sam without asking me".into(), created_at: 1 }],
+                ..Default::default()
+            });
+            Ok(())
+        })
+        .unwrap();
+    let before = f.get().policy;
+    for (key, text, reply) in [
+        ("rule", "always ask me before deleting", "That's already locked in. Deck asks you before I delete anything, in every thread, even with Full access."),
+        ("preference", "Never email Sam without asking me", "I already have that saved as a preference. It isn't a lock."),
+        ("attention", "keep me posted", "That's how it's set now. I'll keep you posted as work starts and finishes."),
+    ] {
+        assert!(f.say(key, text));
+        assert_eq!(f.text(), reply);
+        assert!(!crate::personal::controls::competing_non_handoff(&f.get()), "{key}: there is nothing to answer");
+    }
+    assert_eq!(f.get().policy, before);
 }

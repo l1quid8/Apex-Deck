@@ -1,14 +1,18 @@
 import AppKit
 import SwiftUI
 
-/// Deterministic 5×5 mirrored pixel identicon matching `src/identicon.ts` bit-for-bit.
+/// Deterministic 10×10 mirrored pixel identicon matching `src/identicon.ts` bit-for-bit.
 enum AgentIdenticon {
     static let colors: [String] = [
         "#2dd4bf", "#f59e0b", "#a78bfa", "#f472b6", "#60a5fa", "#a3e635", "#fb7185", "#22d3ee"
     ]
 
-    static let minLit: Int = 7
-    static let maxLit: Int = 18
+    /// Squares along each side, and the columns drawn from the seed; the rest mirror them.
+    static let grid: Int = 10
+    private static let half: Int = grid / 2
+
+    static let minLit: Int = 28
+    static let maxLit: Int = 72
 
     struct RGBA: Equatable, Sendable {
         let r: Double
@@ -27,29 +31,21 @@ enum AgentIdenticon {
         return h
     }
 
-    /// 25 booleans (5 rows × 5 cols), mirrored left-to-right, matching `src/identicon.ts` exactly.
+    /// 100 booleans (10 rows × 10 cols), mirrored left-to-right, matching `src/identicon.ts` exactly.
     static func cells(seed: String) -> [Bool] {
-        var half = halfFrom(fnv1a32(seed))
+        var left = halfFrom(fnv1a32(seed))
         for attempt in 1..<16 {
-            let lit = half.enumerated().reduce(0) { count, entry in
-                let (index, on) = entry
-                return count + (on ? (index % 3 == 2 ? 1 : 2) : 0)
-            }
+            let lit = left.filter { $0 }.count * 2
             if lit >= minLit && lit <= maxLit {
                 break
             }
-            half = halfFrom(fnv1a32("\(seed)#\(attempt)"))
+            left = halfFrom(fnv1a32("\(seed)#\(attempt)"))
         }
 
-        var grid: [Bool] = []
-        grid.reserveCapacity(25)
-        for row in 0..<5 {
-            for col in 0..<5 {
-                let source = col < 3 ? col : 4 - col
-                grid.append(half[row * 3 + source])
-            }
+        return (0..<grid * grid).map { index in
+            let col = index % grid
+            return left[index / grid * half + (col < half ? col : grid - 1 - col)]
         }
-        return grid
     }
 
     static func legacyColor(for id: String) -> String {
@@ -122,8 +118,18 @@ enum AgentIdenticon {
         }
     }
 
-    private static func halfFrom(_ bits: UInt32) -> [Bool] {
-        (0..<15).map { i in ((bits >> UInt32(i)) & 1) == 1 }
+    /// murmur3's 32-bit finalizer, matching `mix` in `src/identicon.ts`.
+    private static func mix(_ n: UInt32) -> UInt32 {
+        var h = n
+        h = (h ^ (h >> 16)) &* 0x85eb_ca6b
+        h = (h ^ (h >> 13)) &* 0xc2b2_ae35
+        return h ^ (h >> 16)
+    }
+
+    /// The left five columns, row by row: 25 bits for the top five rows, 25 for the bottom.
+    private static func halfFrom(_ hash: UInt32) -> [Bool] {
+        let draws = [mix(hash), mix(hash &+ 0x9e37_79b9)]
+        return (0..<grid * half).map { i in ((draws[i / 25] >> UInt32(i % 25)) & 1) == 1 }
     }
 }
 
@@ -163,16 +169,15 @@ private struct AvatarGridMetrics: Sendable {
         self.outerRadiusPx = outerR
         self.innerRadiusPx = max(0, min((side - 2 * border) * 0.5, outerR - border))
 
-        // 1pt inset padding inside the border, clamped so corner squares stay inside the rounded border.
-        let padPx = max(1, Int((1.0 * scale).rounded()))
-        let minMarginPx = max(Int(border.rounded()) + padPx, Int(ceil(side * 0.11)))
-        let availablePx = max(5, px - 2 * minMarginPx)
-        let gap = availablePx >= 14 ? max(1, Int((side * 0.05).rounded())) : (availablePx >= 9 ? 1 : 0)
-        var cell = max(1, (availablePx - 4 * gap) / 5)
-        if (px - (5 * cell + 4 * gap)) % 2 != 0, cell > 1 {
-            cell -= 1
-        }
-        let gridPx = 5 * cell + 4 * gap
+        // Half a point inside the border, so the 18pt menu bar icon still fits 3px squares.
+        let count = AgentIdenticon.grid
+        let padPx = max(1, Int((0.5 * scale).rounded()))
+        let minMarginPx = max(Int(border.rounded()) + padPx, Int(ceil(side * 0.08)))
+        let availablePx = max(count, px - 2 * minMarginPx)
+        // Squares touch at icon sizes. Larger avatars get a 2px gap: even, so the grid centers on whole pixels.
+        let gap = availablePx >= 3 * count + 2 * (count - 1) ? 2 : 0
+        let cell = max(1, (availablePx - (count - 1) * gap) / count)
+        let gridPx = count * cell + (count - 1) * gap
 
         self.cellPx = cell
         self.gapPx = gap
@@ -264,9 +269,9 @@ enum AgentAvatarRenderer {
             let grid = AgentIdenticon.cells(seed: seed)
             let step = metrics.cellPx + metrics.gapPx
             let cellSide = CGFloat(metrics.cellPx)
-            for row in 0..<5 {
-                for col in 0..<5 {
-                    let isLit = grid[row * 5 + col]
+            for row in 0..<AgentIdenticon.grid {
+                for col in 0..<AgentIdenticon.grid {
+                    let isLit = grid[row * AgentIdenticon.grid + col]
                     let cellRect = CGRect(
                         x: metrics.originPx + CGFloat(col * step),
                         y: metrics.originPx + CGFloat(row * step),
@@ -350,16 +355,17 @@ struct AgentAvatarView: View, Sendable {
                 .fill(backingColor)
 
             VStack(spacing: metrics.gapSize) {
-                ForEach(0..<5, id: \.self) { row in
+                ForEach(0..<AgentIdenticon.grid, id: \.self) { row in
                     HStack(spacing: metrics.gapSize) {
-                        ForEach(0..<5, id: \.self) { col in
+                        ForEach(0..<AgentIdenticon.grid, id: \.self) { col in
                             RoundedRectangle(cornerRadius: metrics.cellCornerRadius)
-                                .fill(grid[row * 5 + col] ? litColor : unlitColor)
+                                .fill(grid[row * AgentIdenticon.grid + col] ? litColor : unlitColor)
                                 .frame(width: metrics.cellSize, height: metrics.cellSize)
                         }
                     }
                 }
             }
+            .frame(width: metrics.pointSize - 2 * metrics.borderWidth, height: metrics.pointSize - 2 * metrics.borderWidth)
             .clipShape(RoundedRectangle(cornerRadius: metrics.innerCornerRadius))
 
             RoundedRectangle(cornerRadius: metrics.cornerRadius)

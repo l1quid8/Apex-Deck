@@ -259,10 +259,10 @@ const scenario = `
             const input = document.querySelector('.apex-agent-all-input').getBoundingClientRect();
             const row = feedback.getBoundingClientRect();
             const dismiss = feedback.querySelector('button').getBoundingClientRect();
-            return getComputedStyle(feedback).position === 'static' && row.top >= input.bottom &&
-              row.bottom <= frame.getBoundingClientRect().bottom && feedback.scrollWidth <= feedback.clientWidth &&
+            return getComputedStyle(feedback).position === 'static' && row.bottom <= input.top &&
+              row.top >= frame.getBoundingClientRect().top && feedback.scrollWidth <= feedback.clientWidth &&
               dismiss.width >= 44 && dismiss.height >= 44;
-          }, width), true, 'feedback stays clear of the input at ' + width);
+          }, width), true, 'feedback stays above the input at ' + width);
         }
         await run(() => document.querySelector('.ph-feedback button').click());
         await wait(() => !document.querySelector('.ph-feedback'));
@@ -381,31 +381,30 @@ const scenario = `
         await restart();
         assert.equal(await asked(), null);
       },
-      async 'a handoff Ask during upload leaves the shared photo for the Alfred draft'() {
+      async 'one conversational composer keeps a follow-up draft separate from a shared photo upload'() {
         await start([{ name: 'photo', files: ['draft.png'], text: 'Inspect this photo' }], { delivery: true, handoff: true });
         await pickRow(0);
-        await wait(() => !!document.querySelector('.assistant-handoff-composer input'));
+        await wait(() => !!document.querySelector('.apex-agent-all-input'));
+        assert.equal(await run(() => !!document.querySelector('.assistant-handoff-composer')), false);
         await run(() => { window.fixture.hold = 'save_attachment'; });
         await send();
         await wait(() => window.fixture.calls.some(c => c.cmd === 'save_attachment'));
-        await run(() => {
-          const input = document.querySelector('.assistant-handoff-composer input');
-          Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set.call(input, 'Explain the question');
-          input.dispatchEvent(new Event('input', { bubbles: true }));
-        });
-        await run(() => document.querySelector('.assistant-handoff-composer button').click());
-        await wait(() => window.fixture.calls.some(c => c.cmd === 'personal_send_checked') &&
-          !Object.keys(localStorage).some(key => key.startsWith('apex.alfred.outbox.')));
-        assert.deepEqual((await sent('personal_send_checked')).map(c => c.text), ['Explain the question']);
+        await type('Explain the question');
+        assert.equal((await box()).text, 'Explain the question');
+        assert.deepEqual(await sent('personal_send_checked'), []);
         assert.deepEqual(await inbox(), ['photo']);
         await run(() => { window.fixture.release(); window.fixture.hold = 'personal_send_checked'; });
-        await wait(() => window.fixture.calls.filter(c => c.cmd === 'personal_send_checked').length === 2);
-        const [, draft] = await sent('personal_send_checked');
+        await wait(() => window.fixture.calls.filter(c => c.cmd === 'personal_send_checked').length === 1);
+        const [draft] = await sent('personal_send_checked');
         assert.ok(draft.text.includes('Inspect this photo') && draft.text.includes('draft.png'));
         assert.deepEqual(await inbox(), ['photo']);
         await run(() => window.fixture.release());
         await wait(() => JSON.parse(localStorage.getItem('fixture.inbox')).length === 0);
         assert.equal(await run(() => window.fixture.native.filter(([method]) => method === 'consume').length), 1);
+        assert.equal((await box()).text, 'Explain the question');
+        await send();
+        await wait(() => window.fixture.calls.filter(c => c.cmd === 'personal_send_checked').length === 2);
+        assert.equal((await sent('personal_send_checked'))[1].text, 'Explain the question');
       },
       async 'an unconfirmed Alfred share stays in the inbox through restart and retries once with the same uploaded file'() {
         await start([{ name: 'photo', files: ['first.png'], text:'Please inspect' }], {delivery:true, holdDelivery:true});
