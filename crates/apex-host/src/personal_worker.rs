@@ -1183,7 +1183,10 @@ impl Host {
                 } else {self.personal_reason(&drafting, &snapshot.id, &profile, request, attachment_roots).await.map(|out| (out, admin::AdminTurn::default()))}?;
                 let raw=if dialogue {None}else{Some(parse_reply(&out.text))};
                 let interpretation=match &raw {
-                    Some(parsed) if !voice_reply && !computing && !turn.acted && !turn.read_outside && !turn.tried_change && !board_words =>
+                    // A catalog lookup may precede a contextual handoff. Only the
+                    // person's messages go into the separate, tool-free check.
+                    Some(parsed) if !voice_reply && !computing && !turn.read_outside && !turn.tried_change && !board_words
+                        && (!turn.acted || routing.as_ref().is_some_and(|c| c.refers_to_task)) =>
                         self.interpret_work_request(tools,&snapshot,&event.id,&profile,&out,parsed,seen.any(),routing.as_ref()).await
                             .unwrap_or_else(|_|interpret::Interpretation::unavailable(parsed)),
                     _=>None,
