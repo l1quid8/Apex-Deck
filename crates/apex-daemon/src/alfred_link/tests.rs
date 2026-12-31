@@ -1,10 +1,10 @@
 use super::*;
 use apex_provenance::{
-    alfred_membership::{
-        challenge::{PendingMatch, Side},
-        roster::{signing_identity, Applied, Computer, Roots, Site},
+    alfred_membership::roster::{
+        enrollment::{Action, Enrollment, Frame as CheckFrame, Installation, Prompt, Store},
+        signing_identity, Applied, Computer, Roots, Site,
     },
-    new_key, sign, Journal,
+    new_key, Journal,
 };
 use iroh::{endpoint::presets, Endpoint, EndpointAddr, RelayMode};
 use serde_json::json;
@@ -14,7 +14,11 @@ const NOW: u64 = 1_800_000_000_000;
 async fn endpoint() -> Endpoint {
     Endpoint::builder(presets::Minimal)
         .relay_mode(RelayMode::Disabled)
-        .alpns(vec![ALPN.to_vec(), crate::remote::ALPN.to_vec()])
+        .alpns(vec![
+            ALPN.to_vec(),
+            enrollment::ALPN.to_vec(),
+            crate::remote::ALPN.to_vec(),
+        ])
         .clear_ip_transports()
         .bind_addr("127.0.0.1:0")
         .unwrap()
@@ -50,7 +54,7 @@ async fn pair(client: &Endpoint, server: &Endpoint, head: Head) -> (Channel, Cha
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn loopback_sync_reconnect_and_off_with_disposable_identities() {
-    let (client, server) = tokio::join!(endpoint(), endpoint());
+    let (client, server, mobile) = tokio::join!(endpoint(), endpoint(), endpoint());
     let phone_key = new_key().unwrap();
     let service = new_key().unwrap();
     let link = new_key().unwrap();
@@ -58,15 +62,130 @@ async fn loopback_sync_reconnect_and_off_with_disposable_identities() {
         alfred: [1; 16],
         home: *server.id().as_bytes(),
         phone: signing_identity(&phone_key),
-        phone_endpoint: [2; 32],
+        phone_endpoint: *mobile.id().as_bytes(),
     };
     let device = Computer {
         service: signing_identity(&service),
         endpoint: *client.id().as_bytes(),
         link: signing_identity(&link),
     };
-    let mut phone_store = Journal::new();
-    let mut computer_store = Journal::new();
+    // Use separate, restartable snapshots. A number comparison now has to
+    // cross an actual direct phone connection before the home can see a join.
+    let mut phone_disk = Vec::new();
+    let mut pc_disk = Vec::new();
+    let mut phone_storage = Store::new(Journal::new(), |j| {
+        phone_disk = serde_json::to_vec(j).unwrap();
+        Ok(())
+    })
+    .unwrap();
+    let mut pc_storage = Store::new(Journal::new(), |j| {
+        pc_disk = serde_json::to_vec(j).unwrap();
+        Ok(())
+    })
+    .unwrap();
+    let (outbound, inbound) = dial(&mobile, &client, enrollment::ALPN).await;
+    let mut p = enrollment::Channel::connect(outbound, device.endpoint)
+        .await
+        .unwrap();
+    let mut mobile_check = Enrollment::connect(
+        Installation {
+            uid: 1,
+            folder: "/phone",
+            roots,
+            site: Site::Phone,
+            signer: &phone_key,
+        },
+        device,
+        p.peer(),
+        p.binding().unwrap(),
+    )
+    .unwrap();
+    p.send(mobile_check.start(&mut phone_storage, NOW).unwrap())
+        .await
+        .unwrap();
+    let mut d = enrollment::Channel::accept(inbound, roots.phone_endpoint)
+        .await
+        .unwrap();
+    let mut pc_check = Enrollment::connect(
+        Installation {
+            uid: 1,
+            folder: "/computer",
+            roots,
+            site: Site::Computer(device),
+            signer: &service,
+        },
+        device,
+        d.peer(),
+        d.binding().unwrap(),
+    )
+    .unwrap();
+
+    // Exchange commitments and reveals before either native decision.
+    for _ in 0..2 {
+        let reply = pc_check
+            .receive(&mut pc_storage, d.receive().await.unwrap(), NOW)
+            .unwrap()
+            .unwrap();
+        d.send(reply).await.unwrap();
+        let reply = mobile_check
+            .receive(&mut phone_storage, p.receive().await.unwrap(), NOW)
+            .unwrap()
+            .unwrap();
+        p.send(reply).await.unwrap();
+    }
+    assert!(pc_check
+        .receive(&mut pc_storage, d.receive().await.unwrap(), NOW)
+        .unwrap()
+        .is_none());
+    let Some(Prompt::ShowNumber { code, attempt_id }) =
+        pc_check.prompt(&mut pc_storage, NOW).unwrap()
+    else {
+        panic!()
+    };
+    let Some(Prompt::Choose {
+        challenges,
+        attempt_id: other,
+    }) = mobile_check.prompt(&mut phone_storage, NOW).unwrap()
+    else {
+        panic!()
+    };
+    assert_eq!(attempt_id, other);
+    assert!(challenges.contains(&code));
+    let selection = mobile_check
+        .decide(
+            &mut phone_storage,
+            attempt_id,
+            Action::Choose(code.clone()),
+            NOW,
+        )
+        .unwrap();
+    p.send(selection).await.unwrap();
+    assert!(pc_check
+        .receive(&mut pc_storage, d.receive().await.unwrap(), NOW)
+        .unwrap()
+        .is_none());
+    assert_eq!(
+        pc_check.prompt(&mut pc_storage, NOW).unwrap(),
+        Some(Prompt::Confirm { attempt_id, code })
+    );
+    d.send(
+        pc_check
+            .decide(&mut pc_storage, attempt_id, Action::Yes, NOW)
+            .unwrap(),
+    )
+    .await
+    .unwrap();
+    let Some(CheckFrame::Update(change)) = mobile_check
+        .receive(&mut phone_storage, p.receive().await.unwrap(), NOW)
+        .unwrap()
+    else {
+        panic!()
+    };
+
+    // Lose the direct reply after both stores saved. Catch up via the home.
+    drop((p, d, phone_storage, pc_storage));
+    let mut phone_store = Journal::open(&phone_disk, &roots.phone).unwrap();
+    let mut computer_store = Journal::open(&pc_disk, &device.service).unwrap();
     let mut home_store = Journal::new();
     let mut phone = phone_store
         .alfred_replica(1, "/phone", roots, Site::Phone)
@@ -77,30 +196,7 @@ async fn loopback_sync_reconnect_and_off_with_disposable_identities() {
     let mut home = home_store
         .alfred_replica(1, "/home", roots, Site::Home)
         .unwrap();
-    let (attempt, pins) = computer.begin(NOW).unwrap();
-    let remote_pins = phone.pins_for(device).unwrap();
-    let left = PendingMatch::begin(Side::Computer, attempt.binding(&pins).unwrap()).unwrap();
-    let right = PendingMatch::begin(Side::Phone, attempt.binding(&remote_pins).unwrap()).unwrap();
-    let prior = right.commitment();
-    let right = right.lock(left.commitment()).unwrap();
-    let left = left.lock(prior).unwrap();
-    let reveal = left.reveal();
-    let code = left.finish(right.reveal()).unwrap();
-    let selected = attempt
-        .selection(&remote_pins, right.finish(reveal).unwrap(), &code.digits())
-        .unwrap();
-    let selection = sign(&phone_key, &selected).unwrap();
-    let confirmation = attempt.confirmation(&pins, &code, &selection, NOW).unwrap();
-    let join = computer
-        .confirm(
-            &code,
-            &selection,
-            &sign(&service, &confirmation).unwrap(),
-            NOW,
-        )
-        .unwrap();
-    let change = phone.accept_join(join, &phone_key, NOW).unwrap();
-    home.apply(change, NOW).unwrap();
+    home.apply(*change, NOW).unwrap();
 
     let (mut c, mut h) = pair(&client, &server, computer.head()).await;
     let update = home.successor(computer.head()).unwrap().unwrap().clone();

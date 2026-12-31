@@ -13,7 +13,7 @@ pub struct Renewal {
 #[serde(deny_unknown_fields)]
 pub struct Receipt {
     head: Head,
-    by: Key,
+    pub(super) by: Key,
     proof: Signed,
 }
 
@@ -58,7 +58,7 @@ impl Replica<'_> {
         }
     }
 
-    fn recipients(&self, head: Head) -> Result<BTreeSet<Key>, String> {
+    pub(super) fn recipients(&self, head: Head) -> Result<BTreeSet<Key>, String> {
         self.at(head)?;
         let index = (head.revision as usize)
             .checked_sub(1)

@@ -836,6 +836,62 @@ mod tests {
     fn start(dir: &Path, key: &Ed25519KeyPair) -> Result<(Store, Journal), String> {
         Store::open(dir, key, read, sync_folder)
     }
+    #[test]
+    fn alfred_enrollment_survives_the_service_log_and_a_lost_confirmation_reply() {
+        use alfred_membership::roster::{
+            enrollment::{Action, Enrollment, Frame, Installation, Prompt, Store as CheckStore},
+            signing_identity, Computer, Roots, Site,
+        };
+        let phone_dir = folder("check-phone");
+        let pc_dir = folder("check-computer");
+        let phone_key = new_key().unwrap();
+        let service = new_key().unwrap();
+        let roots = Roots {
+            alfred: [1; 16], home: [2; 32], phone: signing_identity(&phone_key), phone_endpoint: [3; 32],
+        };
+        let device = Computer { service: signing_identity(&service), endpoint: [4; 32], link: [5; 32] };
+        let phone = Installation { uid: 1, folder: "/phone", roots, site: Site::Phone, signer: &phone_key };
+        let computer = Installation { uid: 1, folder: "/computer", roots, site: Site::Computer(device), signer: &service };
+        let now = 1_800_000_000_000;
+        {
+            let (mut ps, pj) = start(&phone_dir, &phone_key).unwrap();
+            let (mut cs, cj) = start(&pc_dir, &service).unwrap();
+            let mut p = CheckStore::new(pj, |j| ps.commit(j, &phone_key)).unwrap();
+            let mut c = CheckStore::new(cj, |j| cs.commit(j, &service)).unwrap();
+            let mut left = Enrollment::connect(phone, device, device.endpoint, [6; 32]).unwrap();
+            let mut right = Enrollment::connect(computer, device, roots.phone_endpoint, [6; 32]).unwrap();
+            let mut message = left.start(&mut p, now).unwrap();
+            for _ in 0..2 {
+                let reply = right.receive(&mut c, message, now).unwrap().unwrap();
+                message = left.receive(&mut p, reply, now).unwrap().unwrap();
+            }
+            assert!(right.receive(&mut c, message, now).unwrap().is_none());
+            let Some(Prompt::ShowNumber { attempt_id, code }) = right.prompt(&mut c, now).unwrap() else { panic!() };
+            let selection = left.decide(&mut p, attempt_id, Action::Choose(code), now).unwrap();
+            right.receive(&mut c, selection, now).unwrap();
+            // Both decisions were committed but the computer did not transmit its answer.
+            assert!(matches!(right.decide(&mut c, attempt_id, Action::Yes, now), Ok(Frame::Join(_))));
+            assert!(ps.log_len > 0 && cs.log_len > 0);
+        }
+        {
+            let (mut ps, pj) = start(&phone_dir, &phone_key).unwrap();
+            let (mut cs, cj) = start(&pc_dir, &service).unwrap();
+            let mut p = CheckStore::new(pj, |j| ps.commit(j, &phone_key)).unwrap();
+            let mut c = CheckStore::new(cj, |j| cs.commit(j, &service)).unwrap();
+            let mut left = Enrollment::connect(phone, device, device.endpoint, [7; 32]).unwrap();
+            let mut right = Enrollment::connect(computer, device, roots.phone_endpoint, [7; 32]).unwrap();
+            let join = right.recover(&mut c, now).unwrap().unwrap();
+            let update = left.receive(&mut p, join, now).unwrap().unwrap();
+            right.receive(&mut c, update, now).unwrap();
+            c.off(computer.uid, computer.folder).unwrap();
+        }
+        let (_, mut reopened) = start(&pc_dir, &service).unwrap();
+        let r = reopened.alfred_replica(computer.uid, computer.folder, roots, computer.site).unwrap();
+        assert!(r.awaiting_off().is_some());
+        assert_eq!(r.awaiting_off(), r.target(device.service));
+        std::fs::remove_dir_all(phone_dir).unwrap();
+        std::fs::remove_dir_all(pc_dir).unwrap();
+    }
     fn refusal(dir: &Path, key: &Ed25519KeyPair) -> String {
         start(dir, key).err().expect("it started")
     }
