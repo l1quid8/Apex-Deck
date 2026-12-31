@@ -18,7 +18,7 @@ export function createHostLinks({ open, emit }) {
         const link = await open(hostId, {
           onLine: line => publish('daemon:line', line),
           onClose: reason => { publish('daemon:close', reason); state.live = false; state.link = null; },
-        });
+        }, windowId);
         if (!state.live || slot(windowId, hostId) !== state) { link.close(); throw new Error('Connection closed or replaced.'); }
         state.link = link;
         return state.gen;
