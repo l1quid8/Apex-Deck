@@ -1401,6 +1401,20 @@ export function PhoneApp() {
   const { sending, begin: beginSend, isSending } = usePhoneSending(openKey ?? "");
   const activeBox = useRef(openKey);
   activeBox.current = openKey;
+  // Keep the latest failure for its own composer, even when a command already cleared the box.
+  const sendFailures = useRef(new Map<string, string>());
+  function reportSendFailure(key: string, message: string) {
+    const target = movedRef.current[key] ?? key;
+    if (activeBox.current === key || activeBox.current === target) setNotice(message);
+    else sendFailures.current.set(target, message);
+  }
+  useEffect(() => {
+    if (!openKey) return;
+    const failure = sendFailures.current.get(openKey);
+    if (!failure) return;
+    sendFailures.current.delete(openKey);
+    setNotice(failure);
+  }, [openKey, setNotice]);
   const readingBox = (key: string) => movedRef.current[key] ?? key;
   const openPath = openPane?.executionPath ?? openPane?.mount ?? (viewingPending ? pending?.tree : undefined) ?? openWorkspace?.path ?? "";
   const openLink = linkOf(openHostId) ?? hostOf(openWorkspace);
@@ -2205,7 +2219,7 @@ export function PhoneApp() {
       (items) => setQueued((all) => ({ ...all, [queueKey(hostId, paneId)]: { items, paused: [...queue.paused], lost: queue.connectionPaused } })),
       (error, unsent) => {
         const failure = unsent ? unsentDraft(unsent.text, unsent.to, error) : error;
-        if (activeBox.current === threadKey({ id: paneId }, hostId)) setNotice(words(failure));
+        reportSendFailure(threadKey({ id: paneId }, hostId), words(failure));
       },
       () => { const found = host(); return queues.current.get(queueKey(hostId, paneId)) === queue && found !== null && toLink(found.connection.get().status) === "online"; },
       false, // Phone restores the complete draft itself on dispatch failure.
@@ -3122,7 +3136,7 @@ export function PhoneApp() {
         hostId: host.machine.id, daemonId, roomId: sentPane.id, title, at: Date.now(),
       })).catch(() => {});
     } catch (error) {
-      notify(words(error));
+      reportSendFailure(box, words(error));
     } finally {
       lock.release();
       if (!sharesQueued) shareDrafts.release(sentShares);
@@ -3161,7 +3175,7 @@ export function PhoneApp() {
         if (activeBox.current === openKey) showOutcome(outcome);
       }
     } catch (error) {
-      if (activeBox.current === openKey) setNotice(words(error));
+      reportSendFailure(openKey, words(error));
     } finally {
       lock.release();
     }
@@ -3438,7 +3452,7 @@ export function PhoneApp() {
       makeAttachment: async (file) => ({ id: crypto.randomUUID(), name: file.name, type: file.type, bytes: new Uint8Array(await file.arrayBuffer()) }),
       onStart: () => updateReads([...readingRef.current, capturedId]),
       onAdd: (target, added) => setDrafts((all) => { const now = all[target] ?? emptyDraft(); return { ...all, [target]: { ...now, files: [...now.files, ...added] } }; }),
-      onError: (error) => { if (activeBox.current === readingBox(capturedId)) setNotice(words(error)); },
+      onError: (error) => { reportSendFailure(capturedId, words(error)); },
       onFinish: () => {
         const next = [...readingRef.current];
         next.splice(next.indexOf(capturedId), 1);
@@ -3449,6 +3463,7 @@ export function PhoneApp() {
 
   /** A /command typed in a Work thread, other than /goal and /loop. The rules are the Mac's (commandRules.ts); this runs them on the phone. */
   async function runCommand(command: SlashCommand, host: PhoneHost, pane: Pane, notify: (message: string) => void, clearBox: () => void) {
+    const failed = (message: string) => reportSendFailure(threadKey(pane, host.machine.id), message);
     const refused = commandRefusal(command, { talkOnly: false, readOnly: false });
     if (refused) { notify(refused.text); return; }
     const shown = room && room.id === pane.id && room.hostId === host.machine.id ? room : null;
@@ -3474,7 +3489,7 @@ export function PhoneApp() {
             const name = agentLabel(reply.by, shown?.participants ?? []);
             notify(curateNotice({ ...reply, by: name })?.text ?? "Done. Old messages are hidden from the agents.");
           } else notify(undoNotice(await host.backend.roomCurateUndo(pane.id)).text);
-        } catch (error) { notify(failedNotice(typed, error)); }
+        } catch (error) { failed(failedNotice(typed, error)); }
         return;
       }
       case "fork": {
@@ -3507,7 +3522,7 @@ export function PhoneApp() {
           const path = await host.backend.generateImage(pane.id, command.provider, command.prompt);
           await host.backend.roomPostTo(pane.id, withAttachments(imageMessage(label, command.prompt), [path]), []);
           notify("");
-        } catch (error) { notify(`Could not make the picture: ${words(error)}`); }
+        } catch (error) { failed(`Could not make the picture: ${words(error)}`); }
         return;
       }
       case "unknown":

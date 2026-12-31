@@ -53,7 +53,13 @@ test('phone: two threads can send concurrently and each owns its pending button 
     await until(sending, 'Alpha is still waiting');
     assert.equal(await run(box + '.value'), 'First message');
 
+    await back();
+    await open('Bravo');
     await run('host.pending.alpha.fail()');
+    await until(sending);
+    await back();
+    await open('Alpha');
+    await until('document.body.innerText.includes("Message refused")', 'Alpha sees its own failure on return');
     await until(enabled, 'Alpha can retry');
     assert.equal(await run(box + '.value'), 'First message');
     await back();
