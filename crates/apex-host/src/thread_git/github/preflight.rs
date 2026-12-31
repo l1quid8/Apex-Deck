@@ -107,19 +107,27 @@ async fn check_new_pull(lookup: &impl Shell, shell: &impl Shell, w: &Workflow, d
     let root = Path::new(&w.root);
     // Compare committed trees from the merge base, ignoring worktree edits
     // and unrelated changes on main. A missing tracking ref proves nothing.
-    let range = format!("refs/remotes/origin/main...{}", w.head);
-    if shell.run(data, root, "git", &[
-        "diff", "--quiet", "--no-ext-diff", "--no-textconv", "--no-relative", "--ignore-submodules=none", &range, "--",
-    ]).await.is_ok() {
-        return Err("This commit has no changes to propose against main.".into());
+    const MAIN: &str = "refs/remotes/origin/main";
+    let refs = shell.run(data, root, "git", &["for-each-ref", "--format=%(refname)", MAIN]).await?;
+    if refs.lines().any(|name| name == MAIN) {
+        // A non-empty diff must succeed too, so a Git error cannot authorize a push.
+        let range = format!("{MAIN}...{}", w.head);
+        let changes = shell.run(data, root, "git", &[
+            "diff", "--name-status", "--no-renames", "--no-ext-diff", "--no-textconv",
+            "--no-relative", "--ignore-submodules=none", &range, "--",
+        ]).await?;
+        if changes.is_empty() {
+            return Err("This commit has no changes to propose against main.".into());
+        }
     }
 
     // A SHA search can also return PRs that merely mention or contain the
     // commit. Only an exact head in this repository and base counts.
+    const LIMIT: usize = 100;
     let repo = format!("github.com/{}", w.repo);
     let raw = lookup.run(data, root, "gh", &[
         "pr", "list", "--repo", &repo, "--base", "main", "--state", "all", "--search", &w.head,
-        "--json", "number,headRefOid,baseRefName,isCrossRepository",
+        "--limit", &LIMIT.to_string(), "--json", "number,headRefOid,baseRefName,isCrossRepository",
     ]).await?;
     #[derive(Deserialize)]
     #[serde(rename_all = "camelCase")]
@@ -134,6 +142,9 @@ async fn check_new_pull(lookup: &impl Shell, shell: &impl Shell, w: &Workflow, d
         !pr.is_cross_repository && pr.base_ref_name == "main" && pr.head_ref_oid.eq_ignore_ascii_case(&w.head)
     }) {
         return Err(format!("This commit already belongs to PR #{}.", pr.number));
+    }
+    if pulls.len() >= LIMIT {
+        return Err("Too many matching pull requests to rule out a duplicate.".into());
     }
     Ok(())
 }
@@ -266,8 +277,8 @@ mod tests {
     impl Shell for Github {
         async fn run(&self, _data: &Path, _cwd: &Path, program: &str, args: &[&str]) -> Result<String, String> {
             if program == "git" {
-                assert_eq!(&args[..2], ["diff", "--quiet"]);
-                return Err("No tracking ref in this checkout.".into());
+                assert_eq!(args[0], "for-each-ref");
+                return Ok(String::new()); // No local tracking ref.
             }
             assert_eq!(program, "gh");
             self.asked.lock().unwrap().push(args[..2].join(" "));
@@ -430,7 +441,11 @@ mod tests {
     /// A project sandbox on Linux: `gh` there has no login.
     struct NoLogin;
     impl Shell for NoLogin {
-        async fn run(&self, _data: &Path, _cwd: &Path, _program: &str, _args: &[&str]) -> Result<String, String> {
+        async fn run(&self, _data: &Path, _cwd: &Path, program: &str, args: &[&str]) -> Result<String, String> {
+            if program == "git" {
+                assert_eq!(args[0], "for-each-ref");
+                return Ok(String::new());
+            }
             Err("To get started with GitHub CLI, please run: gh auth login".into())
         }
     }

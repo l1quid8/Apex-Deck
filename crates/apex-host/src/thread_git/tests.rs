@@ -111,6 +111,7 @@ impl Shell for PullSearch<'_> {
         if args.contains(&"--search") {
             assert!(args.windows(2).any(|a| a == ["--search", self.head]));
             assert!(args.windows(2).any(|a| a == ["--state", "all"]));
+            assert!(args.windows(2).any(|a| a == ["--limit", "100"]));
             return Ok(self.matches.to_string());
         }
         assert!(args.windows(2).any(|a| a == ["--head", "task"]));
@@ -146,6 +147,8 @@ async fn empty_conflict_resolution_does_not_offer_another_pull_request() {
         .await.unwrap_or_else(Readiness::unknown);
     assert_eq!(crate::reply_suggestions::ship_card("r", 1, &w, &ready), None);
     assert!(ready.blocker.as_deref().is_some_and(|s| s.contains("no changes")), "{ready:?}");
+    // The same refusal must apply when the person taps an older creation card.
+    assert_eq!(ensure_new_pull(f.data.path(), &w).await.unwrap_err(), ready.blocker.unwrap());
 }
 
 #[tokio::test]
@@ -179,6 +182,14 @@ async fn a_receipt_pushed_on_another_branch_cannot_offer_or_adopt_its_pull_reque
     }
     assert!(read(serde_json::json!([])).await.no_pr);
     assert!(!read(serde_json::json!({"error": "lookup failed"})).await.no_pr);
+    pr["headRefOid"] = "b".repeat(40).into();
+    assert!(!read(serde_json::Value::Array(vec![pr; 100])).await.no_pr);
+
+    // The tracking ref exists but no longer has a merge base with the task.
+    let tree = f.git(&["rev-parse", "HEAD^{tree}"]);
+    let other = f.git(&["commit-tree", &tree, "-m", "unrelated history"]);
+    f.git(&["update-ref", "refs/remotes/origin/main", &other]);
+    assert!(!read(serde_json::json!([])).await.no_pr, "a failed diff is not evidence of new work");
 }
 
 #[derive(Default)]
