@@ -2,15 +2,16 @@
 //! validation of the entire page, and a final check in the reader's journal.
 use super::{evidence, now_ms, Connection, Evidence, ReadChallenge, Replica, MAX_PROOF_BYTES};
 use crate::alfred_link::WAIT;
-use apex_host::one_alfred::handoff::History;
+use apex_host::one_alfred::handoff::{History, MAX_CATCHUP_EXCHANGES};
 use apex_provenance::{
     alfred_membership::roster::{
         enrollment::{Installation, Store},
-        Head, Site,
+        signing_identity, Head, Site,
     },
     Journal,
 };
 use iroh::endpoint::RecvStream;
+use sha2::{Digest, Sha256};
 use std::{collections::BTreeSet, future::poll_fn, pin::Pin, task::Poll};
 use tokio::{
     io::{AsyncBufReadExt, AsyncReadExt, BufReader},
@@ -20,15 +21,118 @@ use tokio::{
 
 // Host pages each class separately. Allow the 8 MiB archive plus the 1 MiB
 // inbox and room for converting inbox entries to their quoted wire form.
+// A catch-up page fits too, even with all 64 signed notes at 16 KiB each
+// and every byte of every 20 KiB answer escaped to six JSON bytes.
 const PER_CLASS: usize = 100;
 const PAGE_BYTES: usize = 10 * 1024 * 1024;
 const INVALID: &str = "Invalid Alfred history page";
+const BAD_CURSOR: &str = "Invalid or mismatched Alfred catch-up cursor";
 
 /// Supplied by the protected phone or computer installation. Neither the
 /// signing identity nor the home pin comes from a stream or a Deck request.
 pub struct Reader<'a, F> {
     pub local: Installation<'a>,
     pub store: &'a Mutex<Store<F>>,
+}
+
+/// Reader-local presentation state. Only stable signed-message IDs and an
+/// installation binding survive a restart. This never travels to the home.
+pub struct CatchupCursor {
+    scope: [u8; 32],
+    presented: BTreeSet<String>,
+}
+
+fn message_id(value: &str) -> bool {
+    value.len() == 64
+        && value
+            .bytes()
+            .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+impl CatchupCursor {
+    fn scope(local: Installation<'_>) -> Result<[u8; 32], String> {
+        let identity = (
+            "apex.alfred.catchup.v1",
+            local.uid,
+            local.folder,
+            local.roots,
+            local.site,
+            signing_identity(local.signer),
+        );
+        Ok(Sha256::digest(serde_json::to_vec(&identity).map_err(|_| BAD_CURSOR)?).into())
+    }
+
+    /// Restore only the protected local checkpoint for this installation.
+    /// An unrelated membership revision does not change its identity.
+    pub fn open(local: Installation<'_>, saved: Option<&[u8]>) -> Result<Self, String> {
+        let scope = Self::scope(local)?;
+        let presented = match saved {
+            None => BTreeSet::new(),
+            Some(bytes) => {
+                if bytes.len() > 8 * 1024 {
+                    return Err(BAD_CURSOR.into());
+                }
+                let (owner, ids): ([u8; 32], BTreeSet<String>) =
+                    serde_json::from_slice(bytes).map_err(|_| BAD_CURSOR)?;
+                if owner != scope
+                    || ids.len() > MAX_CATCHUP_EXCHANGES
+                    || !ids.iter().all(|id| message_id(id))
+                {
+                    return Err(BAD_CURSOR.into());
+                }
+                ids
+            }
+        };
+        Ok(Self { scope, presented })
+    }
+
+    pub fn checkpoint(&self) -> Result<Vec<u8>, String> {
+        serde_json::to_vec(&(self.scope, &self.presented)).map_err(|_| BAD_CURSOR.into())
+    }
+
+    // The home sorts by time, so distinct questions and answers may
+    // interleave. Validate *all* pairs, including those already presented.
+    fn select(&self, rows: &mut Vec<History>) -> Result<BTreeSet<String>, String> {
+        if rows.len() > 2 * MAX_CATCHUP_EXCHANGES {
+            return Err(INVALID.into());
+        }
+        let mut questions = BTreeSet::new();
+        let mut replies = BTreeSet::new();
+        let mut last = 0;
+        for row in std::mem::take(rows) {
+            let History::Quote { id, role, text, at } = &row else {
+                return Err(INVALID.into());
+            };
+            let (key, part) = id
+                .strip_prefix("chat/")
+                .and_then(|s| s.split_once('-'))
+                .ok_or(INVALID)?;
+            if !message_id(key) || *at == 0 || *at < last || text.trim().is_empty() {
+                return Err(INVALID.into());
+            }
+            last = *at;
+            match (role.as_str(), part) {
+                ("human", "1") if questions.insert(key.to_owned()) => (),
+                ("assistant" | "system", "2")
+                    if questions.contains(key) && replies.insert(key.to_owned()) =>
+                {
+                    ()
+                }
+                _ => return Err(INVALID.into()),
+            }
+            if !self.presented.contains(key) {
+                rows.push(row);
+            }
+        }
+        if questions != replies {
+            return Err(INVALID.into());
+        }
+        replies.extend(self.presented.iter().cloned());
+        if replies.len() > MAX_CATCHUP_EXCHANGES {
+            return Err(INVALID.into());
+        }
+        Ok(replies)
+    }
 }
 
 struct Session {
@@ -154,17 +258,60 @@ impl<F: FnMut(&mut Journal) -> Result<(), String>> Reader<'_, F> {
         connection: Connection,
         present: impl FnOnce(&[History]) -> Result<(), String>,
     ) -> Result<usize, String> {
+        self.receive_page(connection, |rows| validate(rows), present)
+            .await
+    }
+
+    /// The same synchronous, guarded sink as receive. Accept a whole batch
+    /// or return an error. Upsert by stable quote ID on recovery if display
+    /// succeeded before the caller could save the updated checkpoint.
+    pub async fn receive_catchup(
+        &self,
+        connection: Connection,
+        cursor: &mut CatchupCursor,
+        present: impl FnOnce(&[History]) -> Result<(), String>,
+    ) -> Result<usize, String> {
+        if cursor.scope != CatchupCursor::scope(self.local)? {
+            return Err(BAD_CURSOR.into());
+        }
+        let mut next = BTreeSet::new();
+        let count = self
+            .receive_page(
+                connection,
+                |rows| {
+                    next = cursor.select(rows)?;
+                    Ok(None)
+                },
+                |rows| {
+                    if rows.is_empty() {
+                        Ok(())
+                    } else {
+                        present(rows)
+                    }
+                },
+            )
+            .await?;
+        cursor.presented = next;
+        Ok(count)
+    }
+
+    async fn receive_page(
+        &self,
+        connection: Connection,
+        prepare: impl FnOnce(&mut Vec<History>) -> Result<Option<u64>, String>,
+        present: impl FnOnce(&[History]) -> Result<(), String>,
+    ) -> Result<usize, String> {
         let (mut session, input) = timeout(WAIT, self.prove(connection))
             .await
             .map_err(|_| "Alfred read proof timed out")??;
         let deadline = Instant::now() + WAIT;
-        let rows = timeout_at(
+        let mut rows = timeout_at(
             deadline,
             read_page(input, || self.access(|roster| session.check(roster))),
         )
         .await
         .map_err(|_| "Alfred history read timed out")??;
-        let expires = validate(&rows)?;
+        let expires = prepare(&mut rows)?;
         self.access(|roster| {
             let now = session.check(roster)?;
             if Instant::now() >= deadline || expires.is_some_and(|end| now >= end) {

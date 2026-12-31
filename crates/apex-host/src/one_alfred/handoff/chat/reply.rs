@@ -26,7 +26,8 @@ pub(super) fn allowed<'a>(
     let profile = a.profile.as_ref().ok_or("Missing Alfred model")?;
     check_source(a)?;
     check_privacy(a)?;
-    if quiet(a)
+    if note.kind != SEND
+        || quiet(a)
         || a.paused
         || a.id != note.route.home_id
         || !endpoint(profile).eq_ignore_ascii_case(&note.route.model)
@@ -102,11 +103,17 @@ fn prompt(
     note: &Message,
     history: &Page,
     prior: &[Entry],
+    head: Head,
     at: u64,
 ) -> Result<(TurnRequest, u64, Key), String> {
     let (mut system, mut remaining) = instructions(a, note)?;
     let mut expires = note.expires;
     let mut facts = Sha256::new();
+    // Replies can quote more than a single fact, including an earlier
+    // question from a computer that has since left. Never reintroduce those
+    // words through a later reply, even if the current fact text is identical.
+    facts.update(head.revision.to_be_bytes());
+    facts.update(head.digest);
     let mut seen = BTreeSet::new();
     let local = a
         .facts
@@ -180,16 +187,10 @@ impl<F: FnMut(&mut Journal) -> Result<(), String>> HomeChat<'_, F> {
     }
 
     fn context(&self, id: &str, roster: &mut Replica<'_>) -> Result<Page, String> {
-        let owner = roster.read_home()?;
         if roster.current_until(now())?.is_none() {
             return Err("Expired Alfred home membership".into());
         }
-        page(self.home, id, 0, 100, |alfred, home| {
-            if (alfred, home) != owner || roster.current_until(now())?.is_none() {
-                return Err("Wrong or expired Alfred home".into());
-            }
-            Ok(())
-        })
+        page(self.home, id, 0, 100, roster)
     }
 
     fn validate(
@@ -216,7 +217,8 @@ impl<F: FnMut(&mut Journal) -> Result<(), String>> HomeChat<'_, F> {
         let note = Message::open(&row.sender, &row.note)?;
         note.manifest(&imports(a)?)?;
         let at = now();
-        let (request, expires, memory) = prompt(a, &note, history, &rows[..index], at)?;
+        let (request, expires, memory) =
+            prompt(a, &note, history, &rows[..index], roster.head(), at)?;
         if allowed(self.home, a, &note, at)? != &claim.profile
             || request != claim.request
             || expires != claim.expires
@@ -262,6 +264,9 @@ impl<F: FnMut(&mut Journal) -> Result<(), String>> HomeChat<'_, F> {
                 let row = &rows[i];
                 let note = Message::open(&row.sender, &row.note)?;
                 note.manifest(&imports(a)?)?;
+                if note.kind != SEND {
+                    continue;
+                }
                 let at = now();
                 if !row.in_context
                     || at >= note.expires
@@ -272,7 +277,8 @@ impl<F: FnMut(&mut Journal) -> Result<(), String>> HomeChat<'_, F> {
                     continue;
                 }
                 let profile = allowed(self.home, a, &note, at)?.clone();
-                let (request, expires, memory) = prompt(a, &note, history, &rows[..i], at)?;
+                let (request, expires, memory) =
+                    prompt(a, &note, history, &rows[..i], roster.head(), at)?;
                 roster.check_message_origin(note.scope(), note.head, true, now())?;
                 note.live(now())?;
                 if now() >= expires {
@@ -494,9 +500,10 @@ mod tests {
             id: id.clone(),
             folder: root.clone(),
         };
-        let (_, _, memory) = prompt(&a, &note, &page, &[], at).unwrap();
+        let (_, _, memory) = prompt(&a, &note, &page, &[], note.head, at).unwrap();
         let prior = [Entry {
             sender: source,
+            ticket: None,
             note: sign(&key, &serde_json::to_value(&note).unwrap()).unwrap(),
             in_context: true,
             reply: Reply::Answer {
@@ -508,9 +515,21 @@ mod tests {
         note.id = [7; 16];
         note.text = "Next".into();
         let context = |a: &PersonalAssistant, page: &Page, at| {
-            prompt(a, &note, page, &prior, at).unwrap().0.system
+            prompt(a, &note, page, &prior, note.head, at)
+                .unwrap()
+                .0
+                .system
         };
         assert!(context(&a, &page, at).contains("Echo of"));
+        let newer = Head {
+            revision: 2,
+            digest: [9; 32],
+        };
+        assert!(!prompt(&a, &note, &page, &prior, newer, at)
+            .unwrap()
+            .0
+            .system
+            .contains("Echo of"));
         assert!(!context(&a, &page, at + 100).contains("shared fact"));
         let mut forgotten = a.clone();
         forgotten.facts.clear();
@@ -518,11 +537,11 @@ mod tests {
         page.memories.clear();
         assert!(!context(&a, &page, at).contains("shared fact"));
         note.text = "字".repeat(1500);
-        let request = prompt(&a, &note, &page, &prior, at).unwrap().0;
+        let request = prompt(&a, &note, &page, &prior, note.head, at).unwrap().0;
         assert!(request.system.contains("local fact"));
         assert_eq!(request.turns[0].content, note.text);
         note.text = "x".repeat(4000);
-        assert!(prompt(&a, &note, &page, &prior, at).is_err());
+        assert!(prompt(&a, &note, &page, &prior, note.head, at).is_err());
         drop(host);
         std::fs::remove_dir_all(root).unwrap();
     }

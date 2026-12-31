@@ -121,6 +121,10 @@ pub(super) struct Job {
     pub operation: Key,
     /// Single-use ID. It never substitutes for the target's own authorization.
     pub authorization: Id,
+    // Only a separate signed status action may set this. Older local
+    // trial tickets serialize exactly as they did before signed requests.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    intent: Option<Key>,
 }
 
 impl Job {
@@ -136,6 +140,7 @@ impl Job {
             asked,
             operation,
             authorization,
+            intent: None,
         })
     }
 

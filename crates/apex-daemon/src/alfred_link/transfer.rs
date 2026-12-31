@@ -37,6 +37,22 @@ pub enum Request {
     Reconcile,
 }
 
+/// Both peers stop after this many transfers, even if more arrive meanwhile.
+#[cfg(any(test, feature = "test-support"))]
+pub const DRAIN_LIMIT: usize = 8;
+
+#[cfg(any(test, feature = "test-support"))]
+async fn batch<F: std::future::Future<Output = Result<bool, String>>>(
+    mut next: impl FnMut() -> F,
+) -> Result<usize, String> {
+    for count in 0..DRAIN_LIMIT {
+        if !next().await? {
+            return Ok(count);
+        }
+    }
+    Ok(DRAIN_LIMIT)
+}
+
 struct Local<'a, F> {
     store: &'a Mutex<Store<F>>,
     uid: u32,
@@ -168,6 +184,49 @@ impl<F: FnMut(&mut Journal) -> Result<(), String>> Local<'_, F> {
 }
 
 impl<F: FnMut(&mut Journal) -> Result<(), String>> Transfer<'_, F> {
+    /// Retryable cleanup after an earlier, committed Off. Remains usable
+    /// offline after the installation's private link key has been retired.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn retire_outbox(
+        &self,
+        uid: u32,
+        folder: &str,
+        roots: Roots,
+        site: Site,
+    ) -> Result<usize, String> {
+        Local {
+            store: self.store,
+            uid,
+            folder,
+            roots,
+            site,
+        }
+        .access(|computer| self.path.retire_outbox(self.host, computer))
+    }
+
+    /// Native trial only. Like Next, the first stream can start the handoff.
+    /// Each subsequent stream proves both peers again and asks the Host for
+    /// the next move. Never manufacture a Send or retry a failed stream here.
+    #[cfg(any(test, feature = "test-support"))]
+    pub async fn drain(
+        &self,
+        connection: Connection,
+        service: Installation<'_>,
+        key: Installation<'_>,
+        call_active: bool,
+    ) -> Result<usize, String> {
+        batch(|| {
+            self.send_one(
+                connection.clone(),
+                service,
+                key,
+                Request::Next { call_active },
+                true,
+            )
+        })
+        .await
+    }
+
     /// One final copy, queued quote or recovery check. A successful recovery
     /// can retire a stale copy. Only the Host decides when ownership moved.
     pub async fn send(
@@ -177,6 +236,19 @@ impl<F: FnMut(&mut Journal) -> Result<(), String>> Transfer<'_, F> {
         key: Installation<'_>,
         request: Request,
     ) -> Result<(), String> {
+        self.send_one(connection, service, key, request, false)
+            .await
+            .map(|_| ())
+    }
+
+    async fn send_one(
+        &self,
+        connection: Connection,
+        service: Installation<'_>,
+        key: Installation<'_>,
+        request: Request,
+        allow_idle: bool,
+    ) -> Result<bool, String> {
         let local = Local {
             store: self.store,
             uid: service.uid,
@@ -190,17 +262,28 @@ impl<F: FnMut(&mut Journal) -> Result<(), String>> Transfer<'_, F> {
         let prepared = local.linked(&mut wire, &link, |_, channel| {
             let certify = |doc: &_| sign(service.signer, doc);
             match request {
-                Request::Next { call_active } => self
+                Request::Next { call_active } => {
+                    self.path
+                        .prepare_next(self.host, call_active, channel, certify)
+                }
+                Request::Reconcile => self
                     .path
-                    .prepare_next(self.host, call_active, channel, certify)?
-                    .ok_or_else(|| "No pending Alfred transfer".into()),
-                Request::Reconcile => self.path.prepare_reconcile(self.host, channel, certify),
+                    .prepare_reconcile(self.host, channel, certify)
+                    .map(Some),
             }
         })?;
+        if prepared.is_none() && !allow_idle {
+            return Err("No pending Alfred transfer".into());
+        }
+        // In batch mode only, an empty FIN in both directions ends the
+        // pass. It cannot confirm a packet or advance a Host cursor.
         timeout(
             WAIT,
             write(|cx, offset| {
                 local.linked(&mut wire, &link, |wire, channel| {
+                    let Some(prepared) = &prepared else {
+                        return wire.poll(cx, offset, &[], true);
+                    };
                     prepared.with_current(self.host, channel, |bytes| {
                         wire.poll(cx, offset, bytes, true)
                     })
@@ -213,11 +296,27 @@ impl<F: FnMut(&mut Journal) -> Result<(), String>> Transfer<'_, F> {
             .await
             .map_err(|_| "Alfred receipt timed out")?
             .map_err(|_| "Incomplete Alfred receipt")?;
-        local.linked(&mut wire, &link, |_, channel| {
-            prepared.confirm(self.path, self.host, &receipt, channel)
+        local.linked(&mut wire, &link, |_, channel| match &prepared {
+            Some(item) => item.confirm(self.path, self.host, &receipt, channel),
+            None if receipt.is_empty() => Ok(()),
+            None => Err("Unexpected receipt for an idle Alfred transfer".into()),
         })?;
         wire.complete = true;
-        Ok(())
+        Ok(prepared.is_some())
+    }
+
+    /// Pair with drain on the same connection. The count includes only
+    /// committed transfers. An idle stream never enters the Host.
+    #[cfg(any(test, feature = "test-support"))]
+    pub async fn receive_batch(
+        &self,
+        connection: Connection,
+        uid: u32,
+        folder: &str,
+        roots: Roots,
+        key: &SecretKey,
+    ) -> Result<usize, String> {
+        batch(|| self.receive_one(connection.clone(), uid, folder, roots, key, true)).await
     }
 
     /// Require FIN before decoding the copy. Host commits the exact signed
@@ -230,6 +329,20 @@ impl<F: FnMut(&mut Journal) -> Result<(), String>> Transfer<'_, F> {
         roots: Roots,
         key: &SecretKey,
     ) -> Result<(), String> {
+        self.receive_one(connection, uid, folder, roots, key, false)
+            .await
+            .map(|_| ())
+    }
+
+    async fn receive_one(
+        &self,
+        connection: Connection,
+        uid: u32,
+        folder: &str,
+        roots: Roots,
+        key: &SecretKey,
+        allow_idle: bool,
+    ) -> Result<bool, String> {
         if key.public().as_bytes() != &roots.home {
             return Err("Changed Alfred home identity".into());
         }
@@ -247,7 +360,11 @@ impl<F: FnMut(&mut Journal) -> Result<(), String>> Transfer<'_, F> {
             .await
             .map_err(|_| "Alfred transfer timed out")?
             .map_err(|_| "Incomplete Alfred transfer")?;
+        let idle = allow_idle && bytes.is_empty();
         let receipt = local.linked(&mut wire, &link, |_, channel| {
+            if idle {
+                return Ok(Vec::new());
+            }
             self.path.receive(self.host, &bytes, channel, |doc| {
                 let payload = serde_json::to_string(doc).map_err(|_| "Invalid Alfred receipt")?;
                 let signature = STANDARD.encode(key.sign(payload.as_bytes()).to_bytes());
@@ -273,7 +390,7 @@ impl<F: FnMut(&mut Journal) -> Result<(), String>> Transfer<'_, F> {
             return Err("Alfred receipt stopped by source".into());
         }
         wire.complete = true;
-        Ok(())
+        Ok(!idle)
     }
 }
 

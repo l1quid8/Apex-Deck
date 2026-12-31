@@ -4,6 +4,7 @@ use super::*;
 use apex_host::one_alfred::status::{
     Channel as WorkChannel, Home as Queue, Offer, ResultStep, Ticket, Worker, MAX_FRAME,
 };
+use std::collections::BTreeMap;
 
 pub const ALPN: &[u8] = b"apex-deck/alfred-status/1";
 
@@ -24,6 +25,7 @@ impl<F: FnMut(&mut Journal) -> Result<(), String>> Local<'_, F> {
 pub struct Home<'a, F> {
     local: Local<'a, F>,
     queue: Queue<'a>,
+    last: std::sync::Mutex<BTreeMap<String, Ticket>>,
 }
 
 impl<'a, F: FnMut(&mut Journal) -> Result<(), String>> Home<'a, F> {
@@ -57,7 +59,11 @@ impl<'a, F: FnMut(&mut Journal) -> Result<(), String>> Home<'a, F> {
                 },
             )
         })?;
-        Ok(Self { local, queue })
+        Ok(Self {
+            local,
+            queue,
+            last: Default::default(),
+        })
     }
 
     pub fn enqueue(
@@ -85,6 +91,61 @@ impl<'a, F: FnMut(&mut Journal) -> Result<(), String>> Home<'a, F> {
 
     pub fn cancel(&self, ticket: Ticket) -> Result<(), String> {
         self.queue.cancel(ticket)
+    }
+
+    /// One bounded scheduler step. Only the durable chat can introduce a
+    /// request. An offer selects a target once, never a replacement for a
+    /// sleeping or removed computer. No caller supplies the job or thread.
+    pub async fn advance_chat(
+        &self,
+        assistant: &str,
+        offers: &[Offer],
+        connections: &[Connection],
+    ) -> Result<Option<Ticket>, String> {
+        let mut waiting = self
+            .local
+            .access(|roster| self.queue.reconcile_chat(roster, assistant, offers))?;
+        // A connected computer can refuse one project while permitting
+        // another. Give the next ticket its turn even after a timeout.
+        let (ticket, connection) = {
+            let mut last = self
+                .last
+                .lock()
+                .map_err(|_| "Alfred scheduler is unavailable")?;
+            let previous = last.get(assistant);
+            if let Some(index) = waiting
+                .iter()
+                .position(|(ticket, _)| Some(ticket) == previous)
+            {
+                waiting.rotate_left(index + 1);
+            }
+            let Some(next) = waiting.iter().find_map(|(ticket, peer)| {
+                connections
+                    .iter()
+                    .find(|c| {
+                        c.remote_id().as_bytes() == peer
+                            && c.alpn() == ALPN
+                            && c.close_reason().is_none()
+                    })
+                    .map(|c| (*ticket, c.clone()))
+            }) else {
+                if waiting.is_empty() {
+                    last.remove(assistant);
+                }
+                return Ok(None);
+            };
+            last.insert(assistant.to_owned(), next.0);
+            next
+        };
+        // Whether the final receipt succeeded or failed after saving,
+        // only a verified, acknowledged ledger entry can answer chat.
+        let step = self.exchange(connection, Some(ticket)).await;
+        if !matches!(step, Ok(ResultStep::Pending)) {
+            self.local
+                .access(|roster| self.queue.reconcile_chat(roster, assistant, &[]))?;
+        }
+        step?;
+        Ok(Some(ticket))
     }
 
     /// No ticket requests an inventory hint. The computer independently

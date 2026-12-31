@@ -1,11 +1,6 @@
 use super::*;
 use crate::alfred_link::WAIT;
-use apex_provenance::alfred_membership::roster::enrollment::Installation;
 use iroh::endpoint::SendStream;
-
-fn store() -> Mutex<Store<impl FnMut(&mut Journal) -> Result<(), String>>> {
-    Mutex::new(Store::new(Journal::new(), |_| Ok(())).unwrap())
-}
 
 #[tokio::test]
 async fn installed_phone_presents_a_complete_home_page_only_under_its_local_lock() {
@@ -20,16 +15,23 @@ async fn installed_phone_presents_a_complete_home_page_only_under_its_local_lock
         alfred: [7; 16],
         home: *server.id().as_bytes(),
     };
-    let (_data, host, id) = archive(roots.alfred, server.secret_key());
-    let (phone_store, home_store) = (store(), store());
+    let local = Installation {
+        uid: 1,
+        folder: "/phone",
+        roots,
+        site: Site::Phone,
+        signer: &key,
+    };
+    let Archive {
+        _data,
+        host,
+        id,
+        mobile: saved,
+        server: joined,
+    } = archive(local, server.secret_key(), Case::Read);
+    let (phone_store, home_store) = (store(saved), store(joined));
     let reader = Reader {
-        local: Installation {
-            uid: 1,
-            folder: "/phone",
-            roots,
-            site: Site::Phone,
-            signer: &key,
-        },
+        local,
         store: &phone_store,
     };
     let home = Home {
@@ -38,24 +40,6 @@ async fn installed_phone_presents_a_complete_home_page_only_under_its_local_lock
         roots,
         store: &home_store,
     };
-    let issued = now_ms();
-    let renewal = phone_store
-        .try_lock()
-        .unwrap()
-        .with_replica(1, "/phone", roots, Site::Phone, |phone| {
-            let renewal = Renewal {
-                issued,
-                signatures: vec![phone.attest(issued, &key, issued)?],
-            };
-            phone.renew(renewal.clone(), issued)?;
-            Ok(renewal)
-        })
-        .unwrap();
-    home_store
-        .try_lock()
-        .unwrap()
-        .with_replica(1, "/home", roots, Site::Home, |r| r.renew(renewal, issued))
-        .unwrap();
 
     let (wrong, _peer) = dial(&mobile, &other, ALPN).await;
     assert!(reader
@@ -131,7 +115,7 @@ async fn reset_bad_tail_expired_memory_and_pending_removal_discard_staged_rows()
         alfred: [7; 16],
         home: *server.id().as_bytes(),
     };
-    let phone_store = store();
+    let phone_store = store(Journal::new());
     let reader = Reader {
         local: Installation {
             uid: 1,
@@ -254,37 +238,18 @@ async fn joined_computer_local_off_after_proof_blocks_the_whole_page() {
         site: Site::Computer(device),
         signer: &service,
     };
-    let pc_store = store();
-    let now = now_ms();
+    let pc_store = store(Journal::new());
+    let mobile = Installation {
+        folder: "/phone",
+        site: Site::Phone,
+        signer: &key,
+        ..local
+    };
     pc_store
         .try_lock()
         .unwrap()
         .with_replica(1, "/pc", roots, local.site, |pc| {
-            let (attempt, pins) = pc.begin(now)?;
-            let other = phone.pins_for(device)?;
-            let left = PendingMatch::begin(Side::Computer, attempt.binding(&pins)?)?;
-            let right = PendingMatch::begin(Side::Phone, attempt.binding(&other)?)?;
-            let commitment = left.commitment();
-            let left = left.lock(right.commitment())?;
-            let right = right.lock(commitment)?;
-            let reveal = left.reveal();
-            let code = left.finish(right.reveal())?;
-            let selection = attempt.selection(&other, right.finish(reveal)?, &code.digits())?;
-            let choice = sign(&key, &selection)?;
-            let yes = attempt.confirmation(&pins, &code, &choice, now)?;
-            let join = pc.confirm(&code, &choice, &sign(&service, &yes)?, now)?;
-            let entry = phone.accept_join(join, &key, now)?;
-            pc.apply(entry.clone(), now)?;
-            home.apply(entry, now)?;
-            let renewal = Renewal {
-                issued: now,
-                signatures: vec![
-                    phone.attest(now, &key, now)?,
-                    pc.attest(now, &service, now)?,
-                ],
-            };
-            pc.renew(renewal.clone(), now)?;
-            home.renew(renewal, now)
+            membership::join(local, mobile, pc, &mut phone, &mut home)
         })
         .unwrap();
     let reader = Reader {

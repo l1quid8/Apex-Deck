@@ -4,12 +4,17 @@
 use super::*;
 use crate::personal::authority_guard;
 
+mod chat;
+
 pub(super) const QUEUE: &str = "alfred-home-jobs-v1.json";
 pub(super) const MAX_THREAD: usize = 1024;
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 enum State {
+    // Chat reset, a missing route commitment or a departed sender. Retain
+    // the ticket to fence replays, without keeping an undeliverable report.
+    Retired,
     Queued,
     Sent,
     Accepted,
@@ -131,6 +136,9 @@ impl<'a> Home<'a> {
             (BTreeSet::new(), BTreeSet::new(), BTreeSet::new());
         for e in &ledger.entries {
             let job = &e.status.job;
+            if e.status.verify_request()?.is_some() && job.id != e.request {
+                return Err("Changed Alfred chat ticket".into());
+            }
             if (job.scope.alfred, job.scope.home) != self.owner
                 || !requests.insert(e.request)
                 || !jobs.insert(job.id)
@@ -204,7 +212,8 @@ impl<'a> Home<'a> {
         let (mut ledger, members) = self.refresh(home, now)?;
         if let Some(e) = ledger.entries.iter().find(|e| e.request == request) {
             let job = &e.status.job;
-            if job.asked != asked
+            if job.intent.is_some()
+                || job.asked != asked
                 || e.status.thread != thread
                 || members.get(&job.scope.machine) != Some(&job.scope)
             {
@@ -246,11 +255,13 @@ impl<'a> Home<'a> {
                 members.get(&scope.machine) == Some(&scope)
                     && !matches!(
                         e.state,
-                        State::Finished {
-                            acknowledged: true,
-                            ..
-                        }
+                        State::Retired
+                            | State::Finished {
+                                acknowledged: true,
+                                ..
+                            }
                     )
+                    && self.check_chat(home, &e.status).is_ok()
             })
             .map(|e| e.ticket)
             .collect())
@@ -321,12 +332,14 @@ impl<'a> Home<'a> {
         if scope != ticket.scope {
             return Err("Changed Alfred work link".into());
         }
+        self.check_chat(home, &ledger.entries[i].status)?;
         if matches!(ledger.entries[i].state, State::Queued) {
             ledger.entries[i].state = State::Sent;
         }
         self.save(&ledger)?;
         let e = ledger.entries.swap_remove(i);
         let action = match e.state {
+            State::Retired => return Err("Retired Alfred status request".into()),
             State::Sent => Action::Accept,
             State::Accepted => Action::Dispatch,
             State::Stopping | State::Expiring => Action::Stop,
@@ -357,6 +370,7 @@ impl<'a> Home<'a> {
         if !ledger.entries[i].matches(status, action)? || home.read_home()? != self.owner {
             return Err("Changed Alfred job before dispatch".into());
         }
+        self.check_chat(home, &ledger.entries[i].status)?;
         // Ownership locks and checking the entire ledger can take time.
         // Sample membership and the job clock after all blocking work.
         let at = check(home)?;
@@ -395,6 +409,7 @@ impl<'a> Home<'a> {
         if e.status.thread != status.thread {
             return Err("Changed Alfred status target".into());
         }
+        self.check_chat(home, &e.status)?;
         let current = e.matches(status, action)?;
         match reply {
             Reply::Pending(Some(report)) if !matches!(action, Action::Ack(_)) => {

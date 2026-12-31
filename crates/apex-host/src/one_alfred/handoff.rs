@@ -24,8 +24,9 @@ type Key = [u8; 32];
 mod chat;
 mod exchange;
 mod memory;
+pub(super) use chat::status_request;
 pub(crate) use chat::{answering, new_conversation, recover as recover_chat};
-pub use chat::{HomeChat, MessageRef};
+pub use chat::{catchup_page, HomeChat, MessageRef, MAX_CATCHUP_EXCHANGES};
 use exchange::Cursor;
 pub use exchange::{Channel, Prepared, Side};
 
@@ -655,17 +656,59 @@ impl Page {
     }
 }
 
+/// A departure retires the original agreement's facts, even if the same
+/// service rejoins later. Its quotes and model restrictions stay archived.
 pub fn page(
+    home: &Host,
+    id: &str,
+    from: usize,
+    size: usize,
+    roster: &mut apex_provenance::alfred_membership::roster::Replica<'_>,
+) -> Result<Page, String> {
+    use apex_provenance::alfred_membership::roster::work::Scope;
+
+    let (_, members) = roster.work_routes(now())?;
+    read_page(
+        home,
+        id,
+        from,
+        size,
+        chat::ChatSelection::History,
+        |route| {
+            members.get(&route.source)
+                == Some(&Scope {
+                    alfred: route.alfred,
+                    home: route.home,
+                    machine: route.source,
+                    agreement: route.agreement,
+                })
+        },
+        |alfred, key| {
+            if roster.read_home()? != (alfred, key) || roster.current_until(now())?.is_none() {
+                return Err("Wrong Alfred history for this home or expired membership".into());
+            }
+            Ok(())
+        },
+    )
+}
+
+#[cfg(any(test, feature = "test-support"))]
+pub fn fixture_page(
     home: &Host,
     id: &str,
     from: usize,
     size: usize,
     authorize: impl FnOnce([u8; 16], Key) -> Result<(), String>,
 ) -> Result<Page, String> {
-    if !(1..=100).contains(&size) {
-        return Err("Invalid history page size".into());
-    }
-    read_page(home, id, from, size, None, authorize)
+    read_page(
+        home,
+        id,
+        from,
+        size,
+        chat::ChatSelection::History,
+        |_| true,
+        authorize,
+    )
 }
 
 /// Select the exact committed question and answer, even when they span
@@ -676,7 +719,15 @@ pub fn exchange_page(
     message: MessageRef,
     authorize: impl FnOnce([u8; 16], Key) -> Result<(), String>,
 ) -> Result<Page, String> {
-    read_page(home, id, 0, 2, Some(message), authorize)
+    read_page(
+        home,
+        id,
+        0,
+        2,
+        chat::ChatSelection::Exact(message),
+        |_| false,
+        authorize,
+    )
 }
 
 fn read_page(
@@ -684,9 +735,18 @@ fn read_page(
     id: &str,
     from: usize,
     size: usize,
-    exact: Option<MessageRef>,
+    selection: chat::ChatSelection,
+    current_source: impl Fn(&Route) -> bool,
     authorize: impl FnOnce([u8; 16], Key) -> Result<(), String>,
 ) -> Result<Page, String> {
+    let limit = if matches!(selection, chat::ChatSelection::Catchup) {
+        2 * MAX_CATCHUP_EXCHANGES
+    } else {
+        100
+    };
+    if !(1..=limit).contains(&size) {
+        return Err("Invalid history page size".into());
+    }
     let _guard = crate::personal::authority_guard(home.store().folder());
     let doc = home.store().personal()?.ok_or("Missing Alfred")?;
     let a = doc
@@ -707,8 +767,9 @@ fn read_page(
     let index = imports(a)?;
     let withdrawals = memory::withdrawals(a)?;
     let scope = &index.first().ok_or("Missing Alfred history")?.route;
-    let mut waiting = chat::quotes(a, &index, exact)?;
-    if exact.is_none() {
+    let full_history = matches!(selection, chat::ChatSelection::History);
+    let mut waiting = selection.quotes(a, &index)?;
+    if full_history {
         waiting.extend(exchange::quotes(a, &index)?);
     }
     for m in &index {
@@ -719,9 +780,12 @@ fn read_page(
         intersection(&a.privacy.allowed_endpoints, &copy.manifest.allowed, &model)?;
         // A targeted read still verifies every committed archive and its
         // restrictions, but never selects its quotes or facts for delivery.
-        if exact.is_some() {
+        if !full_history {
             continue;
         }
+        // Filter before deduplication and pagination, so an inactive
+        // source cannot hide a matching fact from an active computer.
+        let include_memories = current_source(&m.route);
         let withdrawn = withdrawals.iter().find(|w| w.seal == m.digest);
         for (position, row) in copy.rows.iter().enumerate() {
             match row {
@@ -733,7 +797,8 @@ fn read_page(
                     at: created,
                     expires,
                     text,
-                } if at > 0
+                } if include_memories
+                    && at > 0
                     && expires.is_none_or(|limit| at < limit)
                     && !withdrawn.is_some_and(|w| w.withdrawn.contains(&(position as u32))) =>
                 {

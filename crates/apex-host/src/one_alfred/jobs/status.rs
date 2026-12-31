@@ -5,7 +5,11 @@ use super::*;
 use crate::{
     alfred::projects,
     authority_file,
-    one_alfred::handoff::{joined_route, Route as Joined},
+    one_alfred::handoff::{
+        joined_route,
+        status_request::{self, Intent, Verified},
+        Route as Joined,
+    },
     personal::{ActionMode, OperationSpec, PersonalAssistant, ToolClass},
     personal_worker::{gateway, rooms},
     Host,
@@ -64,10 +68,12 @@ impl Current for Session<'_, '_> {
     }
 }
 
+#[derive(Clone)]
 pub struct Offer {
     machine: Machine,
     scope: Scope,
     operation: Key,
+    assistant: Key,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -75,6 +81,32 @@ pub struct Offer {
 struct Status {
     thread: String,
     job: Job,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    request: Option<Intent>,
+}
+
+impl Status {
+    fn verify_request(&self) -> Result<Option<Verified>, String> {
+        let Some(intent) = &self.request else {
+            return if self.job.intent.is_none() {
+                Ok(None)
+            } else {
+                Err("Missing signed Alfred status request".into())
+            };
+        };
+        let note = intent.verify()?;
+        if self.job.intent != Some(note.digest)
+            || self.job.asked != note.issued
+            || self.thread != note.thread
+            || self.job.id != note.digest[..16]
+            || self.job.authorization != note.digest[16..]
+            || self.job.scope.alfred != note.origin.alfred
+            || self.job.scope.home != note.origin.home
+        {
+            return Err("Changed signed Alfred status request".into());
+        }
+        Ok(Some(note))
+    }
 }
 
 enum Plan {
@@ -122,6 +154,7 @@ fn plan(
             let status = Status {
                 thread: thread.to_owned(),
                 job: Job::new(offer.scope, asked, offer.operation, random_id()?)?,
+                request: None,
             };
             if offer.machine.awake {
                 Plan::Send(status)
@@ -403,6 +436,7 @@ impl<'a> Worker<'a> {
             Ok(Offer {
                 scope: local.scope,
                 operation: local.operation(now)?,
+                assistant: Sha256::digest(local.route.home_id.as_bytes()).into(),
                 machine: Machine {
                     id: local.scope.machine,
                     awake: true,
@@ -462,6 +496,12 @@ impl<'a> Worker<'a> {
         self.locked(session, &request.thread, now, |target, local, current| {
             let now = current()?;
             let ticket = job.ticket()?;
+            if request
+                .verify_request()?
+                .is_some_and(|note| note.home_id != local.route.home_id)
+            {
+                return Err("Wrong Alfred status conversation".into());
+            }
             local.current(job.scope, now)?;
             let report = |result| -> Result<Report, String> {
                 let proof = sign(service, &Report::document(ticket, &result))?;

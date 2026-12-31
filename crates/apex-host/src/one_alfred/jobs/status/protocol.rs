@@ -55,6 +55,7 @@ enum Answer {
     Hint {
         thread: Id,
         operation: Key,
+        assistant: Key,
         platform: Platform,
     },
     Status(Reply),
@@ -185,11 +186,13 @@ impl Dispatch {
                 Answer::Hint {
                     thread,
                     operation,
+                    assistant,
                     platform,
                 },
             ) => Ok(ResultStep::Offered(Offer {
                 scope: self.scope,
                 operation,
+                assistant,
                 machine: Machine {
                     id: self.scope.machine,
                     awake: true,
@@ -261,6 +264,7 @@ impl<'a> Worker<'a> {
                     Answer::Hint {
                         thread: id,
                         operation: hint.operation,
+                        assistant: hint.assistant,
                         platform: hint.machine.platform,
                     },
                 )
@@ -269,6 +273,16 @@ impl<'a> Worker<'a> {
                 if status.job.scope == scope
                     && (1..=queue::MAX_THREAD).contains(&status.thread.len()) =>
             {
+                if let Some(note) = status.verify_request()? {
+                    channel.roster.check_forwarded_sender(
+                        channel.link,
+                        channel.peer,
+                        channel.binding,
+                        note.origin,
+                        note.head,
+                        now(),
+                    )?;
+                }
                 let reply = self.execute(channel, &status, &action, now())?;
                 // A receipt confirms a result the home already saved. Even
                 // if the thread is gone, confirm the receipt without

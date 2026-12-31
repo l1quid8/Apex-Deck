@@ -4,7 +4,10 @@ use apex_host::{
     test_support::isolated_host_assuming_verified_ui,
     Host, HostPaths,
 };
-use apex_provenance::{alfred_membership::roster::enrollment::Store, Signed};
+use apex_provenance::{
+    alfred_membership::roster::enrollment::{Installation, Store},
+    Signed,
+};
 use base64::{engine::general_purpose::STANDARD, Engine};
 use iroh::{
     endpoint::{QuicTransportConfig, ReadError},
@@ -14,6 +17,7 @@ use serde_json::json;
 use std::{path::PathBuf, sync::Arc};
 use tokio::{sync::Mutex, time::timeout};
 
+mod membership;
 mod receiving;
 
 const WINDOW: u32 = 128;
@@ -46,9 +50,21 @@ impl Temp {
     }
 }
 
+struct Archive {
+    _data: Temp,
+    host: Arc<Host>,
+    id: String,
+    mobile: Journal,
+    server: Journal,
+}
+
+fn store(journal: Journal) -> Mutex<Store<impl FnMut(&mut Journal) -> Result<(), String>>> {
+    Mutex::new(Store::new(journal, |_| Ok(())).unwrap())
+}
+
 // Seed the immutable archive with a signed handoff in two isolated Hosts.
 // The dedicated read connection below has its own, independent proof.
-fn archive(alfred: [u8; 16], home_key: &SecretKey) -> (Temp, Arc<Host>, String) {
+fn archive(local: Installation<'_>, home_key: &SecretKey, case: Case) -> Archive {
     let path = std::env::temp_dir().join(format!("apex-read-{}", SecretKey::generate().public()));
     std::fs::create_dir(&path).unwrap();
     let data = Temp(path);
@@ -56,10 +72,39 @@ fn archive(alfred: [u8; 16], home_key: &SecretKey) -> (Temp, Arc<Host>, String) 
     let (home, id) = data.machine("home");
     source.personal_memory_add(&source_id, MEMORY).unwrap();
     let service = new_key().unwrap();
+    let device = Computer {
+        service: signing_identity(&service),
+        endpoint: *SecretKey::generate().public().as_bytes(),
+        link: signing_identity(&new_key().unwrap()),
+    };
+    let computer = Installation {
+        folder: "/source",
+        site: Site::Computer(device),
+        signer: &service,
+        ..local
+    };
+    let (mut mobile, mut server, mut machine) = (Journal::new(), Journal::new(), Journal::new());
+    let mut phone = mobile
+        .alfred_replica(1, "/phone", local.roots, Site::Phone)
+        .unwrap();
+    let mut roster = server
+        .alfred_replica(1, "/home", local.roots, Site::Home)
+        .unwrap();
+    let mut pc = machine
+        .alfred_replica(1, "/source", local.roots, computer.site)
+        .unwrap();
+    let agreement = membership::join(computer, local, &mut pc, &mut phone, &mut roster).unwrap();
+    let alfred = if case == Case::WrongAlfred {
+        [2; 16]
+    } else {
+        local.roots.alfred
+    };
+    let wrong = (case == Case::WrongHome).then(SecretKey::generate);
+    let home_key = wrong.as_ref().unwrap_or(home_key);
     let path = Handoff::new(
         alfred,
-        [5; 16],
-        signing_identity(&service),
+        agreement,
+        device.service,
         *home_key.public().as_bytes(),
         source_id,
         id.clone(),
@@ -68,6 +113,8 @@ fn archive(alfred: [u8; 16], home_key: &SecretKey) -> (Temp, Arc<Host>, String) 
     .unwrap();
     let mut channel = Channel::fixture([8; 32], |_, pins, binding| {
         assert_eq!(pins.alfred, alfred);
+        assert_eq!(pins.agreement, agreement);
+        assert_eq!(pins.source, device.service);
         assert_eq!(pins.home, *home_key.public().as_bytes());
         assert_eq!(binding, [8; 32]);
         Ok(())
@@ -87,12 +134,59 @@ fn archive(alfred: [u8; 16], home_key: &SecretKey) -> (Temp, Arc<Host>, String) 
         })
         .unwrap();
     path.confirm(&source, &receipt, &mut channel).unwrap();
-    (data, home, id)
+    if matches!(case, Case::Departed | Case::Rejoined) {
+        let current = apex_host::one_alfred::handoff::page(&home, &id, 0, 10, &mut roster).unwrap();
+        assert!(
+            matches!(current.memories.as_slice(), [History::Memory { text, .. }] if text == MEMORY)
+        );
+        let notice = pc
+            .removal_request(Target::Computer(agreement), &service)
+            .unwrap();
+        let now = now_ms();
+        let leave = phone.accept_removal(notice, local.signer, now).unwrap();
+        pc.apply(leave.clone(), now).unwrap();
+        roster.apply(leave, now).unwrap();
+        let renewal = Renewal {
+            issued: now,
+            signatures: vec![phone.attest(now, local.signer, now).unwrap()],
+        };
+        phone.renew(renewal.clone(), now).unwrap();
+        roster.renew(renewal, now).unwrap();
+        if case == Case::Rejoined {
+            let site = Site::Computer(Computer {
+                link: signing_identity(&new_key().unwrap()),
+                ..device
+            });
+            let mut pc = machine
+                .alfred_replica(1, "/source", local.roots, site)
+                .unwrap();
+            let fresh = membership::join(
+                Installation { site, ..computer },
+                local,
+                &mut pc,
+                &mut phone,
+                &mut roster,
+            )
+            .unwrap();
+            assert_ne!(fresh, agreement);
+        }
+    }
+    mobile.committed();
+    server.committed();
+    Archive {
+        _data: data,
+        host: home,
+        id,
+        mobile,
+        server,
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Case {
     Read,
+    Departed,
+    Rejoined,
     WrongAlfred,
     WrongHome,
     ExtraInput,
@@ -114,33 +208,30 @@ async fn exercise(case: Case) {
         phone: signing_identity(&key),
         phone_endpoint: *reader.id().as_bytes(),
     };
-    let (_data, host, id) = match case {
-        Case::WrongAlfred => archive([2; 16], server.secret_key()),
-        Case::WrongHome => archive(roots.alfred, &SecretKey::generate()),
-        _ => archive(roots.alfred, server.secret_key()),
+    let local = Installation {
+        uid: 1,
+        folder: "/phone",
+        roots,
+        site: Site::Phone,
+        signer: &key,
     };
-    let mut journal = Journal::new();
-    let mut phone = journal
+    let Archive {
+        _data,
+        host,
+        id,
+        mut mobile,
+        server: saved,
+    } = archive(local, server.secret_key(), case);
+    let mut phone = mobile
         .alfred_replica(1, "/phone", roots, Site::Phone)
         .unwrap();
-    let issued = now_ms();
-    let renewal = Renewal {
-        issued,
-        signatures: vec![phone.attest(issued, &key, issued).unwrap()],
-    };
-    phone.renew(renewal.clone(), issued).unwrap();
-    let store = Mutex::new(Store::new(Journal::new(), |_| Ok(())).unwrap());
+    let store = store(saved);
     let home = Home {
         uid: 1,
         folder: "/home",
         roots,
         store: &store,
     };
-    store
-        .lock()
-        .await
-        .with_replica(1, "/home", roots, Site::Home, |r| r.renew(renewal, issued))
-        .unwrap();
     let (out, inbound) = dial(&reader, &server, ALPN).await;
     let receive = async {
         let (mut send, mut input) = out.accept_bi().await.unwrap();
@@ -210,20 +301,23 @@ async fn exercise(case: Case) {
     })
     .await
     .unwrap();
-    if case == Case::Read {
-        assert_eq!(sent.unwrap(), 2);
+    if matches!(case, Case::Read | Case::Departed | Case::Rejoined) {
+        let count = if case == Case::Read { 2 } else { 1 };
+        assert_eq!(sent.unwrap(), count);
         assert!(finished);
         let lines = std::str::from_utf8(&bytes)
             .unwrap()
             .lines()
             .collect::<Vec<_>>();
-        assert_eq!(lines.len(), 2);
+        assert_eq!(lines.len(), count);
         assert!(
             matches!(serde_json::from_str(lines[0]).unwrap(), History::Quote { text, .. } if text.contains("Example"))
         );
-        assert!(
-            matches!(serde_json::from_str(lines[1]).unwrap(), History::Memory { text, .. } if text == MEMORY)
-        );
+        if case == Case::Read {
+            assert!(
+                matches!(serde_json::from_str(lines[1]).unwrap(), History::Memory { text, .. } if text == MEMORY)
+            );
+        }
     } else {
         let error = sent.unwrap_err();
         assert!(!finished);
@@ -253,7 +347,7 @@ async fn exercise(case: Case) {
                 assert!(error.contains("Invalid Alfred read proof"), "{error}");
                 assert!(bytes.is_empty());
             }
-            Case::Read => unreachable!(),
+            Case::Read | Case::Departed | Case::Rejoined => unreachable!(),
         }
     }
 }
@@ -261,6 +355,12 @@ async fn exercise(case: Case) {
 #[tokio::test]
 async fn loopback_proof_releases_quoted_chat_and_memory_across_short_writes() {
     exercise(Case::Read).await;
+}
+
+#[tokio::test]
+async fn loopback_after_signed_departure_and_renewal_keeps_quotes_but_retires_the_original_facts() {
+    exercise(Case::Departed).await;
+    exercise(Case::Rejoined).await;
 }
 
 #[tokio::test]

@@ -1,7 +1,7 @@
 use super::*;
 use crate::alfred_link::reads;
 use apex_host::{
-    one_alfred::handoff::{page, History},
+    one_alfred::handoff::{fixture_page as page, History},
     test_support::isolated_host_assuming_verified_ui,
     HostPaths,
 };
@@ -113,12 +113,24 @@ fn joined(
     service: Installation<'_>,
     phone: Installation<'_>,
 ) -> ([u8; 16], Journal, Journal, Journal) {
-    let (mut computer, mut mobile, mut server) = (Journal::new(), Journal::new(), Journal::new());
+    let (mut mobile, mut server) = (Journal::new(), Journal::new());
+    let (agreement, computer) = join_computer(service, phone, &mut server, &mut mobile, None);
+    (agreement, computer, server, mobile)
+}
+
+fn join_computer(
+    service: Installation<'_>,
+    phone: Installation<'_>,
+    server: &mut Journal,
+    mobile: &mut Journal,
+    earlier: Option<(Installation<'_>, &mut Journal)>,
+) -> ([u8; 16], Journal) {
+    let mut computer = Journal::new();
     let Site::Computer(device) = service.site else {
         panic!()
     };
     let mut pc = computer
-        .alfred_replica(1, "/source", service.roots, service.site)
+        .alfred_replica(service.uid, service.folder, service.roots, service.site)
         .unwrap();
     let mut main = mobile
         .alfred_replica(1, "/phone", phone.roots, Site::Phone)
@@ -127,6 +139,9 @@ fn joined(
         .alfred_replica(1, "/home", service.roots, Site::Home)
         .unwrap();
     let now = now_ms();
+    while let Some(entry) = main.successor(pc.head()).unwrap() {
+        pc.apply(entry.clone(), now).unwrap();
+    }
     let (attempt, pins) = pc.begin(now).unwrap();
     let other = main.pins_for(device).unwrap();
     let left = PendingMatch::begin(Side::Computer, attempt.binding(&pins).unwrap()).unwrap();
@@ -151,21 +166,32 @@ fn joined(
         .unwrap();
     let change = main.accept_join(join, phone.signer, now).unwrap();
     pc.apply(change.clone(), now).unwrap();
-    home.apply(change, now).unwrap();
-    let renewal = Renewal {
+    home.apply(change.clone(), now).unwrap();
+    let mut renewal = Renewal {
         issued: now,
         signatures: vec![
             main.attest(now, phone.signer, now).unwrap(),
             pc.attest(now, service.signer, now).unwrap(),
         ],
     };
+    if let Some((other, journal)) = earlier {
+        let mut remote = journal
+            .alfred_replica(other.uid, other.folder, other.roots, other.site)
+            .unwrap();
+        remote.apply(change, now).unwrap();
+        renewal
+            .signatures
+            .push(remote.attest(now, other.signer, now).unwrap());
+        remote.renew(renewal.clone(), now).unwrap();
+        journal.committed();
+    }
     pc.renew(renewal.clone(), now).unwrap();
     main.renew(renewal.clone(), now).unwrap();
     home.renew(renewal, now).unwrap();
     computer.committed();
     mobile.committed();
     server.committed();
-    (attempt.id, computer, server, mobile)
+    (attempt.id, computer)
 }
 
 enum Case {
@@ -535,4 +561,6 @@ async fn loopback_wrong_protocol_oversized_proof_and_missing_link_key_cannot_pau
 }
 
 mod chat;
+mod drain;
 mod routing;
+mod signed_status;

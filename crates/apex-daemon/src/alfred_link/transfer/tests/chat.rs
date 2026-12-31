@@ -2,9 +2,10 @@
 //! gesture and inference are fixtures. No provider, renderer or command.
 use super::*;
 use apex_host::{
-    one_alfred::handoff::{exchange_page, HomeChat},
+    one_alfred::handoff::{catchup_page, exchange_page, HomeChat, MAX_CATCHUP_EXCHANGES},
     personal::{CostSource, PersonalAssistantView},
     personal_worker::{ReasonOut, WorkerTools},
+    test_support::protected_fixture_path,
 };
 use apex_provenance::alfred_membership::roster::Target;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -17,6 +18,7 @@ const REPLY: &str = r#"{"reply":"An answer","task":{"argv":["noop"]}}"#;
 enum Scenario {
     LostReceipt,
     Phone,
+    Catchup,
     Interrupted,
     InterruptedAfterUsage,
     Forget,
@@ -219,6 +221,10 @@ async fn conversation(case: Scenario) {
     assert_eq!(sent[0]["digest"].as_array().unwrap().len(), 32);
     assert!(sent[0].get("pending").unwrap().is_null());
     assert!(exchange_page(&dst, &target, queued, |_, _| Ok(())).is_err());
+    assert!(catchup_page(&dst, &target, |_, _| Ok(()))
+        .unwrap()
+        .quotes
+        .is_empty());
     let owner = HomeChat {
         home: &dst,
         store: &home,
@@ -275,7 +281,10 @@ async fn conversation(case: Scenario) {
         assert!(dst.personal_get(&target).unwrap().costs.is_empty());
         return;
     }
-    let answered = matches!(case, Scenario::LostReceipt | Scenario::Phone);
+    let answered = matches!(
+        case,
+        Scenario::LostReceipt | Scenario::Phone | Scenario::Catchup
+    );
     let published = {
         let mut pending = Box::pin(owner.answer_next_ref(&target, &tools));
         tokio::select! {
@@ -354,6 +363,22 @@ async fn conversation(case: Scenario) {
         }
     };
     drop((dst, home));
+    if case == Scenario::Catchup {
+        // Discard the volatile reference. Both ends must reopen from disk.
+        drop(pc);
+        catchup(
+            &temp,
+            &target,
+            &server,
+            &home_saved,
+            (&client, service, &pc_saved),
+            (&mobile, phone, mobile_journal),
+            &tools,
+        )
+        .await;
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        return;
+    }
     let dst = temp.reopen("home");
     let home = home_saved.open(&roots.home);
     let owner = HomeChat {
@@ -457,6 +482,18 @@ async fn conversation(case: Scenario) {
     if !answered {
         // An unconfirmed status appears in history but is never an answer.
         assert!(exchange_page(&dst, &target, queued, |_, _| Ok(())).is_err());
+        if case == Scenario::Interrupted {
+            let mut cursor = reads::CatchupCursor::open(service, None).unwrap();
+            let (sent, read) = tokio::join!(
+                hub.deliver_catchup(incoming.clone(), &dst, &target),
+                reader.receive_catchup(out.clone(), &mut cursor, |rows| {
+                    check(rows);
+                    assert!(matches!(&rows[1], History::Quote {role, ..} if role == "system"));
+                    Ok(())
+                })
+            );
+            assert_eq!((sent.unwrap(), read.unwrap()), (2, 2));
+        }
     }
     if case != Scenario::Phone {
         return;
@@ -526,6 +563,197 @@ async fn conversation(case: Scenario) {
         .unwrap_err()
         .contains("current Alfred membership"));
     assert_eq!(calls.load(Ordering::SeqCst), 1);
+}
+
+// Fill just the isolated, shut-down fixture. Sign each distinct question.
+// Their times run backwards, their statuses interleave, and the oldest
+// question is still pending when a later one has already been presented.
+fn fill_chat(temp: &Temp, source: Installation<'_>) {
+    let file = protected_fixture_path(&temp.0.join("home/saved-chats-v1/personal-assistants.json"));
+    let mut doc: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+    let entries = doc["assistants"][0]["alfredChatV1"].as_array_mut().unwrap();
+    let mut entry = entries[0].clone();
+    let mut note: serde_json::Value =
+        serde_json::from_str(entry["note"]["payload"].as_str().unwrap()).unwrap();
+    let issued = note["issued"].as_u64().unwrap();
+    let expires = note["expires"].as_u64().unwrap();
+    for n in 1..MAX_CATCHUP_EXCHANGES {
+        let age = n as u64 * 1_000;
+        note["issued"] = json!(issued - age);
+        note["expires"] = json!(expires - age);
+        note["id"] = json!(vec![n as u8; 16]);
+        note["text"] = json!(format!("Earlier question {n}"));
+        entry["note"] = json!(sign(source.signer, &note).unwrap());
+        entry["reply"] = if n + 1 == MAX_CATCHUP_EXCHANGES {
+            json!("Waiting")
+        } else {
+            json!({"Unknown": {"at": issued - 1}})
+        };
+        entries.push(entry.clone());
+    }
+    std::fs::write(file, serde_json::to_vec(&doc).unwrap()).unwrap();
+}
+
+async fn catchup(
+    temp: &Temp,
+    target: &str,
+    server: &Endpoint,
+    home_saved: &Saved,
+    (client, service, pc_saved): (&Endpoint, Installation<'_>, &Saved),
+    (mobile, phone, journal): (&Endpoint, Installation<'_>, Journal),
+    tools: &WorkerTools,
+) {
+    let roots = service.roots;
+    let home = home_saved.open(&roots.home);
+    let hub = reads::Home {
+        store: &home,
+        uid: 1,
+        folder: "/home",
+        roots,
+    };
+    let (out, incoming) = dial(client, server, reads::ALPN).await;
+    let mut cursor = reads::CatchupCursor::open(service, None).unwrap();
+    let initial = cursor.checkpoint().unwrap();
+    {
+        let dst = temp.reopen("home");
+        let store = pc_saved.open(&signing_identity(service.signer));
+        let reader = reads::Reader {
+            store: &store,
+            local: service,
+        };
+        let deliver = || hub.deliver_catchup(incoming.clone(), &dst, target);
+
+        // A valid proof and FIN on an ordinary page cannot turn a partial
+        // exchange or memory into a catch-up checkpoint.
+        let (sent, read) = tokio::join!(
+            hub.deliver(incoming.clone(), &dst, target, 0, 1),
+            reader.receive_catchup(out.clone(), &mut cursor, |_| panic!("Incomplete exchange"))
+        );
+        assert!(sent.unwrap() > 0);
+        assert!(read.unwrap_err().contains("Invalid Alfred history"));
+        assert_eq!(cursor.checkpoint().unwrap(), initial);
+
+        // A clean transport acknowledgement can precede a refused display.
+        // The next proof must still present this exact exchange.
+        let (sent, read) = tokio::join!(
+            deliver(),
+            reader.receive_catchup(out.clone(), &mut cursor, |_| Err("Display closed".into()))
+        );
+        assert_eq!(sent.unwrap(), 2);
+        assert_eq!(read.unwrap_err(), "Display closed");
+        assert_eq!(cursor.checkpoint().unwrap(), initial);
+        let (sent, read) = tokio::join!(
+            deliver(),
+            reader.receive_catchup(out.clone(), &mut cursor, |rows| {
+                assert!(store.try_lock().is_err());
+                assert!(matches!(rows,
+                    [History::Quote { text: q, .. }, History::Quote { text: a, .. }]
+                        if q == QUESTION && a == REPLY
+                ));
+                Ok(())
+            })
+        );
+        assert_eq!((sent.unwrap(), read.unwrap()), (2, 2));
+    }
+    let saved = cursor.checkpoint().unwrap();
+    let checkpoint = std::str::from_utf8(&saved).unwrap();
+    assert!(!checkpoint.contains(QUESTION) && !checkpoint.contains("An answer"));
+    assert!(reads::CatchupCursor::open(phone, Some(&saved)).is_err());
+    let other = Installation {
+        folder: "/other",
+        ..service
+    };
+    assert!(reads::CatchupCursor::open(other, Some(&saved)).is_err());
+
+    let store = pc_saved.open(&signing_identity(service.signer));
+    let reader = reads::Reader {
+        store: &store,
+        local: service,
+    };
+    let mut restored = reads::CatchupCursor::open(service, Some(&saved)).unwrap();
+    fill_chat(temp, service);
+    let dst = temp.reopen("home");
+    let deliver = || hub.deliver_catchup(incoming.clone(), &dst, target);
+    let full = 2 * MAX_CATCHUP_EXCHANGES;
+    let (sent, read) = tokio::join!(
+        deliver(),
+        reader.receive_catchup(out.clone(), &mut restored, |rows| {
+            assert!(rows.iter().all(|r| matches!(r, History::Quote {text, ..}
+                if text != QUESTION && text != REPLY && text != MEMORY)));
+            Ok(())
+        })
+    );
+    assert_eq!((sent.unwrap(), read.unwrap()), (full - 2, full - 4));
+
+    // A reset retires the oldest pending question without another model call.
+    dst.personal_conversation_new(target).unwrap();
+    let owner = HomeChat {
+        home: &dst,
+        store: &home,
+        uid: 1,
+        folder: "/home",
+        roots,
+    };
+    assert_eq!(owner.answer_next(target, tools).await, Ok(false));
+    let (sent, read) = tokio::join!(
+        deliver(),
+        reader.receive_catchup(out.clone(), &mut restored, |rows| {
+            assert!(matches!(rows,
+                [History::Quote {text, ..}, History::Quote {role, ..}]
+                    if text == &format!("Earlier question {}", MAX_CATCHUP_EXCHANGES - 1)
+                        && role == "system"
+            ));
+            Ok(())
+        })
+    );
+    assert_eq!((sent.unwrap(), read.unwrap()), (full, 2));
+    let saved = restored.checkpoint().unwrap();
+    let mut complete = reads::CatchupCursor::open(service, Some(&saved)).unwrap();
+    let (sent, read) = tokio::join!(
+        deliver(),
+        reader.receive_catchup(out.clone(), &mut complete, |_| panic!("Duplicate replay"))
+    );
+    assert_eq!((sent.unwrap(), read.unwrap()), (full, 0));
+
+    // The phone missed all earlier streams. It gets the entire bounded set.
+    let phone_saved = Saved::new(journal);
+    let phone_store = phone_saved.open(&roots.phone);
+    let mobile_reader = reads::Reader {
+        store: &phone_store,
+        local: phone,
+    };
+    let mut mobile_cursor = reads::CatchupCursor::open(phone, None).unwrap();
+    let (peer, channel) = dial(mobile, server, reads::ALPN).await;
+    let (sent, read) = tokio::join!(
+        hub.deliver_catchup(channel.clone(), &dst, target),
+        mobile_reader.receive_catchup(peer.clone(), &mut mobile_cursor, |rows| {
+            assert_eq!(rows.len(), full);
+            Ok(())
+        })
+    );
+    assert_eq!((sent.unwrap(), read.unwrap()), (full, full));
+
+    store
+        .try_lock()
+        .unwrap()
+        .with_replica(1, "/source", roots, service.site, |r| r.off())
+        .unwrap();
+    let (sent, read) = tokio::join!(
+        deliver(),
+        reader.receive_catchup(out.clone(), &mut complete, |_| panic!(
+            "Presented after local Off"
+        ))
+    );
+    assert!(sent.is_err());
+    assert!(read.unwrap_err().contains("not current"));
+    assert_eq!(complete.checkpoint().unwrap(), saved);
+}
+
+#[tokio::test]
+async fn per_reader_catchup_handles_failed_display_restart_late_completion_full_queue_and_local_off(
+) {
+    conversation(Scenario::Catchup).await;
 }
 
 #[tokio::test]

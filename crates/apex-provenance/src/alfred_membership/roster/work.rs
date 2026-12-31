@@ -27,6 +27,30 @@ impl Replica<'_> {
             (Site::Computer(d), false) if d.service == scope.machine => (),
             _ => return Err("Wrong Alfred message endpoint".into()),
         }
+        self.check_original_member(scope, issued_on, now)
+    }
+
+    /// On the target, verify the origin of a forwarded request separately
+    /// from the home link. This does not grant local Send or work authority.
+    pub fn check_forwarded_sender(
+        &mut self,
+        link: &Link,
+        peer: Key,
+        binding: Key,
+        scope: Scope,
+        issued_on: Head,
+        now: u64,
+    ) -> Result<(), String> {
+        self.check_work_link(link, peer, binding, false, now)?;
+        self.check_original_member(scope, issued_on, now)
+    }
+
+    fn check_original_member(
+        &mut self,
+        scope: Scope,
+        issued_on: Head,
+        now: u64,
+    ) -> Result<(), String> {
         if self.current_until(now)?.is_none() {
             return Err("Alfred membership is no longer current".into());
         }
@@ -90,6 +114,19 @@ impl Replica<'_> {
             .map(|(key, member)| (*key, self.work_scope(member)))
             .collect();
         Ok((self.roots.home, routes))
+    }
+
+    /// Native routing hint only. Each new stream still needs its own proof.
+    pub fn work_endpoint(&mut self, target: Scope, now: u64) -> Result<Key, String> {
+        if self.site != Site::Home || self.current_until(now)?.is_none() {
+            return Err("Expected a current Alfred home".into());
+        }
+        self.view()
+            .members
+            .get(&target.machine)
+            .filter(|m| self.work_scope(m) == target)
+            .map(|m| m.device.endpoint)
+            .ok_or_else(|| "Changed Alfred work agreement".into())
     }
 
     /// The native caller supplies the peer and exporter from the same

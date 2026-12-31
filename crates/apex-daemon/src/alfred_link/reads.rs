@@ -12,7 +12,7 @@ use iroh::endpoint::Connection;
 mod delivery;
 mod reader;
 pub use delivery::Home;
-pub use reader::Reader;
+pub use reader::{CatchupCursor, Reader};
 
 pub const ALPN: &[u8] = b"apex-deck/alfred-read/1";
 const LABEL: &[u8] = b"EXPORTER-apex-deck-alfred-read-v1";

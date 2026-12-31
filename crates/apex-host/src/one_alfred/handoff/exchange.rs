@@ -455,7 +455,12 @@ impl Handoff {
             if m.route != self.pins {
                 return Err("Changed Alfred handoff".into());
             }
-            Ok(Reconcile::pending(source, a, &m, &acknowledged)?.0)
+            let urgent = Reconcile::pending(source, a, &m, &acknowledged)?.0;
+            // An unreadable outbox must never hold up a memory withdrawal.
+            if !urgent {
+                self.discard_expired(a, now())?;
+            }
+            Ok(urgent)
         })?;
         if urgent {
             return self.prepare_reconcile(source, channel, sign).map(Some);

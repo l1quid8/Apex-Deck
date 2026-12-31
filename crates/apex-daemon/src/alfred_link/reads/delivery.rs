@@ -4,7 +4,7 @@
 use super::{Connection, Gate, Item, Pending, Read, Replica, MAX_PROOF_BYTES};
 use crate::alfred_link::WAIT;
 use apex_host::{
-    one_alfred::handoff::{exchange_page, page, History, MessageRef},
+    one_alfred::handoff::{catchup_page, exchange_page, page, History, MessageRef},
     Host,
 };
 use apex_provenance::{
@@ -57,6 +57,7 @@ pub struct Home<'a, F> {
 enum Selection {
     History { from: usize, size: usize },
     Exchange(MessageRef),
+    Catchup,
 }
 
 // A plain SendStream implicitly finishes on drop, even after a partial
@@ -144,6 +145,17 @@ impl<F: FnMut(&mut Journal) -> Result<(), String>> Home<'_, F> {
             .await
     }
 
+    /// Rebuild the terminal exchanges on every authorized stream, including
+    /// after a restart. Only the reader knows which ones it has presented.
+    pub async fn deliver_catchup(
+        &self,
+        connection: Connection,
+        host: &Host,
+        id: &str,
+    ) -> Result<usize, String> {
+        self.send(connection, host, id, Selection::Catchup).await
+    }
+
     async fn send(
         &self,
         connection: Connection,
@@ -154,19 +166,23 @@ impl<F: FnMut(&mut Journal) -> Result<(), String>> Home<'_, F> {
         let (mut gate, mut output) = timeout(WAIT, self.prove(connection))
             .await
             .map_err(|_| "Alfred read proof timed out")??;
-        let authorize = |alfred, home| {
-            self.access(|roster| {
-                if roster.read_home()? != (alfred, home) {
+        let history = self.access(|roster| {
+            let owner = roster.read_home()?;
+            let authorize = |alfred, home| {
+                if owner != (alfred, home) {
                     return Err("Wrong Alfred history for this home".into());
                 }
-                gate.checked(roster, Read::Chat, |_| Ok(()))?;
-                gate.checked(roster, Read::Memory, |_| Ok(()))
-            })
-        };
-        let history = match selection {
-            Selection::History { from, size } => page(host, id, from, size, authorize)?,
-            Selection::Exchange(message) => exchange_page(host, id, message, authorize)?,
-        };
+                Ok(())
+            };
+            let history = match selection {
+                Selection::History { from, size } => page(host, id, from, size, roster)?,
+                Selection::Exchange(message) => exchange_page(host, id, message, authorize)?,
+                Selection::Catchup => catchup_page(host, id, authorize)?,
+            };
+            gate.checked(roster, Read::Chat, |_| Ok(()))?;
+            gate.checked(roster, Read::Memory, |_| Ok(()))?;
+            Ok(history)
+        })?;
 
         for row in history.quotes.iter().chain(&history.memories) {
             let item = match row {

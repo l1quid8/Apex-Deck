@@ -1,0 +1,137 @@
+//! Join the two durable records by the full signed request. The work queue
+//! always commits before chat. A disconnected worker cannot make a result
+//! visible, and a lost chat save never needs a second work attempt.
+use super::*;
+use status_request::Resolution;
+
+const EXPIRED: &str = "That status check expired. Ask again to check the thread.";
+
+impl Home<'_> {
+    // The caller holds the assistant folder lock. A reset or pause must
+    // stop even an already prepared request while it is blocked on I/O.
+    pub(super) fn check_chat(&self, home: &mut Replica<'_>, status: &Status) -> Result<(), String> {
+        if let Some(note) = status.verify_request()? {
+            note.check_waiting(self.host, status.job.ticket()?.content)?;
+            home.check_message_origin(note.origin, note.head, true, crate::personal::now())?;
+        }
+        Ok(())
+    }
+
+    /// Inventory cannot create a request. Re-read the signed chat and the
+    /// durable queue on every pass, including after an uncertain save.
+    pub fn reconcile_chat(
+        &self,
+        home: &mut Replica<'_>,
+        assistant: &str,
+        offers: &[Offer],
+    ) -> Result<Vec<(Ticket, Key)>, String> {
+        use crate::personal::now;
+        let binding: Key = Sha256::digest(assistant.as_bytes()).into();
+        let offers: Vec<_> = offers
+            .iter()
+            .filter(|hint| hint.assistant == binding)
+            .cloned()
+            .collect();
+        self.host.change_assistant(assistant, |a| {
+            let (mut ledger, members) = self.refresh(home, now())?;
+            let mut waiting = vec![];
+            let mut changed = false;
+            status_request::reconcile(a, |intent, note, active, bound| {
+                // The signed note contains a fresh random nonce. Derive both
+                // identifiers from it so a retry after an older queue restore
+                // cannot mint another ticket or spend another authorization.
+                let mut request = [0; 16];
+                request.copy_from_slice(&note.digest[..16]);
+                let retired = !active || members.get(&note.origin.machine) != Some(&note.origin);
+                if !retired {
+                    home.check_message_origin(note.origin, note.head, true, now())?;
+                }
+                let i = match ledger.entries.iter().position(|e| e.request == request) {
+                    Some(i) => i,
+                    // Missing evidence after the chat saw a route. Never
+                    // pick another machine, even with a fresh set of offers.
+                    None if retired || bound.is_some() => return Ok(Some(Resolution::Unknown)),
+                    None => {
+                        let at = now();
+                        if at.saturating_sub(note.issued) >= DAY {
+                            return Ok(Some(Resolution::Answer(EXPIRED)));
+                        }
+                        let mut status = match plan(home, &offers, &note.thread, note.issued, at)? {
+                            Plan::Ask => return Ok(None),
+                            Plan::Wait(s) | Plan::Send(s) => s,
+                        };
+                        if ledger.entries.len() >= MAX_JOBS {
+                            // Do not block reconciliation of older completions.
+                            return Ok(None);
+                        }
+                        status.job.id = request;
+                        status.job.authorization.copy_from_slice(&note.digest[16..]);
+                        status.job.intent = Some(note.digest);
+                        status.request = Some(intent);
+                        let ticket = status.job.ticket()?;
+                        ledger.entries.push(Entry {
+                            request,
+                            status,
+                            ticket,
+                            state: State::Queued,
+                        });
+                        changed = true;
+                        ledger.entries.len() - 1
+                    }
+                };
+                let e = &mut ledger.entries[i];
+                if e.status.job.intent != Some(note.digest) {
+                    return Err("Conflicting Alfred status request".into());
+                }
+                let scope = e.ticket.scope;
+                if retired
+                    || members.get(&scope.machine) != Some(&scope)
+                    || matches!(e.state, State::Retired)
+                    || match bound {
+                        Some(key) => *key != e.ticket.content,
+                        None => !matches!(e.state, State::Queued),
+                    }
+                {
+                    e.state = State::Retired;
+                    changed = true;
+                    return Ok(Some(Resolution::Unknown));
+                }
+                *bound = Some(e.ticket.content);
+                let peer = home.work_endpoint(scope, now())?;
+                if let State::Finished {
+                    report,
+                    acknowledged: true,
+                    expired,
+                } = &e.state
+                {
+                    // load() verified this exact ticket, signer and result.
+                    let answer = match &report.result {
+                        Outcome::Done(s) if s == "working" => {
+                            Resolution::Answer("The thread is working.")
+                        }
+                        Outcome::Done(s) if s == "idle" => {
+                            Resolution::Answer("The thread is idle.")
+                        }
+                        Outcome::Stopped if *expired => Resolution::Answer(EXPIRED),
+                        Outcome::Stopped => Resolution::Answer("The status check was stopped."),
+                        Outcome::Unknown => Resolution::Unknown,
+                        _ => return Err("Invalid Alfred status answer".into()),
+                    };
+                    // Confirm a potentially uncertain final save before the
+                    // chat may reference it, even if no new entry was added.
+                    changed = true;
+                    return Ok(Some(answer));
+                }
+                waiting.push((e.ticket, peer));
+                Ok(None)
+            })?;
+            if changed {
+                self.save(&ledger)?;
+            }
+            if home.current_until(now())?.is_none() {
+                return Err("Expired Alfred status membership".into());
+            }
+            Ok(waiting)
+        })
+    }
+}

@@ -1,3 +1,4 @@
+use super::fixture_page as page;
 use super::*;
 use crate::personal::{tests::delivery_machine, Fact, FactKind, PersonalAssistantView};
 use crate::HostPaths;
