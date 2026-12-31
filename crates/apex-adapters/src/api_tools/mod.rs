@@ -133,10 +133,14 @@ impl std::fmt::Debug for ToolImage {
 pub(crate) struct ToolReply {
     pub text: String,
     pub images: Vec<ToolImage>,
+    /// A display limit or a file tool's own cap omitted requested data.
+    text_cut: bool,
+    /// File data ends here when an ordinary display includes a generated notice.
+    data_end: Option<usize>,
 }
 
 impl From<String> for ToolReply {
-    fn from(text: String) -> Self { Self { text, images: Vec::new() } }
+    fn from(text: String) -> Self { Self { text, images: Vec::new(), text_cut: false, data_end: None } }
 }
 
 impl From<&str> for ToolReply {
@@ -226,6 +230,15 @@ enum Need {
 
 impl<'a> Turn<'a> {
     pub fn new(tools: &'a ToolBox, access: Access, plan: bool, own: Access, approver: &'a dyn Approver, progress: ProgressSink<'a>) -> Self {
+        Self::with_tool_inventory(tools, access, plan, own, approver, progress, true)
+    }
+
+    /// A host-owned CLI bridge can serve its own tools without loading user or project MCP servers.
+    pub(crate) fn for_cli_bridge(tools: &'a ToolBox, access: Access, plan: bool, own: Access, approver: &'a dyn Approver, progress: ProgressSink<'a>) -> Self {
+        Self::with_tool_inventory(tools, access, plan, own, approver, progress, false)
+    }
+
+    fn with_tool_inventory(tools: &'a ToolBox, access: Access, plan: bool, own: Access, approver: &'a dyn Approver, progress: ProgressSink<'a>, discover_servers: bool) -> Self {
         // Review permissions belong to this turn, including child Code Mode calls.
         let review = approver.read_only_review();
         let access = if review { Access::Read } else { access };
@@ -233,7 +246,7 @@ impl<'a> Turn<'a> {
         // Plan mode can resume the saved access after approval. A scoped Read
         // turn has no such transition and must also use Read for its children.
         let own = if !plan && access == Access::Read { Access::Read } else { own };
-        let servers = if review || tools.computer_only || tools.linked_threads_only || approver.print_scope().is_some() {
+        let servers = if !discover_servers || review || tools.computer_only || tools.linked_threads_only || approver.print_scope().is_some() {
             Vec::new()
         } else {
             tools.mcp.servers(tools.env.cwd.as_deref(), Some(own))
@@ -351,7 +364,7 @@ impl<'a> Turn<'a> {
         });
         out.push_str("For multistep work, maintain a checklist with todo_write. Send the whole list before substantive work, mark the current item in_progress, and update completed items as you finish them. Never mark unfinished work completed or invent a plan that you cannot carry out. Simple answers and one-step tasks do not need a checklist. Follow the person's explicit directions about planning and checklists.\n");
         if self.tools.code_mode_policy.enabled() {
-            out.push_str("For a multi-file task, deck_code_mode can batch file calls and filter intermediate results before they enter your context. Write one short plan: a single forEach call covers any number of files. It runs up to four independent reads at a time, with ordered writes, per-child permissions and batch-only retention. Metrics are bytes, not tokens.\n");
+            out.push_str(crate::code_mode_mcp::HINT);
         }
         if self.skills().is_some() {
             out.push_str(SKILLS_HINT);
@@ -635,9 +648,9 @@ impl<'a> Turn<'a> {
         };
         let started = Instant::now();
         let (mut step, outcome) = self.dispatch(call, &arguments).await;
-        let (text, images, failed, code) = match outcome {
-            Ok(Done { text, images, failed, code }) => (text, images, failed, code),
-            Err(why) => (why, Vec::new(), true, None),
+        let Done { text, images, failed, code, extent } = match outcome {
+            Ok(done) => done,
+            Err(why) => Done { failed: true, ..Done::text(why) },
         };
         step.status = if failed { StepStatus::Failed } else { StepStatus::Done };
         step.exit_code = code;
@@ -648,7 +661,13 @@ impl<'a> Turn<'a> {
             step.output = Some(shown);
         }
         (self.progress)(Progress::Work(&step));
-        (ToolReply { text: cut_result(&text), images }, !failed)
+        let (text, text_cut) = cut_result(text);
+        let text_cut = text_cut || matches!(extent, files::Extent::Shortened);
+        let data_end = match extent {
+            files::Extent::DataTo(end) if !text_cut => Some(end),
+            _ => None,
+        };
+        (ToolReply { text, images, text_cut, data_end }, !failed)
     }
 
     async fn dispatch(&mut self, call: &ToolCall, args: &Value) -> (WorkStep, Result<Done, String>) {
@@ -772,7 +791,7 @@ impl<'a> Turn<'a> {
                 })
                 .await
                 .unwrap_or_else(|e| Err(format!("The search failed: {e}")));
-                (step, result.map(Done::text))
+                (step, result.map(|file| Done { extent: file.extent, ..Done::text(file.text) }))
             }
             "write_file" | "edit_file" => self.change(call, args).await,
             "run_command" => self.command(call, args).await,
@@ -791,7 +810,7 @@ impl<'a> Turn<'a> {
                         shell::State::Stopped => ("stopped".to_string(), None),
                     };
                     let body = if text.is_empty() { "(no new output)".to_string() } else { text };
-                    Done { text: format!("{id} (`{command}`): {status}.\n{body}"), images: Vec::new(), failed: false, code }
+                    Done { code, ..Done::text(format!("{id} (`{command}`): {status}.\n{body}")) }
                 });
                 (step, result)
             }
@@ -998,7 +1017,7 @@ impl<'a> Turn<'a> {
             if finished.leftovers_stopped {
                 text.push_str("\n[something it started kept running and was stopped; to keep a process running, use background]");
             }
-            Done { text, images: Vec::new(), failed: finished.timed_out || finished.code != Some(0), code: finished.code }
+            Done { failed: finished.timed_out || finished.code != Some(0), code: finished.code, ..Done::text(text) }
         });
         (step, result)
     }
@@ -1093,6 +1112,7 @@ impl<'a> Turn<'a> {
             images: if self.can_read_images { result.images } else { Vec::new() },
             failed: result.is_error,
             code: None,
+            extent: files::Extent::Complete,
         });
         (step, result)
     }
@@ -1166,27 +1186,26 @@ struct Done {
     images: Vec<ToolImage>,
     failed: bool,
     code: Option<i32>,
+    extent: files::Extent,
 }
 
 impl Done {
     fn text(text: impl Into<String>) -> Self {
-        Self { text: text.into(), images: Vec::new(), failed: false, code: None }
+        Self { text: text.into(), images: Vec::new(), failed: false, code: None, extent: files::Extent::Complete }
     }
 }
 
 /// A tool result cut to what the model is given: the start and the end.
-fn cut_result(text: &str) -> String {
-    if text.chars().count() <= RESULT_MAX {
-        return text.to_string();
+fn cut_result(text: String) -> (String, bool) {
+    let chars = text.chars().count();
+    if chars <= RESULT_MAX {
+        return (text, false);
     }
     let half = RESULT_MAX / 2;
-    let head: String = text.chars().take(half).collect();
-    let tail: String = {
-        let chars: Vec<char> = text.chars().collect();
-        chars[chars.len() - half..].iter().collect()
-    };
-    let cut = text.chars().count() - 2 * half;
-    format!("{head}\n… {cut} characters cut …\n{tail}")
+    let head_end = text.char_indices().nth(half).unwrap().0;
+    let tail_start = text.char_indices().rev().nth(half - 1).unwrap().0;
+    let cut = chars - 2 * half;
+    (format!("{}\n… {cut} characters cut …\n{}", &text[..head_end], &text[tail_start..]), true)
 }
 
 /// What a bot without tools is told, so it doesn't pretend.
@@ -1839,7 +1858,8 @@ done
     #[test]
     fn long_results_keep_their_start_and_end() {
         let text = format!("{}{}", "a".repeat(RESULT_MAX), "b".repeat(100));
-        let cut = cut_result(&text);
+        let (cut, shortened) = cut_result(text);
+        assert!(shortened);
         assert!(cut.starts_with('a') && cut.ends_with('b') && cut.contains("characters cut"));
     }
 

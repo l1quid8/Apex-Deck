@@ -155,6 +155,9 @@ pub(crate) struct EventReader {
     known_helpers: HashSet<String>,
     /// Antigravity child conversation IDs mapped to the launch rows in this turn.
     antigravity_helpers: HashMap<String, String>,
+    /// Complete (fresh, cached) counters by response step for older agy result frames
+    /// that omit the cache counter. An unindexed or incomplete step prevents reconstruction.
+    antigravity_step_usage: HashMap<Option<u64>, Option<(u64, u64)>>,
 }
 
 impl EventReader {
@@ -198,6 +201,7 @@ impl EventReader {
             grok: GrokProgress::default(),
             known_helpers: HashSet::new(),
             antigravity_helpers: HashMap::new(),
+            antigravity_step_usage: HashMap::new(),
         }
     }
 
@@ -1448,12 +1452,14 @@ impl EventReader {
                     Some("tool") => self.antigravity_tool(step, steps),
                     Some("subagent") => self.antigravity_subagents(step, steps),
                     Some("agent_response") => {
-                        if let Some(usage) = step.get("usage") {
-                            let input = usage["input_tokens"].as_u64().unwrap_or(0);
-                            let cache = usage["cache_read_tokens"].as_u64().unwrap_or(0);
-                            if input + cache > 0 {
-                                self.last_request = Some((input + cache, String::new()));
-                            }
+                        let index = step["step_index"].as_u64();
+                        let saved = self.antigravity_step_usage.entry(index).or_default();
+                        if step["state"] == "DONE" {
+                            let usage = &step["usage"];
+                            let counts = usage["input_tokens"].as_u64().zip(usage["cache_read_tokens"].as_u64());
+                            if index.is_some() { *saved = counts; }
+                            self.last_request = counts.and_then(|(fresh, cached)| fresh.checked_add(cached))
+                                .map(|total| (total, String::new()));
                         }
                     }
                     _ => {}
@@ -1481,14 +1487,21 @@ impl EventReader {
                             self.final_text = Some(format!("Stopped: this access level does not allow {}.", denied.join(", ")));
                         }
                     }
-                    if let Some(usage) = res.get("usage") {
-                        if let Some(inp) = usage["input_tokens"].as_u64() {
-                            self.input_tokens = Some(inp);
-                        }
-                        if let Some(out) = usage["output_tokens"].as_u64() {
-                            self.output_tokens = Some(out);
-                        }
-                    }
+                    // agy reports fresh input separately from cache reads. The final
+                    // frame is cumulative; add its cache once, without also adding per-step usage.
+                    let usage = &res["usage"];
+                    let fresh = usage["input_tokens"].as_u64();
+                    self.cached_input_tokens = usage["cache_read_tokens"].as_u64().or_else(|| {
+                        let steps = &self.antigravity_step_usage;
+                        if steps.is_empty() || res["num_turns"].as_u64().is_some_and(|n| n != steps.len() as u64) { return None; }
+                        let (step_fresh, cached) = steps.values().try_fold((0u64, 0u64), |(f, c), counts| {
+                            let (input, cache) = (*counts)?;
+                            Some((f.checked_add(input)?, c.checked_add(cache)?))
+                        })?;
+                        (Some(step_fresh) == fresh).then_some(cached)
+                    });
+                    self.input_tokens = fresh.zip(self.cached_input_tokens).and_then(|(f, c)| f.checked_add(c));
+                    self.output_tokens = usage["output_tokens"].as_u64();
                     let used = self.last_request.as_ref().map(|(t, _)| *t).or(self.input_tokens);
                     if let Some(used) = used {
                         steps.push(Step::Context(ContextUse { estimated: false,
@@ -2693,7 +2706,9 @@ mod tests {
         let outcome = reader.outcome();
 
         assert_eq!(outcome.text, "Let me check the file.\nDone!\n");
-        assert_eq!(outcome.input_tokens, Some(27000));
+        assert_eq!(outcome.input_tokens, Some(28000));
+        assert_eq!(outcome.cached_input_tokens, Some(1000));
+        assert_eq!(outcome.input_tokens.zip(outcome.cached_input_tokens).and_then(|(i,c)| i.checked_sub(c)), Some(27000));
         assert_eq!(outcome.output_tokens, Some(70));
         assert!(outcome.error.is_none());
 
@@ -2708,6 +2723,28 @@ mod tests {
                 window_tokens: 1_000_000,
             }]
         );
+    }
+
+    #[test]
+    fn antigravity_cumulative_cache_takes_precedence_and_missing_coverage_stays_unknown() {
+        let step = json!({"event":"step_update","step_update":{"step_index":0,"state":"DONE","step_type":"agent_response",
+            "usage":{"input_tokens":10,"cache_read_tokens":6}}});
+        let outcome = |usage: Value, rounds: usize| {
+            let mut reader = EventReader::new(OutputFormat::AntigravityStream, None);
+            // A repeated step is an update, not another model invocation.
+            for event in [&step, &step, &json!({"event":"result","result":{"status":"SUCCESS","response":"ok","num_turns":rounds,"usage":usage}})] {
+                reader.push(&(event.to_string() + "\n"));
+            }
+            reader.outcome()
+        };
+        let usage = outcome(json!({"input_tokens":10,"cache_read_tokens":7}), 1);
+        assert_eq!((usage.input_tokens, usage.cached_input_tokens), (Some(17), Some(7)));
+        let legacy = outcome(json!({"input_tokens":10}), 1);
+        assert_eq!((legacy.input_tokens, legacy.cached_input_tokens), (Some(16), Some(6)));
+        for unknown in [outcome(json!({"input_tokens":10}), 2), outcome(json!({"input_tokens":11}), 1)] {
+            assert_eq!((unknown.input_tokens, unknown.cached_input_tokens), (None, None));
+        }
+        assert_eq!(outcome(json!({"input_tokens":u64::MAX,"cache_read_tokens":1}), 1).input_tokens, None);
     }
 
     #[test]

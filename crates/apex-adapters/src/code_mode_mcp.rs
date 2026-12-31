@@ -11,7 +11,13 @@ const ENDPOINT: &str = "APEX_CODE_MODE_ENDPOINT";
 const TOKEN: &str = "APEX_CODE_MODE_TOKEN";
 const MAX: u64 = 131_072;
 pub(crate) const SERVER: &str = "apex-code-mode";
-pub(crate) const HINT: &str = "\nApex Code Mode is available through the apex-code-mode MCP server's deck_code_mode tool. Use ordinary tools when one search or one file answers the question. Use a compact batch for dependent operations or to reduce large intermediate results before they enter context. Each operation still follows Deck permissions; declined operations must not be retried. This is a bounded JSON plan, not JavaScript.\n";
+pub(crate) const HINT: &str = concat!(
+    "\nUse an ordinary read or search when it answers the question in one call. ",
+    "For large multi-file counts, totals or grouped summaries, use deck_code_mode when one bounded JSON plan ",
+    "can discover the inputs, read them with forEach, and return just the requested aggregates. ",
+    "Put discovery in an earlier stage than the reads that depend on it. ",
+    "Each child follows Deck permissions. Never retry a declined operation.\n",
+);
 
 pub(crate) const SKILLS_HINT: &str = "\nDeck keeps skills: short guides for particular kinds of work, some written by the person. When a task clearly calls for one that isn't already attached, find it with the apex-code-mode MCP server's search_skills tool and read it with load_skill, giving your reason. Load at most a few, and none for simple questions.\n";
 

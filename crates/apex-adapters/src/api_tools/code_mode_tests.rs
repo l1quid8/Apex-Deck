@@ -30,6 +30,65 @@ async fn code_mode_advertised_invoice_example_runs_as_written() {
 }
 
 #[tokio::test]
+async fn code_mode_never_counts_a_display_excerpt_as_the_whole_file() {
+    let dir = scratch("code-mode-shortened-input");
+    let noise = format!("note {}\n", "x".repeat(480)).repeat(42);
+    std::fs::write(dir.join("log"), format!("{noise}ITEM {{\"n\":1}}\n{noise}")).unwrap();
+    let tools = toolbox(&dir);
+    let answers = approver(Decision::Reject);
+    let progress = |_: Progress<'_>| {};
+    let mut turn = Turn::new(&tools, Access::Read, false, Access::Read, &answers, &progress);
+    let count = json!([{"op":"jsonLines","prefix":"ITEM "},{"op":"length"}]);
+    let stages = json!([[
+        {"id":"all","tool":"read_file","args":{"path":"log"}},
+        {"id":"page","tool":"read_file","args":{"path":"log","offset":43,"limit":1}}
+    ]]);
+    let result = turn.run(&call("deck_code_mode", plan(stages, json!({
+        "all":{"$ref":"all","pipe":count}, "page":{"$ref":"page","pipe":count}
+    })))).await;
+    let report: Value = serde_json::from_str(&result.text).unwrap();
+    assert_eq!(report["status"], "partial");
+    assert_eq!(report["output"], json!({"all":null,"page":1}));
+    assert_eq!(report["steps"][0]["outputCut"], true);
+    assert!(report["unavailable"][0]["reason"].as_str().unwrap().contains("smaller read ranges"));
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[tokio::test]
+async fn code_mode_counts_requested_pages_and_rejects_incomplete_file_results() {
+    let dir = scratch("code-mode-file-caps");
+    std::fs::write(dir.join("paged"), "x\n".repeat(2001)).unwrap();
+    std::fs::write(dir.join("wide"), "x".repeat(2001)).unwrap();
+    // These are ordinary file contents. Their spelling cannot mark a result as cut.
+    let notices = "(lines 1 to 1 of 2; read again with offset 2 for more)\n… [line cut]\n";
+    std::fs::write(dir.join("notices"), notices).unwrap();
+    let tools = toolbox(&dir);
+    let answers = approver(Decision::Reject);
+    let progress = |_: Progress<'_>| {};
+    let mut turn = Turn::new(&tools, Access::Read, false, Access::Read, &answers, &progress);
+    let stages = json!([[
+        {"id":"default","tool":"read_file","args":{"path":"paged"}},
+        {"id":"page","tool":"read_file","args":{"path":"paged","offset":2,"limit":3}},
+        {"id":"wide","tool":"read_file","args":{"path":"wide","limit":1}},
+        {"id":"cap","tool":"grep","args":{"path":"paged","pattern":"x","output_mode":"content","max_results":2}},
+        {"id":"linecap","tool":"grep","args":{"path":"wide","pattern":"x","output_mode":"content"}},
+        {"id":"missing","tool":"grep","args":{"path":"paged","pattern":"missing"}},
+        {"id":"notices","tool":"read_file","args":{"path":"notices"}}
+    ]]);
+    let output: serde_json::Map<_, _> = ["default", "page", "wide", "cap", "linecap", "missing", "notices"]
+        .into_iter().map(|id| (id.to_owned(), json!({"$ref":id,"pipe":[{"op":"lines"},{"op":"length"}]}))).collect();
+    let result = turn.run(&call("deck_code_mode", plan(stages, Value::Object(output)))).await;
+    let report: Value = serde_json::from_str(&result.text).unwrap();
+    assert_eq!(report["status"], "partial");
+    assert_eq!(report["output"], json!({"default":null,"page":3,"wide":null,"cap":null,"linecap":null,"missing":0,"notices":2}));
+    assert_eq!(report["unavailable"].as_array().unwrap().len(), 4);
+    for i in [0, 2, 3, 4] {
+        assert_eq!(report["steps"][i]["outputCut"], true);
+    }
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[tokio::test]
 async fn global_off_hides_code_mode_and_refuses_stale_calls_without_affecting_reads() {
     let dir = scratch("code-mode-global-off");
     std::fs::create_dir_all(dir.join("saved-chats-v1")).unwrap();

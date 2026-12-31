@@ -13,10 +13,14 @@ use std::{
 
 #[derive(Default)]
 struct BatchReads {
-    denied: Mutex<Vec<String>>,
+    denied: Mutex<Vec<ActionKind>>,
 }
 #[async_trait::async_trait]
 impl Approver for BatchReads {
+    fn access_denied(&self, action: ProposedAction) {
+        self.denied.lock().unwrap().push(action.kind);
+    }
+
     async fn decide(&self, action: ProposedAction) -> Decision {
         let args: Value = serde_json::from_str(&action.detail).unwrap_or_default();
         if action.kind == ActionKind::Tool
@@ -39,7 +43,7 @@ impl Approver for BatchReads {
         {
             Decision::Approve
         } else {
-            self.denied.lock().unwrap().push(action.title);
+            self.access_denied(action);
             Decision::Reject
         }
     }
@@ -99,15 +103,16 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let started = Instant::now();
     let record = |progress: Progress<'_>| {
         if let Progress::Work(step) = progress {
-            let native_status = step
+            let report = step
                 .output
                 .as_deref()
                 .and_then(|text| serde_json::from_str::<Value>(text).ok())
-                .filter(|report| report["runtime"] == "native")
-                .map(|report| report["status"].clone());
+                .filter(|report| report["runtime"] == "native" && step.label == "Run Code Mode batch");
             steps.lock().unwrap().push(json!({
                 "key": step.key, "kind": step.kind, "label": step.label,
-                "status": step.status, "native_status": native_status
+                "status": step.status, "output_cut": step.output_cut, "native_status": report.as_ref().map(|r| &r["status"]),
+                "native_metrics": report.as_ref().map(|r| &r["metrics"]),
+                "native_steps": report.as_ref().map(|r| &r["steps"])
             }));
         }
     };
