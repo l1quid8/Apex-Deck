@@ -364,10 +364,34 @@ test('settings changes reach subscribers without altering their payload', async 
 
 test('every method is accounted for in this file', () => {
   const backend = commandBackend(recording(), stubShell());
-  const known = new Set([...COMMANDS.map(c => c[0]), ...SHELL_KEYS, 'onPtyData', 'onPtyExit', 'onRoomEvent', 'onRoomRunnerChanged', 'onSessionChanged', 'onSettingsChanged', 'onThreadCatalogChanged', 'onAssistantTasksChanged',
+  const known = new Set([...COMMANDS.map(c => c[0]), ...SHELL_KEYS, 'onPtyData', 'onPtyExit', 'onRoomEvent', 'onRoomRunnerChanged', 'onRoomBackgroundCommandsChanged', 'onSessionChanged', 'onSettingsChanged', 'onThreadCatalogChanged', 'onAssistantTasksChanged',
     'onAssistantNavigate', 'onAssistantStream', 'onAssistantChanged', 'onFinanceChanged', 'onSkillsChanged', 'onAutoResetsChanged', 'onProvidersChanged',
-    'saveAttachment', 'readAttachment', 'call', 'demo', 'supports', 'quitStopsWork', 'apiModels', 'apiBalance', 'apiQuote', 'modelMetrics', 'roomBotModels', 'agentBotModels', 'roomBotBalance', 'roomPlanReset', 'ptyList', 'ptyAttach', 'ptyRename', 'onPtyRenamed', 'phone', 'roomRunnersList']);
+    'saveAttachment', 'readAttachment', 'call', 'demo', 'supports', 'quitStopsWork', 'apiModels', 'apiBalance', 'apiQuote', 'modelMetrics', 'roomBotModels', 'agentBotModels', 'roomBotBalance', 'roomPlanReset', 'ptyList', 'ptyAttach', 'ptyRename', 'onPtyRenamed', 'phone', 'roomRunnersList', 'roomBackgroundCommandsList']);
   assert.deepEqual(Object.keys(backend).filter(k => !known.has(k)), []);
+});
+
+test('roomBackgroundCommandsList unwraps host response and falls back cleanly on older hosts', async () => {
+  const commands = { 'room-1': [{ id: 'cw-1', bot: 'negron', command: 'npm test', startedMs: 1000, status: 'running' }] };
+  const transport = recording();
+  transport.call = async (cmd, args) => { transport.calls.push({ cmd, args }); return { commands, hostNow: 2500 }; };
+  assert.deepEqual(await commandBackend(transport, stubShell()).roomBackgroundCommandsList(), { commands, hostNow: 2500 });
+  assert.deepEqual(transport.calls, [{ cmd: 'room_background_commands_list', args: {} }]);
+  const fallback = await commandBackend({ ...transport, call: async () => { throw new Error('unknown command'); } }, stubShell()).roomBackgroundCommandsList();
+  assert.deepEqual(fallback.commands, {});
+  assert.equal(typeof fallback.hostNow, 'number');
+  const badShape = await commandBackend({ ...transport, call: async () => null }, stubShell()).roomBackgroundCommandsList();
+  assert.deepEqual(badShape.commands, {});
+});
+
+test('background command events preserve room, commands, and hostNow', async () => {
+  const transport = recording();
+  const backend = commandBackend(transport, stubShell());
+  const heard = [];
+  await backend.onRoomBackgroundCommandsChanged((room, commands, hostNow) => heard.push({ room, commands, hostNow }));
+  const cmd = { id: 'cw-1', bot: 'negron', command: 'cargo test', startedMs: 500, status: 'running' };
+  transport.listens[0].cb({ room: 't', commands: [cmd], hostNow: 900 });
+  assert.equal(transport.listens[0].event, 'room-background-commands-changed');
+  assert.deepEqual(heard, [{ room: 't', commands: [cmd], hostNow: 900 }]);
 });
 
 test('roomRunnersList unwraps host response and falls back to empty object', async () => {

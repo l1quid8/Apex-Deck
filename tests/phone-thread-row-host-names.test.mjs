@@ -25,7 +25,7 @@ const makeWorkingName = new Function(
   stripTypeScriptTypes(callback) + "\nreturn workingName;"
 );
 
-function fixture(openHostId) {
+function fixture(openHostId, watching = {}) {
   const workspaces = [{ id: "proj-a", hostId: "a" }, { id: "proj-b", hostId: "b" }];
   const links = [{ id: "a", status: "online" }, { id: "b", status: "online" }];
   const profiles = {
@@ -39,9 +39,9 @@ function fixture(openHostId) {
   const rosters = new Map();
   const catalog = { hosts: {} };
   const nameOf = makeWorkingName({ current: rosters }, machineThreadKey, findRoom, { current: catalog }, rosterFor, speakerLabel, openHostId);
-  const stateOf = new Function("workspaceOf", "workspaceHost", "machineThreadKey", "machineNote", "linkOf", "waiting", "busy", "nameOf", "threadState", row + "\nreturn stateOf;")(
+  const stateOf = new Function("workspaceOf", "workspaceHost", "machineThreadKey", "machineNote", "linkOf", "waiting", "busy", "watching", "nameOf", "threadState", row + "\nreturn stateOf;")(
     pane => workspaces.find(w => w.id === pane.workspaceId), workspaceHost, machineThreadKey, machineNote,
-    id => links.find(l => l.id === id) ?? null, waits, working, nameOf, threadState
+    id => links.find(l => l.id === id) ?? null, waits, working, watching, nameOf, threadState
   );
   return { calls, stateOf, rosters, catalog };
 }
@@ -78,4 +78,18 @@ test("explicit row host overrides its workspace; missing host and pending questi
   assert.equal(stateOf({ id: "same-room", workspaceId: "missing" }).words, "Paused");
   assert.deepEqual(calls, ["b"]);
   assert.equal(stateOf({ id: "wait", workspaceId: "proj-a" }).words, "Waiting for you");
+});
+
+test("a watcher uses its own thread and host name and never duplicates a working agent", () => {
+  const { calls, stateOf, rosters } = fixture("a", {
+    [machineThreadKey("b", "background")]: ["same"],
+    [machineThreadKey("b", "same-room")]: ["same"],
+  });
+  const pane = { id: "background", workspaceId: "proj-b" };
+  assert.equal(stateOf(pane).words, "Bob is watching");
+  assert.equal(stateOf({ ...pane, workspaceId: "proj-a" }).words, "");
+  rosters.set(machineThreadKey("b", pane.id), { participants: [{ id: "same", display_name: "Atlas" }] });
+  assert.equal(stateOf(pane).words, "Atlas is watching");
+  assert.equal(stateOf({ ...pane, id: "same-room" }).words, "Bob is working");
+  assert.deepEqual(calls, ["b", "b"]);
 });

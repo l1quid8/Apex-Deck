@@ -11,13 +11,18 @@ export interface ThreadState {
 }
 
 /** What a thread row shows. The strongest state wins; a thread whose machine is down is only Paused. */
-export function threadState(input: { down: boolean; waiting: boolean; working: readonly string[]; unread: boolean }): ThreadState {
+export function threadState(input: { down: boolean; waiting: boolean; working: readonly string[]; watching?: readonly string[]; unread: boolean }): ThreadState {
   if (input.down) return { dot: "", words: "Paused", tone: "paused" };
   if (input.waiting) return { dot: "wait", words: "Waiting for you", tone: "wait" };
   const [first, second] = input.working;
   if (input.working.length === 1) return { dot: "work", words: `${first} is working`, tone: "work" };
   if (input.working.length === 2) return { dot: "work", words: `${first} and ${second} are working`, tone: "work" };
   if (input.working.length > 2) return { dot: "work", words: `${input.working.length} agents are working`, tone: "work" };
+  const watching = input.watching ?? [];
+  const [wFirst, wSecond] = watching;
+  if (watching.length === 1) return { dot: "work", words: `${wFirst} is watching`, tone: "work" };
+  if (watching.length === 2) return { dot: "work", words: `${wFirst} and ${wSecond} are watching`, tone: "work" };
+  if (watching.length > 2) return { dot: "work", words: `${watching.length} agents are watching`, tone: "work" };
   return { dot: input.unread ? "unread" : "", words: "", tone: "" };
 }
 
