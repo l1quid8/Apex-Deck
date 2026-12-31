@@ -3884,7 +3884,7 @@ export function PhoneApp() {
       }
       if (activeBox.current === openKey) openThread(id);
     } catch (error) {
-      if (activeBox.current === openKey) setNotice(words(error));
+      reportSendFailure(threadKey(source, host.machine.id), words(error));
     }
   }
 
