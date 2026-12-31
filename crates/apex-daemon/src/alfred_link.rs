@@ -128,5 +128,7 @@ impl Channel {
     }
 }
 
+pub mod enrollment;
+
 #[cfg(test)]
 mod tests;

@@ -9,7 +9,7 @@ pub struct Join {
 }
 
 impl Join {
-    fn verify_decisions(&self, pins: &Pins) -> Result<(), String> {
+    pub(super) fn verify_decisions(&self, pins: &Pins) -> Result<(), String> {
         self.attempt.binding(pins)?;
         // The native clients verified the two reveals. Other replicas verify
         // both signatures over the exact same transcript and different buttons.
@@ -76,7 +76,7 @@ enum Change {
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Withdrawal {
-    original: Join,
+    pub(super) original: Join,
     proof: Signed,
 }
 
@@ -91,7 +91,7 @@ impl Withdrawal {
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Commit {
-    previous: Head,
+    pub(super) previous: Head,
     issued: u64,
     change: Change,
     seal: Signed,
@@ -146,6 +146,24 @@ impl Replica<'_> {
             .members
             .get(&service)
             .map(|m| Target::Computer(m.attempt.id))
+    }
+
+    /// Direct enrollment reconciles this computer's own Off. Wider
+    /// removal rights belong to the separate membership protocol.
+    pub(super) fn check_departure(&self, device: Computer, notice: &Removal) -> Result<(), String> {
+        self.check_notice(notice)?;
+        let member = self
+            .at(notice.seen)?
+            .members
+            .get(&device.service)
+            .ok_or("No such Alfred computer at that revision")?;
+        if notice.by != device.service
+            || member.device != device
+            || notice.target != Target::Computer(member.attempt.id)
+        {
+            return Err("Expected this computer's own removal".into());
+        }
+        Ok(())
     }
 
     pub(super) fn check_notice(&self, notice: &Removal) -> Result<(), String> {
@@ -286,6 +304,11 @@ impl Replica<'_> {
             }
             return Err("Conflicting Alfred agreement".into());
         }
+        // A native cancellation wins over a delayed, otherwise valid join.
+        // Historical duplicates above only return an already signed revision.
+        if let Some(check) = &self.state.enrollment {
+            check.authorize_join(&join, now)?;
+        }
         self.commit(Change::Join(join), phone, now)
     }
 
@@ -389,6 +412,9 @@ impl Replica<'_> {
         state.clock_floor = state.clock_floor.max(entry.issued);
         state.observed_ms = state.observed_ms.max(now);
         state.pending.retain(|r| next.contains(r.target));
+        if let Some(check) = &mut state.enrollment {
+            check.retire();
+        }
         state.log.push(entry);
         self.sync_local(&next)?;
         self.save(state)?;

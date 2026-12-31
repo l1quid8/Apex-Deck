@@ -12,6 +12,7 @@ use ring::signature::{Ed25519KeyPair, KeyPair};
 use std::collections::BTreeMap;
 
 mod changes;
+pub mod enrollment;
 mod link;
 mod sync;
 pub use changes::{Applied, Commit, Join, Removal, Target, Withdrawal};
@@ -153,6 +154,8 @@ struct State {
     clock_floor: u64,
     #[serde(default)]
     observed_ms: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    enrollment: Option<enrollment::Checkpoint>,
 }
 
 pub struct Replica<'a> {
@@ -200,6 +203,7 @@ impl Journal {
                     conflict: None,
                     clock_floor: 0,
                     observed_ms: 0,
+                    enrollment: None,
                 },
             ),
         };
@@ -234,6 +238,9 @@ impl Journal {
                 return Err("Inconsistent Alfred renewal time".into());
             }
             replica.check_renewal(renewal)?;
+        }
+        if let Some(check) = &replica.state.enrollment {
+            check.validate(&replica)?;
         }
         Ok(replica)
     }
