@@ -147,6 +147,16 @@ fn naming_something_or_asking_for_a_change_is_not_the_brief() {
 }
 
 #[test]
+fn only_short_noun_phrases_could_be_answers() {
+    for text in ["brief", "Brief, please", "Ok Ada, briefing", "an update", "A status report.", "the briefing"] {
+        assert!(brief::asks_to_catch_up(text, "Ada") && brief::could_be_an_answer(text, "Ada"), "{text}");
+    }
+    for text in ["Status update", "Show my briefing", "Brief me", "What's running?", "Give me an update", "Catch me up", "Anything need me"] {
+        assert!(!brief::could_be_an_answer(text, "Ada"), "{text}");
+    }
+}
+
+#[test]
 fn building_the_home_changes_nothing() {
     let a = holding("open", "x");
     let board = [approval("one", NOW, true)];
