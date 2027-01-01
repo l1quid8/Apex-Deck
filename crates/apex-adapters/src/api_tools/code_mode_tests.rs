@@ -22,10 +22,18 @@ async fn code_mode_advertised_invoice_example_runs_as_written() {
     let description = definition["function"]["description"].as_str().unwrap();
     let start = description.rfind(r#"{"stages":"#).unwrap();
     let example = serde_json::from_str(&description[start..]).unwrap();
-    let result = turn.run(&call("deck_code_mode", example)).await;
+    let query = call("deck_code_mode", example);
+    let result = turn.run(&query).await;
     let report: Value = serde_json::from_str(&result.text).unwrap();
     assert_eq!(report["status"], "ok");
-    assert_eq!(report["output"], json!({"paid":2,"cents":38}));
+    assert_eq!(report["output"], json!({"count":2,"total":38}));
+    for name in ["jan.txt", "feb.txt"] {
+        std::fs::write(dir.join(name), "INVOICE {\"state\":\"open\",\"cents\":80}\n").unwrap();
+    }
+    let result = turn.run(&query).await;
+    let report: Value = serde_json::from_str(&result.text).unwrap();
+    assert_eq!(report["status"], "ok");
+    assert_eq!(report["output"], json!({"count":0,"total":0}));
     std::fs::remove_dir_all(dir).unwrap();
 }
 
@@ -1302,7 +1310,7 @@ async fn code_mode_aggregate_latest_precedes_where_and_conflicting_winners_are_u
     let dir = scratch("aggregate-latest");
     let record = json!({"account":1,"seq":9007199254740993u64,"ok":true,"net":-6});
     std::fs::write(dir.join("a"), format!("{record}\n{}\n",
-        json!({"account":2,"seq":1,"ok":true,"net":900}))).unwrap();
+        json!({"account":2,"seq":1,"ok":true,"net":900,"pending":true}))).unwrap();
     std::fs::write(dir.join("b"), format!("{record}\n{}\n{}\n",
         json!({"account":1,"seq":9007199254740992u64,"ok":true,"net":25}),
         json!({"account":2,"seq":2,"ok":false,"net":200}))).unwrap();
@@ -1315,6 +1323,13 @@ async fn code_mode_aggregate_latest_precedes_where_and_conflicting_winners_are_u
     let result = turn.run(&query).await;
     let report: Value = serde_json::from_str(&result.text).expect(&result.text);
     assert_eq!(report["output"], json!({"count":1,"total":-6}));
+    // A key on a superseded record still establishes the field's existence.
+    let mut prior = spec.clone();
+    prior["where"] = json!({"pending":true});
+    let result = turn.run(&call("deck_code_mode", json!({"aggregate":prior}))).await;
+    let report: Value = serde_json::from_str(&result.text).unwrap();
+    assert_eq!(report["status"], "ok");
+    assert_eq!(report["output"], json!({"count":0,"total":0}));
     for invalid in [
         json!({"account":1,"seq":9007199254740993u64,"ok":true,"net":2,"note":"PRIVATE"}),
         json!({"account":1,"seq":"PRIVATE","ok":false}),
@@ -1391,6 +1406,28 @@ async fn code_mode_aggregate_rejects_ambiguous_inputs_before_any_child_runs() {
     for value in invalid {
         let (reply, ok) = turn.run_checked(&call("deck_code_mode", value)).await;
         assert!(!ok && reply.text.contains("No children executed"), "{}", reply.text);
+    }
+    // Explain the limit in terms of the submitted query, including filters
+    // consumed by revision selection and group thresholds.
+    for (mut query, field, limit) in [
+        (spec.clone(), "aggregate.where", 6),
+        (json!({"glob":"*.txt","prefix":"","latestBy":{"field":"id","order":"rev"},
+                "groupBy":"team","sum":"n","having":{"gt":0}}), "aggregate.where", 3),
+        (json!({"manifest":{"path":"index","prefix":"","field":"file"},"prefix":""}),
+         "manifest.where", 7),
+    ] {
+        let conditions = |n: usize| Value::Object(
+            (0..n).map(|i| (format!("k{i}"), json!(true))).collect()
+        );
+        let path = if field == "manifest.where" { "/manifest" } else { "" };
+        query.pointer_mut(path).unwrap()["where"] = conditions(limit);
+        assert!(code_mode::is_read_only_code_mode_plan(&json!({"aggregate":query})));
+        for n in [limit + 1, 9] {
+            query.pointer_mut(path).unwrap()["where"] = conditions(n);
+            let (reply, ok) = turn.run_checked(&call("deck_code_mode", json!({"aggregate":query}))).await;
+            assert!(!ok && reply.text.contains("No children executed"), "{}", reply.text);
+            assert!(reply.text.contains(&format!("{field} supports at most {limit}")), "{}", reply.text);
+        }
     }
     assert!(steps.lock().unwrap().iter().all(|key| !key.contains(":batch:")));
     assert!(!dir.join("x").exists());

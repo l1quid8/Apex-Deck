@@ -155,8 +155,9 @@ class DriverCleanup(unittest.TestCase):
                 # stdout, including a child already orphaned on normal exit.
                 worker = ("import os, subprocess, sys, time\n"
                           "child = subprocess.Popen(['/bin/sleep', '30'])\n"
-                          "with open(sys.argv[1], 'w') as f:\n"
+                          "with open(sys.argv[1] + '.tmp', 'w') as f:\n"
                           "    print(os.getpid(), child.pid, file=f)\n"
+                          "os.replace(sys.argv[1] + '.tmp', sys.argv[1])\n"
                           "time.sleep(30)\n")
                 driver = textwrap.dedent("""
                     import pathlib, subprocess, sys, time
@@ -168,13 +169,17 @@ class DriverCleanup(unittest.TestCase):
                     print('done')
                     """)
                 cmd = [sys.executable, "-c", driver, worker, pids, "wait" if wait else "exit"]
-                with patch.object(study, "DRIVER_TIMEOUT", 1):
+                # Allow both Python interpreters to start on busy runners.
+                # The worker and its child would otherwise outlive this by 25s.
+                with patch.object(study, "DRIVER_TIMEOUT", 5):
                     if wait:
                         with self.assertRaises(subprocess.TimeoutExpired):
                             study.driver_output(cmd, os.environ)
                     else:
                         self.assertEqual(study.driver_output(cmd, os.environ), b"done\n")
-                for pid in pids.read_text().split():
+                recorded = pids.read_text().split()
+                self.assertEqual(len(recorded), 2)
+                for pid in recorded:
                     state = subprocess.run(["/bin/ps", "-p", pid, "-o", "stat="],
                                            capture_output=True).stdout.strip()
                     self.assertTrue(not state or state.startswith(b"Z"), f"provider pid {pid} still running")

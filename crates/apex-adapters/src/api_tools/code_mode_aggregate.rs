@@ -23,7 +23,7 @@ fn name<'a>(obj: &'a Value, key: &str) -> Result<&'a str, String> {
         .ok_or_else(|| format!("{key} must be a nonempty string"))
 }
 
-fn rows(spec: &Value) -> Result<Vec<Value>, String> {
+fn rows(spec: &Value, query: &str, trailing_filters: usize) -> Result<Vec<Value>, String> {
     let prefix = spec["prefix"]
         .as_str()
         .ok_or("supply a literal prefix, or an empty string for JSONL")?;
@@ -38,6 +38,15 @@ fn rows(spec: &Value) -> Result<Vec<Value>, String> {
         let fields = conditions
             .as_object()
             .ok_or("where must map field names to exact scalar values")?;
+        // Each predicate lowers to a filter. Give the caller the actual
+        // budget for this query before expanding a potentially long list.
+        let limit = super::expressions::PIPE_MAX - pipe.len() - trailing_filters;
+        if fields.len() > limit {
+            return Err(format!(
+                "{query}.where supports at most {limit} fields in this query, got {}",
+                fields.len()
+            ));
+        }
         // Check every key against the original records, before latestBy
         // or a different condition can discard its only occurrence.
         pipe[0]["requireFields"] = json!(fields.keys().collect::<Vec<_>>());
@@ -90,7 +99,7 @@ fn expand(spec: &Value) -> Result<Value, String> {
             // Project a field from the matched row as data at execution time.
             // The normal path resolution and permission check run per child.
             path["path"] = json!([name(index, "field")?]);
-            json!({"$ref":"source","pipe":rows(index)?})
+            json!({"$ref":"source","pipe":rows(index, "manifest", 0)?})
         }
         _ => {
             return Err(
@@ -101,7 +110,9 @@ fn expand(spec: &Value) -> Result<Value, String> {
     };
     stages.push(json!([{"id":"data","tool":"read_file","forEach":files,"args":{"path":path}}]));
 
-    let mut pipe = rows(spec)?;
+    // Reserve stats or groupBy. A having query needs groupBy, comparison and stats.
+    let trailing_filters = if spec.get("having").is_some() { 3 } else { 1 };
+    let mut pipe = rows(spec, "aggregate", trailing_filters)?;
     let mut stats = json!({"op":"stats"});
     if let Some(group) = spec.get("groupBy") {
         let mut by = json!({"op":"groupBy","field":group});

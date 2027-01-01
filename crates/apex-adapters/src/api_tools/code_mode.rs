@@ -35,15 +35,15 @@ pub(super) fn definition() -> Value {
     tool(
         "deck_code_mode",
         concat!(
-            "For multi-file JSON records send just aggregate, e.g. ",
+            "For multi-file JSON summaries send aggregate alone, e.g. ",
             r#"{"aggregate":{"glob":"meters/**/*.log","prefix":"USE ","where":{"day":true},"sum":"watts"}}. "#,
-            "One source: glob, files (paths), or manifest {path,prefix,where?,field} with field naming the row's path key. ",
-            "Literal prefix before JSON (empty for JSONL). Missing files, unmatched prefix or unknown where keys give partial. latestBy {field,order} takes the highest numeric order per key BEFORE where (exact scalar matches, AND). ",
-            "Returns count and optional total. groupBy returns groups. Adding having {gt:number} (also gte,lt,lte) returns count and total of qualifying group sums. ",
-            "Up to 128 keys and 128 calls including discovery. ",
-            "Alternatively send stages + output. Checked reads run four at a time. Writes require separate stages without forEach. ",
-            "No code or shell. Partial means dependent results unavailable, no rollback. Never retry refused calls. Example: ",
-            r#"{"stages":[[{"id":"ledgers","tool":"read_file","forEach":["jan.txt","feb.txt"],"args":{"path":{"$item":true}}}]],"output":{"paid":{"$ref":"ledgers","pipe":[{"op":"jsonLines","prefix":"INVOICE "},{"op":"fieldEquals","field":"state","value":"paid"},{"op":"length"}]},"cents":{"$ref":"ledgers","pipe":[{"op":"jsonLines","prefix":"INVOICE "},{"op":"fieldEquals","field":"state","value":"paid"},{"op":"sum","field":"cents"}]}}}"#
+            "Choose glob, files (paths) or manifest {path,prefix,where?,field} (field names the path key). ",
+            "Literal prefix before JSON, empty for JSONL. latestBy {field,order} keeps each key's highest numeric order before where (AND, exact scalars). ",
+            "Returns count and optional total. groupBy returns groups. Add sum and having {gt:number} (or gte,lt,lte) to count qualifying groups and total their sums. ",
+            "Up to 128 keys and 128 calls including discovery. Missing files, unmatched prefix or unknown where keys give partial. ",
+            "Partial means dependent results unavailable, no rollback. Never retry refused calls. No code or shell. ",
+            "Alternatively use stages + output. Four concurrent reads. Writes need separate stages without forEach. ",
+            r#"{"stages":[[{"id":"r","tool":"read_file","forEach":["jan.txt","feb.txt"],"args":{"path":{"$item":true}}}]],"output":{"$ref":"r","pipe":[{"op":"jsonLines","prefix":"INVOICE "},{"op":"fieldEquals","field":"state","value":"paid"},{"op":"stats","field":"cents"}]}}"#
         ),
         object(
             json!({
@@ -55,7 +55,7 @@ pub(super) fn definition() -> Value {
                 }), &["prefix"]),
                 "stages": {
                     "type":"array","minItems":1,"maxItems":128,
-                    "description":"[[call,...], ...] in dependency order. forEach takes a list. For glob output use {\"$ref\":\"paths\",\"pipe\":[{\"op\":\"lines\"}]}. In args use {$item:true,path?:[keys]}.",
+                    "description":"[[call,...],...] in dependency order. forEach takes a list, e.g. {\"$ref\":\"paths\",\"pipe\":[{\"op\":\"lines\"}]} for glob. In args use {$item:true,path?:[keys]}.",
                     "items":{"type":"array","minItems":1,"maxItems":128,"items":object(json!({
                         "id":{"type":"string","pattern":"^[a-z0-9_-]{1,40}$"},
                         "tool":{"type":"string","enum":TOOLS},"forEach":{},"args":{"type":"object"}
@@ -63,9 +63,9 @@ pub(super) fn definition() -> Value {
                 },
                 "output":{"description":concat!(
                     "JSON with {$ref:id,path?:[keys],pipe?:[filters]} or {$collect:[expressions],pipe?:[filters]}. ",
-                    "Reads yield text without line numbers, forEach a list. Up to 8 filters: {op:lines} for paths, {op:jsonLines,prefix} flattens texts, ",
+                    "Reads yield plain text, forEach a list. Up to 8 filters: {op:lines} for paths, {op:jsonLines,prefix} flattens texts, ",
                     "{op:fieldEquals,field,value}, {op:fieldCompare,field,cmp:gt|gte|lt|lte,value}, {op:groupBy,field,sum?} yields {key,count,sum?}, ",
-                    "{op:latestBy,field,order}, {op:pick,fields:[names]}, {op:stats,field?}, {op:sum,field?}, {op:length}. 16KiB output, 64KiB plan."
+                    "{op:latestBy,field,order}, {op:pick,fields:[names]}, {op:stats,field?} for count and optional total, {op:sum,field?}, {op:length}. 16KiB output, 64KiB plan."
                 )}
             }),
             &[],

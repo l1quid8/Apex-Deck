@@ -9,6 +9,7 @@ pub(super) const OUTPUT_MAX: usize = 16_384;
 
 /// Most child calls one batch may run, however its plan spells them.
 pub(super) const CALLS_MAX: usize = 128;
+pub(super) const PIPE_MAX: usize = 8;
 const GROUPS_MAX: usize = 128;
 
 /// Why a call has no result. Fixed words only: a child's own error text may
@@ -224,8 +225,8 @@ fn validate_pipe(pipe: Option<&Value>) -> Result<(), String> {
     };
     let pipe = pipe
         .as_array()
-        .filter(|v| v.len() <= 8)
-        .ok_or("pipe must be an array of at most 8 filters")?;
+        .filter(|v| v.len() <= PIPE_MAX)
+        .ok_or_else(|| format!("pipe must be an array of at most {PIPE_MAX} filters"))?;
     for op in pipe {
         if op.get("requireMatch").is_some_and(|v| !v.is_boolean() ||
             !matches!(op["op"].as_str(), Some("lines" | "jsonLines"))) {
