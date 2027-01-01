@@ -604,6 +604,7 @@ fn removing_the_home_or_phone_stops_every_link_after_replay() {
         for node in [&mut home, &mut mac] {
             node.catch_up(&mut phone);
             node.restart();
+            assert!(node.open().suspension_peers().is_empty());
             assert_eq!(node.open().current_until(NOW).unwrap(), None);
             assert!(node.open().pins_for(pc.device()).is_err());
         }
@@ -705,5 +706,99 @@ fn signed_messages_follow_an_unbroken_agreement_across_unrelated_changes_only() 
     let latest = home.open().head();
     home.open()
         .check_message_origin(fresh, latest, true, NOW)
+        .unwrap();
+}
+
+#[test]
+fn home_suspension_peers_follow_verified_membership_without_granting_work() {
+    let (mut phone, mut home, mut pc, mut other) = setup();
+    assert!(home.open().suspension_peers().is_empty());
+    pc.enroll(&mut phone);
+    home.catch_up(&mut phone);
+    let peer = pc.device().endpoint;
+    assert_eq!(home.open().suspension_peers(), BTreeSet::from([peer]));
+    assert!(home.open().work_routes(NOW).is_err());
+    assert!(phone.open().suspension_peers().is_empty());
+    assert!(pc.open().suspension_peers().is_empty());
+
+    let target = home.open().target(pc.device().service).unwrap();
+    pc.open().off().unwrap();
+    let notice = pc.remove(target).unwrap();
+    home.open().observe(wire(&notice)).unwrap();
+    other.catch_up(&mut phone);
+    other.enroll(&mut phone);
+    home.catch_up(&mut phone);
+    home.restart();
+    assert_eq!(
+        home.open().suspension_peers(),
+        BTreeSet::from([peer, other.device().endpoint])
+    );
+    assert_eq!(home.open().removals().len(), 1);
+    phone.leave(notice);
+    home.catch_up(&mut phone);
+    assert_eq!(
+        home.open().suspension_peers(),
+        BTreeSet::from([other.device().endpoint])
+    );
+    assert!(home.open().work_routes(NOW).is_err());
+}
+
+#[test]
+fn home_recovery_retires_saved_renewal_even_when_starting_behind_the_clock() {
+    let (mut phone, mut home, mut pc, _) = setup();
+    pc.enroll(&mut phone);
+    let old = renew(&mut phone, &mut home, &mut [&mut pc]);
+    assert!(pc.open().begin_home_recovery(NOW).is_err());
+    assert!(home.open().begin_home_recovery(NOW - 1).is_err());
+    home.restart();
+    assert_eq!(home.open().current_until(NOW).unwrap(), None);
+    assert!(home.open().renew(old, NOW).is_err());
+    home.open().begin_home_recovery(NOW).unwrap();
+    home.open().begin_home_recovery(NOW).unwrap();
+    let at = NOW + 1;
+    let renewal = Renewal {
+        issued: at,
+        signatures: vec![phone.attest(at).unwrap(), pc.attest(at).unwrap()],
+    };
+    home.open().renew(renewal, at).unwrap();
+    assert!(home.open().current_until(at).unwrap().is_some());
+}
+
+#[test]
+fn home_dispatch_and_memory_evidence_survive_restart_and_list_recovery() {
+    let (mut phone, mut home, mut pc, _) = setup();
+    pc.enroll(&mut phone);
+    renew(&mut phone, &mut home, &mut [&mut pc]);
+    let seal = [51; 32];
+    let send = [52; 32];
+    assert!(pc.open().reserve_reply("a", send, NOW).is_err());
+    assert!(phone
+        .open()
+        .protect_withdrawal(seal, &BTreeSet::from([1]))
+        .is_err());
+    home.open().reserve_reply("a", send, NOW).unwrap();
+    for i in [1, 2, 1] {
+        home.open()
+            .protect_withdrawal(seal, &BTreeSet::from([i]))
+            .unwrap();
+    }
+    home.restart();
+    assert!(home.open().reserve_reply("a", send, NOW).is_err());
+    home.open().reserve_reply("b", [53; 32], NOW).unwrap();
+    home.open().begin_home_recovery(NOW).unwrap();
+    home.restart();
+    let r = home.open();
+    r.require_settled_replies("a", &BTreeSet::from([send]))
+        .unwrap();
+    assert!(r
+        .require_settled_replies("b", &BTreeSet::from([send]))
+        .is_err());
+    assert!(r.require_settled_replies("a", &BTreeSet::new()).is_err());
+    assert_eq!(r.withdrawn_count(), 2);
+    assert!(r.require_withdrawals(seal, None).is_err());
+    assert!(r
+        .require_withdrawals(seal, Some(&BTreeSet::from([1])))
+        .is_err());
+    r.require_withdrawals(seal, Some(&BTreeSet::from([1, 2, 3])))
         .unwrap();
 }

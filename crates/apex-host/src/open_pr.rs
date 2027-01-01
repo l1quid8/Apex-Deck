@@ -431,12 +431,13 @@ pub(crate) fn step_pull(step: &apex_core::work_steps::WorkStep) -> Option<(Strin
 /// Returns the existing PR URL if one is already open for `(branch, target)`.
 pub(crate) async fn open_pull_request(
     data: &Path,
-    root: &Path,
-    repo: &str,
-    branch: &str,
-    target: &str,
-    head: &str,
+    workflow: &crate::thread_git::Workflow,
 ) -> Result<String, String> {
+    let root = Path::new(&workflow.root);
+    let repo = workflow.repo.as_str();
+    let branch = workflow.branch.as_str();
+    let head = workflow.head.as_str();
+    let target = "main";
     validate_target(repo, branch, target, head)?;
     let (project_data, work, sha) = (data.to_path_buf(), root.to_path_buf(), head.to_owned());
     let info = crate::project_process::spawn_blocking(&project_data, move |project_data| {
@@ -461,7 +462,7 @@ pub(crate) async fn open_pull_request(
         ExistingPr::Finished { state, url } => {
             return Err(format!("Commit {} already belongs to a {state} pull request ({url}).", &head[..8]));
         }
-        ExistingPr::None => {}
+        ExistingPr::None => crate::thread_git::ensure_new_pull(data, workflow).await?,
     }
 
     let remote_url = format!("https://github.com/{repo}.git");

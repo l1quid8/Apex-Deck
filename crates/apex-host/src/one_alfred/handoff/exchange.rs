@@ -19,7 +19,8 @@ pub enum Side {
     Home,
 }
 
-type Check<'a> = dyn FnMut(Side, &Route, Key, Option<Head>) -> Result<(), String> + 'a;
+type Check<'a> =
+    dyn FnMut(Side, &Route, Key, Option<Head>, Option<&Reconcile>) -> Result<(), String> + 'a;
 
 /// Use inside the current roster transaction. Obtain peer and binding from
 /// the same live connection as the Link. Do not send until the journal saves.
@@ -51,7 +52,7 @@ impl<'a> Channel<'a> {
         Self {
             binding,
             queued_only: false,
-            check: Box::new(move |side, pins, exporter, issued| {
+            check: Box::new(move |side, pins, exporter, issued, withdrawal| {
                 let scope =
                     roster.check_work_link(link, peer, exporter, side == Side::Home, clock())?;
                 if scope.alfred != pins.alfred
@@ -63,6 +64,9 @@ impl<'a> Channel<'a> {
                 }
                 if let Some(head) = issued {
                     roster.check_message_origin(scope, head, side == Side::Home, clock())?;
+                }
+                if let Some(check) = withdrawal {
+                    roster.protect_withdrawal(check.seal, &check.withdrawn)?;
                 }
                 Ok(())
             }),
@@ -77,7 +81,7 @@ impl<'a> Channel<'a> {
         Self {
             binding,
             queued_only: false,
-            check: Box::new(move |side, route, binding, _| check(side, route, binding)),
+            check: Box::new(move |side, route, binding, _, _| check(side, route, binding)),
         }
     }
 
@@ -94,7 +98,7 @@ impl<'a> Channel<'a> {
         if self.binding == [0; 32] {
             return Err("Missing Alfred channel binding".into());
         }
-        (self.check)(side, pins, self.binding, issued)
+        (self.check)(side, pins, self.binding, issued, None)
     }
 }
 
@@ -334,7 +338,9 @@ impl Handoff {
             .iter()
             .find(|a| a.id == id)
             .ok_or("Missing Alfred")?;
+        let withdrawals = memory::withdrawals(owner)?;
         for manifest in imports(owner)? {
+            memory::check_withdrawals(roster, &manifest, &withdrawals)?;
             let pins = manifest.route;
             if (pins.alfred, pins.home) != (alfred, endpoint) || pins.home_id != id {
                 return Err("Wrong Alfred chat owner".into());
@@ -686,6 +692,9 @@ impl Handoff {
             }
             Body::Check(check) => {
                 let kind = if check.apply(home, self)? {
+                    // Only committed copies have validated row positions.
+                    // Local::linked persists this change before any receipt.
+                    (channel.check)(Side::Home, &self.pins, channel.binding, None, Some(&check))?;
                     COMMIT
                 } else {
                     RETIRED

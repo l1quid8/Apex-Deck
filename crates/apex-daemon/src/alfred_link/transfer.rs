@@ -431,4 +431,4 @@ enum Receive {
 }
 
 #[cfg(test)]
-mod tests;
+pub(in crate::alfred_link) mod tests;

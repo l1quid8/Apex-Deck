@@ -1637,13 +1637,14 @@ mod tests {
             "{:?}",
             plan.changed_paths
         );
-        // Git records the executable bit, but a private umask can make
-        // the integration checkout 0700 instead of 0755. Preserve its mode.
-        let execute_bits = |path: PathBuf| {
-            std::fs::metadata(path).unwrap().permissions().mode() & 0o111
-        };
-        let staged = execute_bits(plan.scratch_path.join("renamed.bin"));
-        assert_ne!(staged & 0o100, 0, "the merged file must remain executable");
+        // Git tracks executability, but checkout applies the process umask.
+        // The applied file must retain exactly the execute bits under review.
+        let reviewed_execute_bits = std::fs::metadata(plan.scratch_path.join("renamed.bin"))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o111;
+        assert_ne!(reviewed_execute_bits & 0o100, 0);
         apply_integration(&data, &plan, &data.join("task-types-apply.json")).unwrap();
         assert!(!root.join("old name.bin").exists());
         assert!(!root.join("remove.txt").exists());
@@ -1651,7 +1652,14 @@ mod tests {
             std::fs::read(root.join("renamed.bin")).unwrap(),
             [9, 0, 255, 3]
         );
-        assert_eq!(execute_bits(root.join("renamed.bin")), staged);
+        assert_eq!(
+            std::fs::metadata(root.join("renamed.bin"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o111,
+            reviewed_execute_bits
+        );
         assert_eq!(
             std::fs::read_link(root.join("link.bin")).unwrap(),
             PathBuf::from("renamed.bin")

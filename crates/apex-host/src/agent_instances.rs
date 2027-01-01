@@ -247,7 +247,9 @@ impl Host {
             return Err("This copy is working on a run; pause the run first.".into());
         }
         // Stop only this copy: unlike Stop on the thread, nothing else pauses.
-        self.command_wake.cancel(&id, Some(copy.as_str()));
+        if self.command_wake.cancel(&id, Some(copy.as_str())) > 0 {
+            self.background_commands_changed(&id);
+        }
         self.computer.revoke(Some(&id), Some(copy.as_str()));
         handle.observation_revision.fetch_add(1, Ordering::SeqCst);
         handle.context.retire_sessions(Some(&copy));

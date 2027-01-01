@@ -1,5 +1,5 @@
 import type { Signal } from "./attention";
-import type { PaneStatus, ParticipantBackend, RoomEvent, ThreadStatus } from "./types";
+import type { BackgroundCommand, PaneStatus, ParticipantBackend, RoomEvent, ThreadStatus } from "./types";
 import { currentActivityLabel, type TurnSteps } from "./workSteps.ts";
 
 /** "Opus", "Opus and Codex", "Opus, Codex and Gemini". */
@@ -37,17 +37,60 @@ export function phoneQueueCopy(recipient: string): { placeholder: string; sendLa
   };
 }
 
+/** Single-line label for an active `task run` background command. */
+export function backgroundCommandLabel(cmd: Pick<BackgroundCommand, "command" | "status">): string {
+  const oneLine = cmd.command.replace(/\s+/g, " ").trim();
+  const shown = oneLine.length > 64 ? `${oneLine.slice(0, 63)}…` : oneLine;
+  const prefix = cmd.status === "delivering" ? "Finishing" : "Watching";
+  return shown ? `${prefix}: ${shown}` : prefix;
+}
+
+/** Tuple key for host-scoped thread state (`[hostId, roomId]`), safe for arbitrary characters in either id. */
+export const hostRoomKey = (hostId: string, roomId: string): string => JSON.stringify([hostId, roomId]);
+
+/** Extract the `hostId` from a `hostRoomKey`, or `null` if malformed. */
+export function hostOfRoomKey(key: string): string | null {
+  try {
+    const parsed = JSON.parse(key);
+    return Array.isArray(parsed) && parsed.length === 2 && typeof parsed[0] === "string" && typeof parsed[1] === "string"
+      ? parsed[0]
+      : null;
+  } catch {
+    return null;
+  }
+}
+
+/** Replace one host's background-command entries while leaving every other host's entries intact. */
+export function replaceHostBackgroundCommands<T extends readonly BackgroundCommand[]>(
+  all: Readonly<Record<string, T>>,
+  hostId: string,
+  byRoom: Readonly<Record<string, T>>,
+): Record<string, T> {
+  const next: Record<string, T> = {};
+  for (const [key, value] of Object.entries(all)) {
+    if (hostOfRoomKey(key) !== hostId) next[key] = value;
+  }
+  for (const [roomId, commands] of Object.entries(byRoom)) {
+    if (commands.length > 0) next[hostRoomKey(hostId, roomId)] = commands;
+  }
+  return next;
+}
+
 /**
- * What a thread tells App: the pane head's words, and who is replying or
- * stopped on a card. `working` holds every bot with a turn running, `asking`
- * every bot with an open approval card. Names follow the room's order.
+ * What a thread tells App: the pane head's words, and who is replying,
+ * watching a background command, or stopped on a card. `working` holds every
+ * bot with a turn running, `asking` every bot with an open approval card.
+ * Names follow the room's order.
  */
-export function threadStatusOf(bots: { id: string; display_name: string }[], working: string[], asking: string[]): ThreadStatus {
+export function threadStatusOf(bots: { id: string; display_name: string }[], working: string[], asking: string[], watching: string[] = []): ThreadStatus {
   const count = bots.length === 0 ? "No agents yet" : bots.length === 1 ? "1 agent" : `${bots.length} agents`;
+  const watchingOnly = bots.filter((bot) => watching.includes(bot.id) && !working.includes(bot.id) && !asking.includes(bot.id)).map((bot) => bot.display_name);
+  const suffix = working.length > 0 ? " · replying" : watchingOnly.length > 0 ? " · watching" : "";
   return {
-    text: `${count}${working.length > 0 ? " · replying" : ""}`,
+    text: `${count}${suffix}`,
     replying: bots.filter((bot) => working.includes(bot.id) && !asking.includes(bot.id)).map((bot) => bot.display_name),
     waiting: bots.filter((bot) => asking.includes(bot.id)).map((bot) => bot.display_name),
+    ...(watchingOnly.length > 0 ? { watching: watchingOnly } : {}),
     who: bots.map((bot) => bot.display_name),
   };
 }
@@ -55,8 +98,8 @@ export function threadStatusOf(bots: { id: string; display_name: string }[], wor
 /** A thread's lifecycle is explicit: silence never means its work has ended. */
 export function threadPaneStatus(status: ThreadStatus | undefined, signal: Signal | undefined): PaneStatus {
   if (status?.waiting.length || signal?.blocking) return "needs_input";
-  // A new turn supersedes attention left over from the previous round.
-  if (status?.busy || status?.replying.length) return "working";
+  // A new turn or active background command supersedes attention left over from the previous round.
+  if (status?.busy || status?.replying.length || status?.watching?.length) return "working";
   return signal?.kind ?? "idle";
 }
 
@@ -111,6 +154,8 @@ export interface BotProgress {
   startedAt: number;
   /** When it was last heard from, for command-line bots; null for others. */
   heardAt: number | null;
+  /** True for a background `task run` watcher rather than a live model turn. */
+  watching?: boolean;
 }
 
 /**
@@ -127,7 +172,8 @@ export function headLine(bots: number, replying: readonly BotProgress[], now: nu
     return `${bot.name} · ${quietLine(bot.heardAt, now) ?? `${bot.doing} · ${elapsed(now - bot.startedAt)}`}`;
   }
   const named = replying.find((bot) => quietLine(bot.heardAt, now) !== null) ?? replying[0];
-  return `${replying.length} replying · ${named.name}: ${quietLine(named.heardAt, now) ?? named.doing}`;
+  const verb = replying.every((bot) => bot.watching) ? "watching" : "replying";
+  return `${replying.length} ${verb} · ${named.name}: ${quietLine(named.heardAt, now) ?? named.doing}`;
 }
 
 /** A terminal's head while output keeps coming: "Working", then "Working 4m" once a run passes a minute. */

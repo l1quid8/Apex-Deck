@@ -41,7 +41,7 @@ async function openBigThread(t, answer, queue) {
     setRoom: (next) => { env.room = typeof next === 'function' ? next(env.room) : next; env.roomRef.current = env.room; },
     phoneHost: () => host, toLink: (status) => status.kind === 'connected' ? 'online' : 'offline', isChatSpace: () => false,
     threadKey: (pane, hostId) => `${hostId}:${pane.id}`, queueKey: (hostId, id) => JSON.stringify([hostId, id]),
-    threadCopies: { current: { get: () => undefined } },
+    threadCopies: { current: { get: () => undefined } }, bgWatchers: { current: new Map() },
     setThreadLoad: (next) => seen.loads.push(next), retryThreadLoad: { current: () => {} },
     loadRoomState: () => answer(++seen.requests), NEW_THREAD: {}, LOST: 'lost',
     createRoomRecovery, createRoomTotalsRefresh, representedRoomEvent, createStepsIndexLoader,

@@ -85,7 +85,7 @@ impl<F: FnMut(&mut Journal) -> Result<(), String>> HomeChat<'_, F> {
         id: &str,
         claim: &Claim,
         synchronized: &impl Fn() -> bool,
-        release: impl FnOnce() -> T,
+        release: impl FnOnce(&mut dyn FnMut() -> Result<(), String>) -> T,
     ) -> Result<T, String> {
         let mut journal = self.store.lock().await;
         let history = self.access(&mut journal, |roster| self.context(id, roster))?;
@@ -110,7 +110,18 @@ impl<F: FnMut(&mut Journal) -> Result<(), String>> HomeChat<'_, F> {
         if !synchronized() {
             return Err("Alfred synchronization changed before dispatch".into());
         }
-        Ok(release())
+        // Reserve only at the last body handoff. The external membership
+        // journal survives restoring an older copy of the conversation.
+        // A save can block, so validate again before releasing any text.
+        Ok(release(&mut || {
+            self.access(&mut journal, |r| r.reserve_reply(id, claim.key, now()))?;
+            self.access(&mut journal, |r| self.validate(owner, claim, &history, r))?;
+            provider.check(owner, &claim.profile)?;
+            if !synchronized() {
+                return Err("Alfred synchronization changed during dispatch".into());
+            }
+            Ok(())
+        }))
     }
 
     pub(super) async fn respond(
@@ -129,19 +140,24 @@ impl<F: FnMut(&mut Journal) -> Result<(), String>> HomeChat<'_, F> {
             (_, Some(prepared)) => {
                 // Request headers can leave during connection setup. The
                 // payload stays local until the transport requests it.
-                self.admit(provider, id, claim, synchronized, || ())
+                self.admit(provider, id, claim, synchronized, |_| ())
                     .await
                     .map_err(|_| Failure::Unconfirmed)?;
                 // The transport can fail while awaiting the journal or
-                // during release. Only a refusal or a successful handoff
+                // during release. A refusal or the start of a reservation
                 // makes the question terminal.
                 let mut refused = false;
                 let denied = &mut refused;
                 let sent = &mut pending.dispatched;
                 let result = prepared
                     .send(|body| async move {
-                        self.admit(provider, id, claim, synchronized, || {
-                            body.release()?;
+                        self.admit(provider, id, claim, synchronized, |reserve| {
+                            body.release_after(|| {
+                                // From here on, even a lost save acknowledgement
+                                // or transport timeout cannot cause an auto-retry.
+                                *denied = true;
+                                reserve()
+                            })?;
                             *sent = true;
                             Ok(())
                         })
@@ -167,15 +183,18 @@ impl<F: FnMut(&mut Journal) -> Result<(), String>> HomeChat<'_, F> {
             #[cfg(any(test, feature = "test-support"))]
             (ReplyProvider::Fixture { tools, before_body }, None) => {
                 if let Some(ready) = before_body {
-                    self.admit(provider, id, claim, synchronized, || ())
+                    self.admit(provider, id, claim, synchronized, |_| ())
                         .await
                         .map_err(|_| Failure::Unconfirmed)?;
                     ready.notified().await;
                 }
-                self.admit(provider, id, claim, synchronized, || {
+                self.admit(provider, id, claim, synchronized, |reserve| {
+                    reserve()?;
                     pending.dispatched = true;
+                    Ok::<_, String>(())
                 })
                 .await
+                .and_then(|result| result)
                 .map_err(|_| Failure::Unconfirmed)?;
                 (tools.reason)(claim.profile.clone(), claim.request.clone(), vec![])
                     .await

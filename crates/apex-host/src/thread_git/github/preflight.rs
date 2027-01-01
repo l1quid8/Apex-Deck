@@ -40,8 +40,8 @@ pub struct Readiness {
     /// GitHub requires no checks on main, so only the person's tap on what
     /// they saw can merge it.
     pub unguarded: bool,
-    /// GitHub answered and confirmed this branch has no open pull request.
-    /// False when the lookup failed (e.g. no login in the sandbox).
+    /// This branch has no PR and the commit can be offered for publication.
+    /// False when the lookup failed, the diff is empty or a PR already covers it.
     pub no_pr: bool,
 }
 impl Readiness {
@@ -92,6 +92,63 @@ fn plural(n: usize, one: &str, many: &str) -> String {
     format!("{n} {}", if n == 1 { one } else { many })
 }
 
+/// Recheck a potentially stale card before publishing anything. An exact
+/// match on another branch prevents a duplicate but never grants authority
+/// to watch, update or merge that branch.
+pub(crate) async fn ensure_new_pull(data: &Path, w: &Workflow) -> Result<(), String> {
+    check_new_pull(&super::SignedInShell, &super::ProjectShell, w, data).await
+}
+
+async fn check_new_pull(lookup: &impl Shell, shell: &impl Shell, w: &Workflow, data: &Path) -> Result<(), String> {
+    super::check_names(w)?;
+    if !crate::thread_git::ship::full_id(&w.head) {
+        return Err("Invalid commit SHA.".into());
+    }
+    let root = Path::new(&w.root);
+    // Compare committed trees from the merge base, ignoring worktree edits
+    // and unrelated changes on main. A missing tracking ref proves nothing.
+    const MAIN: &str = "refs/remotes/origin/main";
+    let refs = shell.run(data, root, "git", &["for-each-ref", "--format=%(refname)", MAIN]).await?;
+    if refs.lines().any(|name| name == MAIN) {
+        // A non-empty diff must succeed too, so a Git error cannot authorize a push.
+        let range = format!("{MAIN}...{}", w.head);
+        let changes = shell.run(data, root, "git", &[
+            "diff", "--name-status", "--no-renames", "--no-ext-diff", "--no-textconv",
+            "--no-relative", "--ignore-submodules=none", &range, "--",
+        ]).await?;
+        if changes.is_empty() {
+            return Err("This commit has no changes to propose against main.".into());
+        }
+    }
+
+    // A SHA search can also return PRs that merely mention or contain the
+    // commit. Only an exact head in this repository and base counts.
+    const LIMIT: usize = 100;
+    let repo = format!("github.com/{}", w.repo);
+    let raw = lookup.run(data, root, "gh", &[
+        "pr", "list", "--repo", &repo, "--base", "main", "--state", "all", "--search", &w.head,
+        "--limit", &LIMIT.to_string(), "--json", "number,headRefOid,baseRefName,isCrossRepository",
+    ]).await?;
+    #[derive(Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct CommitPull {
+        number: u64,
+        head_ref_oid: String,
+        base_ref_name: String,
+        is_cross_repository: bool,
+    }
+    let pulls: Vec<CommitPull> = serde_json::from_str(&raw).map_err(|e| e.to_string())?;
+    if let Some(pr) = pulls.iter().find(|pr| {
+        !pr.is_cross_repository && pr.base_ref_name == "main" && pr.head_ref_oid.eq_ignore_ascii_case(&w.head)
+    }) {
+        return Err(format!("This commit already belongs to PR #{}.", pr.number));
+    }
+    if pulls.len() >= LIMIT {
+        return Err("Too many matching pull requests to rule out a duplicate.".into());
+    }
+    Ok(())
+}
+
 /// `lookup` only finds the pull request's number, so it may hold the GitHub
 /// login; `shell` reads the rest where the merge worker runs. A lookup that
 /// fails is an error, never "no pull request".
@@ -102,7 +159,10 @@ pub(crate) async fn read(lookup: &impl Shell, shell: &impl Shell, w: &Workflow, 
         Some(number) => number,
         None => match find_pr_with(lookup, data, w).await? {
             Some(number) => number,
-            None => return Ok(Readiness::no_pr()),
+            None => {
+                check_new_pull(lookup, shell, w, data).await?;
+                return Ok(Readiness::no_pr());
+            }
         },
     };
     let fields = format!("{PULL_FIELDS},mergeable,reviewDecision,isDraft");
@@ -216,7 +276,11 @@ mod tests {
     }
     impl Shell for Github {
         async fn run(&self, _data: &Path, _cwd: &Path, program: &str, args: &[&str]) -> Result<String, String> {
-            assert_eq!(program, "gh", "a reading never runs git: {args:?}");
+            if program == "git" {
+                assert_eq!(args[0], "for-each-ref");
+                return Ok(String::new()); // No local tracking ref.
+            }
+            assert_eq!(program, "gh");
             self.asked.lock().unwrap().push(args[..2].join(" "));
             match &args[..2] {
                 ["pr", "list"] => Ok(self.listed_json.to_string()),
@@ -351,7 +415,7 @@ mod tests {
         let none = Github { pull: pull(|_| {}), policy: branch_protection(&["test"]), listed_json: json!([]), asked: Default::default() };
         let ready = read(&none, &none, &workflow(), Path::new("/data")).await.unwrap();
         assert_eq!((ready.pr, ready.blocker.as_deref(), ready.no_pr), (None, Some("This branch has no open pull request."), true));
-        assert_eq!(*none.asked.lock().unwrap(), vec!["pr list"], "nothing else is asked");
+        assert_eq!(*none.asked.lock().unwrap(), vec!["pr list", "pr list"], "branch then commit");
 
         // Finished work must not offer the Pull Request button again.
         for (state, why) in [("MERGED", "Merged PR #84 into main at "), ("CLOSED", "This pull request is closed.")] {
@@ -377,7 +441,11 @@ mod tests {
     /// A project sandbox on Linux: `gh` there has no login.
     struct NoLogin;
     impl Shell for NoLogin {
-        async fn run(&self, _data: &Path, _cwd: &Path, _program: &str, _args: &[&str]) -> Result<String, String> {
+        async fn run(&self, _data: &Path, _cwd: &Path, program: &str, args: &[&str]) -> Result<String, String> {
+            if program == "git" {
+                assert_eq!(args[0], "for-each-ref");
+                return Ok(String::new());
+            }
             Err("To get started with GitHub CLI, please run: gh auth login".into())
         }
     }

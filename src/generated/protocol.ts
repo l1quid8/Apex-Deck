@@ -321,6 +321,16 @@ export type Backend = {
   lines?: Array<string>;
 };
 
+export type BackgroundCommandStatus = "running" | "delivering";
+
+export type BackgroundCommandView = {
+  bot: string;
+  command: string;
+  id: string;
+  startedMs: number;
+  status: BackgroundCommandStatus;
+};
+
 export type BotRequest = {
   kind: "devices";
 } | {
@@ -1124,6 +1134,16 @@ export type PlanWindow = {
   window_minutes?: number | null;
 };
 
+export type PrWatchState = "watching" | "passed" | "failed" | "conflict" | "gave_up";
+
+export type PrWatchSummary = {
+  detail?: string | null;
+  maxWakes: number;
+  pr: number;
+  state: PrWatchState;
+  wakesUsed: number;
+};
+
 /**
  * Privacy patch for settings updates. Omitting `pushPreviews` preserves the
  * saved value so older clients don't accidentally clear it.
@@ -1626,6 +1646,7 @@ export type State = {
   files: Array<File>;
   head: string;
   originRepo?: string | null;
+  prWatch?: PrWatchSummary | null;
   root: string;
   target?: string | null;
   targetHead?: string | null;
@@ -4259,6 +4280,9 @@ export type Command = {
   args: Record<string, never>;
   cmd: "room_runners_list";
 } | {
+  args: Record<string, never>;
+  cmd: "room_background_commands_list";
+} | {
   args: {
     request: number;
   };
@@ -4397,6 +4421,13 @@ export type HostEvent = {
   payload: {
     room: string;
     snapshot?: RunnerSnapshot | null;
+  };
+} | {
+  name: "room-background-commands-changed";
+  payload: {
+    commands: Array<BackgroundCommandView>;
+    hostNow: number;
+    room: string;
   };
 } | {
   name: "room-event";
@@ -6104,6 +6135,7 @@ export interface Commands {
     id: string;
     participant: ParticipantId;
   };
+  room_background_commands_list: Record<string, never>;
   room_bot_balance: {
     participant: ParticipantId;
     room: string;
@@ -6585,6 +6617,11 @@ export interface HostEvents {
     name: string;
   };
   "quit-requested": number;
+  "room-background-commands-changed": {
+    commands: Array<BackgroundCommandView>;
+    hostNow: number;
+    room: string;
+  };
   "room-event": {
     event: RoomEvent;
     recovery_seq?: number | null;
