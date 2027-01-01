@@ -814,7 +814,7 @@ const folders = installMachineService({
     if (entry) front(entry); else createWindow(LOCAL);
   },
   onIdle: () => {
-    if (!windows.size && !unsavedEdits.size && !systemQuitting && !folders.background()) void finishQuit();
+    if (!windows.size && !unsavedFile(unsavedEdits, openWindow) && !systemQuitting && !folders.background()) void finishQuit();
   },
 });
 const probeHost = (host, signal) => probeWelcome((handlers) => sshLink({ ...host, knownHostsFile: connectionKnownHosts() }, handlers), { signal });
@@ -1317,7 +1317,7 @@ function createWindow(host, beside) {
   // Closing the last window asks it first, like Quit. Any other just closes:
   // its host's work goes on, there or in this Mac's daemon.
   win.on('close', (event) => {
-    if (folders?.background() && !unsavedEdits.size && !gate.confirmed) return;
+    if (folders?.background() && !unsavedFile(unsavedEdits, openWindow) && !gate.confirmed) return;
     if (windows.size === 1 && askToQuit(entry)) event.preventDefault();
   });
   win.on('closed', () => {
