@@ -590,3 +590,142 @@ test('startup cleanup skips stale attempts, replaced pairings and already folded
     stop();
   }
 });
+
+for (const race of ['early reconnect', 'dialog closed', 'dialog closed with reply missing']) {
+  test(`cleanup survives ${race} while activation is still pending`, async t => {
+    const { watchActivationReceipts } = await import('../src/alfred/transfer.ts');
+    t.mock.timers.enable({apis:['setTimeout']});
+    const flush = () => new Promise(resolve => setImmediate(resolve));
+    const tick = async () => { t.mock.timers.tick(60_000); await flush(); };
+    const f = locationFixture();
+    const listeners = new Set();
+    for (const backend of Object.values(f.backends)) {
+      backend.host.connection.subscribe = fn => { listeners.add(fn); return () => listeners.delete(fn); };
+    }
+    const local = f.backends.local.call, remote = f.backends.server.call;
+    let open = true, folded = false, scans = 0;
+    const receipts = [];
+    const reply = Promise.withResolvers();
+    let commit;
+    f.backends.local.call = async (cmd, args) => {
+      const result = await local(cmd,args);
+      if (args.request.step === 'locations') {
+        scans++;
+        if (f.state.source === 'frozen' && !folded)
+          result.pending = [{route,targetId:'alfred-id1',needsReceipt:true}];
+      }
+      if (args.request.step === 'acknowledgeActivation') {
+        assert.equal(args.request.active.signature,'reissued');
+        folded = true;
+      }
+      return result;
+    };
+    f.backends.server.call = async (cmd, args) => {
+      const {request} = args;
+      if (request.step === 'activate') {
+        commit = () => remote(cmd,args);
+        return reply.promise;
+      }
+      if (request.step === 'activationReceipt') {
+        receipts.push([request.approval.attempt,args.expectedHostId]);
+        if (f.state.destination !== 'active') throw new Error('still staged');
+        return {body:'peer proof',signature:'reissued',count:0};
+      }
+      return remote(cmd,args);
+    };
+    const stop = watchActivationReceipts(f.live(), id => f.backends[id].host.connection);
+    t.after(stop);
+    await flush(); // No move existed at startup.
+    f.state.source = 'frozen';
+    f.state.destination = 'staged';
+    const before = await inspectMove(f.live,route);
+    const dialog = () => { if (!open) throw new Error('Move closed.'); return f.live(); };
+    const failed = assert.rejects(advanceMove(dialog,before,'activate'), /closed|reply lost/i);
+    if (race === 'early reconnect') {
+      f.connections.server = undefined;
+      listeners.forEach(fn => fn());
+      reply.reject(new Error('reply lost'));
+      await failed;
+      f.connections.server = 'vps';
+      listeners.forEach(fn => fn());
+      await flush();
+      assert.equal(receipts.length,1);
+    } else {
+      open = false;
+    }
+    await tick();
+    assert.deepEqual(f.calls,[]);
+    const active = await commit();
+    if (race === 'dialog closed') {
+      reply.resolve(active);
+      await failed;
+    }
+    await tick();
+    assert.ok(folded, 'the old host received the signed receipt without another reconnect');
+    assert.deepEqual(f.calls,[['destination','activate'],['source','acknowledgeActivation']]);
+    assert.deepEqual(receipts.at(-1),['id1','vps']);
+    if (race === 'dialog closed with reply missing') {
+      reply.reject(new Error('reply lost'));
+      await failed;
+    }
+    await tick();
+    const settled = scans;
+    await tick();
+    assert.equal(scans,settled);
+    assert.equal(f.calls.length,2);
+  });
+}
+
+test('receipt retries back off and discard a late proof after a connection change', async t => {
+  const { watchActivationReceipts } = await import('../src/alfred/transfer.ts');
+  t.mock.timers.enable({apis:['setTimeout']});
+  const advance = async ms => {
+    t.mock.timers.tick(ms);
+    await new Promise(resolve => setImmediate(resolve));
+  };
+  const f = locationFixture();
+  f.state.source = 'frozen';
+  f.state.destination = 'active';
+  const local = f.backends.local.call, remote = f.backends.server.call;
+  const pending = Promise.withResolvers();
+  let scans = 0, requests = 0;
+  f.backends.local.call = async (cmd,args) => {
+    if (args.request.step !== 'locations') return local(cmd,args);
+    if (++scans === 1) throw new Error('lost checkpoint response');
+    return {...await local(cmd,args),pending:[{route,targetId:'alfred-id1',needsReceipt:true}]};
+  };
+  f.backends.server.call = async (cmd,args) => {
+    if (args.request.step !== 'activationReceipt') return remote(cmd,args);
+    if (++requests === 1) throw new Error('receipt unavailable');
+    return pending.promise;
+  };
+  const listeners = new Set();
+  const stop = watchActivationReceipts(f.live(), id => ({
+    get:f.backends[id].host.connection.get,
+    subscribe(fn) { listeners.add(fn); return () => listeners.delete(fn); }
+  }));
+  t.after(stop);
+  await advance(0);
+  await advance(1000);
+  assert.equal(requests,1);
+  await advance(1000);
+  assert.equal(requests,1);
+  await advance(1000);
+  assert.equal(requests,2);
+  await advance(60_000);
+  assert.equal(scans,3, 'a slow receipt must not trigger overlapping scans');
+  f.connections.server = undefined;
+  listeners.forEach(fn => fn());
+  f.hosts[0].hostEndpointId = 'replacement';
+  f.connections.server = 'vps';
+  listeners.forEach(fn => fn());
+  pending.resolve({body:'peer proof',signature:'reissued',count:0});
+  await advance(0);
+  await advance(60_000);
+  assert.equal(requests,2);
+  assert.deepEqual(f.calls,[]);
+  stop();
+  const stopped = scans;
+  await advance(60_000);
+  assert.equal(scans,stopped);
+});

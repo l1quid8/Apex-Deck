@@ -122,31 +122,44 @@ async function recoverActivation(live: () => Connections, route: Route, targetId
   const active = await submit<NonNullable<Report["proof"]>>(destinationBackend, "destination", route,
     {step: "activationReceipt", approval});
   check(live(), pair);
-  if (!active?.body || !active.signature || active.count !== 0 || active.part != null) return;
+  if (!active?.body || !active.signature || active.count !== 0 || active.part != null) throw new Error("Missing activation receipt.");
   await call(pair, "source", {step: "acknowledgeActivation", approval, active});
 }
 
-// The frozen checkpoint is the durable retry queue. Observe existing links
-// without opening any offline machines or holding up connection recovery.
-export function watchActivationReceipts(connections: Connections, connection: (id: string) => HostConnectionStore) {
-  const peers = connections.hosts.filter(h => h.remote && h.transport === "paired" && h.tier === "full");
-  if (!peers.length) return;
-  let generation = 0;
-  const online = (id: string) => {
-    try {
-      const status = connection(id).get().status;
-      return status.kind === "connected" ? status.hostId : undefined;
-    } catch { return undefined; }
+// A wake carries no approval or dialog state. The watcher always re-reads the
+// frozen checkpoint from the currently connected source before asking for proof.
+const activationWakes = new Set<(source: Backend) => void>();
+
+function watchSourceReceipts(connections: Connections, connected: HostEntry[], entry?: HostEntry) {
+  const backend = connections.backend(entry?.id ?? "local");
+  let stopped = false, running = false, requested = false;
+  let delay = 1000;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const live = () => {
+    if (stopped) throw new Error("Connection changed.");
+    return connections;
   };
-  const scan = () => {
-    const current = ++generation;
-    const live = () => {
-      if (generation !== current) throw new Error("Connection changed.");
-      return connections;
-    };
-    const connected = peers.filter(h => h.daemonHostId && online(h.id) === h.daemonHostId);
-    if (!connected.length || !online("local") || !connections.backend("local").supports?.(LOCATIONS)) return;
-    void Promise.allSettled([undefined, ...connected].map(async entry => {
+  const schedule = () => {
+    if (stopped || running || timer !== undefined) return;
+    timer = setTimeout(run, delay);
+    delay = Math.min(60_000, delay * 2);
+  };
+  const wake = (source: Backend) => {
+    if (source !== backend || stopped) return;
+    // Give the foreground acknowledgement first chance. Also cover an
+    // activation whose response never comes back to the dialog.
+    requested = true;
+    clearTimeout(timer);
+    timer = undefined;
+    delay = 1000;
+    schedule();
+  };
+  async function run() {
+    if (stopped) return;
+    timer = undefined;
+    running = true;
+    requested = false;
+    try {
       const owner = await moveLocations(live, entry);
       for (const item of owner.pending) {
         const route = item.route;
@@ -155,11 +168,47 @@ export function watchActivationReceipts(connections: Connections, connection: (i
             (entry && owner.clientEndpointId !== route.clientEndpointId)) continue;
         if (pairedSide(route, "destination") && !connected.some(h => h.daemonHostId === route.destinationHostId
             && h.hostEndpointId === route.destinationEndpointId)) continue;
-        // An offline peer, older daemon or staged destination leaves this
-        // checkpoint intact. Other agents can still finish their cleanup.
-        await recoverActivation(live, route, item.targetId).catch(() => {});
+        try { await recoverActivation(live, route, item.targetId); }
+        catch { requested = true; } // Still staged or a receipt was lost.
       }
-    }));
+    } catch {
+      requested = true; // Transient failure reading the source.
+    } finally {
+      running = false;
+      if (requested) schedule();
+    }
+  }
+  activationWakes.add(wake);
+  void run();
+  return () => {
+    stopped = true;
+    clearTimeout(timer);
+    activationWakes.delete(wake);
+  };
+}
+
+export function watchActivationReceipts(connections: Connections, connection: (id: string) => HostConnectionStore) {
+  const peers = connections.hosts.filter(h => h.remote && h.transport === "paired" && h.tier === "full");
+  if (!peers.length) return;
+  const online = (id: string) => {
+    try {
+      const status = connection(id).get().status;
+      return status.kind === "connected" ? status.hostId : undefined;
+    } catch { return undefined; }
+  };
+  const cleanups: (() => void)[] = [];
+  const reset = () => cleanups.splice(0).forEach(stop => stop());
+  const scan = () => {
+    reset();
+    if (!online("local") || !connections.backend("local").supports?.(LOCATIONS)) return;
+    const connected = peers.filter(h => h.daemonHostId && online(h.id) === h.daemonHostId && !destinationProblem(connections, h));
+    if (!connected.length) return;
+
+    // One retry loop per source. A slow or outdated machine must not block
+    // another machine's receipts. A connection change retires all old work.
+    for (const entry of [undefined, ...connected]) {
+      cleanups.push(watchSourceReceipts(connections, connected, entry));
+    }
   };
   const stops = ["local", ...peers.map(h => h.id)].flatMap(id => {
     try {
@@ -173,7 +222,7 @@ export function watchActivationReceipts(connections: Connections, connection: (i
     } catch { return []; }
   });
   scan();
-  return () => { generation++; stops.forEach(stop => stop()); };
+  return () => { reset(); stops.forEach(stop => stop()); };
 }
 
 export async function cancelOffer(live: () => Connections, route: Route, targetId: string) {
@@ -300,6 +349,7 @@ export async function advanceMove(live: () => Connections, move: Move, step: Ste
         if (move.selected && source.targetId)
           await recoverActivation(live, move.selected, source.targetId).catch(() => {});
       };
+      if (move.selected) activationWakes.forEach(wake => wake(move.sourceBackend));
       let active: Report;
       try {
         active = await call(move, "destination", { step, approval: target.approval, frozen: source.proof!, confirmProvider: true, confirmNewAccess: true });
