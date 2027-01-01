@@ -187,6 +187,47 @@ fn request(worker: &mut Worker<'_>, session: &mut Session<'_, '_>) -> Result<Sta
 }
 
 #[tokio::test]
+async fn start_requires_local_project_authority_and_an_unambiguous_worker() -> Result<(), String> {
+    trial("jobs-start-grants", |host, id, _, _, _, _| {
+        let mut session = host.store().session()?.unwrap();
+        let profile = json!({
+            "id":"coder", "display_name":"Coder", "persona":"", "access":"read",
+            "backend":{"kind":"scripted","lines":["Done"]}
+        });
+        session["profiles"] = json!([profile]);
+        session = host.store().save_session_snapshot(&session)?;
+        let select = || launch::ThreadTarget::local(host, id, "w", vec!["coder".into()]);
+        assert!(select().is_err());
+        host.change_assistant(id, |a| {
+            a.workspace_config_version = Some(4);
+            a.profile.as_mut().unwrap().access = apex_core::Access::Full;
+            a.policy = Some(Default::default());
+            Ok(())
+        })?;
+        select()?;
+        session["profiles"] = json!([profile, profile]);
+        session = host.store().save_session_snapshot(&session)?;
+        assert_eq!(session["profiles"].as_array().unwrap().len(), 2);
+        assert!(select().is_err());
+        session["profiles"] = json!([profile]);
+        host.store().save_session(&session)?;
+        select()?;
+        host.change_assistant(id, |a| {
+            a.budget.daily_limit_micros = Some(1_000_000);
+            Ok(())
+        })?;
+        assert!(select().is_err());
+        host.change_assistant(id, |a| {
+            a.budget.daily_limit_micros = None;
+            a.allowed_folders.clear();
+            Ok(())
+        })?;
+        assert!(select().is_err());
+        Ok(())
+    })
+}
+
+#[tokio::test]
 async fn actual_thread_status_rechecks_policy_replays_results_and_retires_on_off(
 ) -> Result<(), String> {
     trial("jobs-effects", |host, id, session, keys, _, _| {

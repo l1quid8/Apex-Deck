@@ -727,6 +727,7 @@ mod tests {
             issued: at,
             expires: at + WEEK,
             thread: None,
+            start: None,
             text: "First".into(),
         };
         let mut page = Page {

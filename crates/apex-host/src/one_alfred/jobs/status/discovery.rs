@@ -61,7 +61,7 @@ impl Search {
         if self.peers.get(&peer) != Some(&scope) || roster.read_home()? != queue.owner {
             return Err("Wrong Alfred search peer".into());
         }
-        self.note.check_waiting(queue.host, None)?;
+        self.note.check_waiting(queue.host, None, false)?;
         self.current(roster, now())?;
         send()
     }
@@ -99,8 +99,14 @@ impl Local<'_> {
     }
 }
 
+pub struct Pending {
+    pub ticket: Ticket,
+    pub peer: Key,
+    pub stopping: bool,
+}
+
 pub struct Schedule {
-    pub waiting: Vec<(Ticket, Key)>,
+    pub waiting: Vec<Pending>,
     pub search: Option<Search>,
     // Clock skew or capacity can prevent planning a valid queued note.
     pub deferred: bool,

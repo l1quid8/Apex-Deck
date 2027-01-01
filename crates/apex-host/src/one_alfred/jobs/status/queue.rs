@@ -160,7 +160,7 @@ impl<'a> Home<'a> {
                 return Err("Invalid queued Alfred job".into());
             }
             if let State::Finished { report, .. } = &e.state {
-                report.verify(e.ticket)?;
+                report.verify(&e.status)?;
             }
         }
         Ok(ledger)
@@ -276,7 +276,7 @@ impl<'a> Home<'a> {
                                 ..
                             }
                     )
-                    && self.check_chat(home, &e.status).is_ok()
+                    && self.check_chat(home, e).is_ok()
             })
             .map(|e| e.ticket)
             .collect())
@@ -355,7 +355,7 @@ impl<'a> Home<'a> {
         if scope != ticket.scope {
             return Err("Changed Alfred work link".into());
         }
-        self.check_chat(home, &ledger.entries[i].status)?;
+        self.check_chat(home, &ledger.entries[i])?;
         if matches!(ledger.entries[i].state, State::Queued) {
             ledger.entries[i].state = State::Sent;
         }
@@ -393,7 +393,7 @@ impl<'a> Home<'a> {
         if !ledger.entries[i].matches(status, action)? || home.read_home()? != self.owner {
             return Err("Changed Alfred job before dispatch".into());
         }
-        self.check_chat(home, &ledger.entries[i].status)?;
+        self.check_chat(home, &ledger.entries[i])?;
         // Ownership locks and checking the entire ledger can take time.
         // Sample membership and the job clock after all blocking work.
         let at = check(home)?;
@@ -432,11 +432,11 @@ impl<'a> Home<'a> {
         if e.status.thread != status.thread {
             return Err("Changed Alfred status target".into());
         }
-        self.check_chat(home, &e.status)?;
+        self.check_chat(home, e)?;
         let current = e.matches(status, action)?;
         match reply {
             Reply::Pending(Some(report)) if !matches!(action, Action::Ack(_)) => {
-                report.verify(ticket)?;
+                report.verify(status)?;
                 if let State::Finished { report: saved, .. } = &e.state {
                     if saved.result != report.result {
                         return Err("Conflicting Alfred status results".into());
@@ -521,6 +521,16 @@ impl<'a> Home<'a> {
 }
 
 impl Entry {
+    fn stopping(&self) -> bool {
+        matches!(self.state, State::Stopping | State::Expiring)
+    }
+
+    fn settling(&self) -> bool {
+        // A restored ledger may predate a dispatch the target already saw.
+        // Only a Stop or receipt can drain outside the original conversation.
+        self.stopping() || matches!(self.state, State::Finished { .. })
+    }
+
     fn matches(&self, status: &Status, action: &Action) -> Result<bool, String> {
         if self.status.thread != status.thread || self.ticket != status.job.ticket()? {
             return Ok(false);

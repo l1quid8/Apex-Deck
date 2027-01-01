@@ -13,6 +13,14 @@ const THREAD: &str = "target-only";
 
 #[derive(Clone, Copy, PartialEq)]
 enum Scenario {
+    Launch,
+    StopRunning,
+    StopAndReset,
+    PollBatch,
+    LateStop,
+    RestartRunning,
+    ChangeWorker,
+    StopOffline,
     Restart,
     RemoveSender,
     Cancel,
@@ -120,6 +128,42 @@ async fn signed_status_finishing_before_body_does_not_lose_a_shared_question() -
         .unwrap()
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+async fn signed_start_runs_only_on_the_selected_computer_with_no_windows() -> Result<(), String> {
+    exercise_signed(Scenario::Launch).await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+async fn signed_start_stops_a_live_turn_and_an_offline_request() -> Result<(), String> {
+    exercise_signed(Scenario::StopRunning).await?;
+    exercise_signed(Scenario::StopOffline).await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+async fn signed_start_reopening_an_attempted_job_never_runs_it_twice() -> Result<(), String> {
+    exercise_signed(Scenario::RestartRunning).await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+async fn signed_start_pending_stop_survives_conversation_reset() -> Result<(), String> {
+    exercise_signed(Scenario::StopAndReset).await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+async fn signed_start_polls_each_running_turn_before_sleeping() -> Result<(), String> {
+    exercise_signed(Scenario::PollBatch).await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+async fn signed_start_late_stop_rechecks_access_before_releasing_a_result() -> Result<(), String> {
+    exercise_signed(Scenario::LateStop).await
+}
+
+#[tokio::test]
+async fn signed_start_never_adopts_another_worker_under_the_same_id() -> Result<(), String> {
+    exercise_signed(Scenario::ChangeWorker).await
+}
+
 async fn exercise_signed(case: Scenario) -> Result<(), String> {
     let (mac, pc, server, mobile) = tokio::join!(endpoint(), endpoint(), endpoint(), endpoint());
     let (main, mac_key, pc_key, mac_link, pc_link) =
@@ -178,6 +222,38 @@ async fn exercise_signed(case: Scenario) -> Result<(), String> {
     let (dst, dst_id) = temp.machine("pc");
     let (hub, owner) = temp.machine("home");
     seed_alfred_status_thread(&dst, &dst_id, THREAD)?;
+    use apex_host::test_support::{alfred_worker_threads, seed_alfred_worker};
+    let start = matches!(
+        case,
+        Scenario::Launch
+            | Scenario::StopRunning
+            | Scenario::StopAndReset
+            | Scenario::PollBatch
+            | Scenario::LateStop
+            | Scenario::RestartRunning
+            | Scenario::ChangeWorker
+            | Scenario::StopOffline
+    );
+    let listener = if matches!(
+        case,
+        Scenario::StopRunning
+            | Scenario::RestartRunning
+            | Scenario::StopAndReset
+            | Scenario::PollBatch
+    ) {
+        Some(tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap())
+    } else {
+        None
+    };
+    if start {
+        let backend = match &listener {
+            Some(server) => {
+                json!({"kind":"open_ai_compatible","base_url":format!("http://{}/v1",server.local_addr().unwrap()),"model":"held"})
+            }
+            None => json!({"kind":"scripted","lines":["Headless answer."]}),
+        };
+        seed_alfred_worker(&dst, &dst_id, backend)?;
+    }
     if matches!(case, Scenario::Ambiguous | Scenario::DeniedCopy) {
         seed_alfred_status_thread(&src, &src_id, THREAD)?;
     }
@@ -221,12 +297,14 @@ async fn exercise_signed(case: Scenario) -> Result<(), String> {
                 path,
             };
             let (out, incoming) = dial(endpoint, &server, ALPN).await;
+            // Keep both connection owners alive through the peer's FIN
+            // acknowledgement, including on a multi-thread runtime.
             let (sent, received) = tokio::join!(
-                local.send(out, service, key, NEXT),
-                remote.receive(incoming, 1, "/home", roots, server.secret_key())
+                local.send(out.clone(), service, key, NEXT),
+                remote.receive(incoming.clone(), 1, "/home", roots, server.secret_key())
             );
-            sent?;
-            received?;
+            sent.map_err(|why| format!("Initial contributor send failed: {why}"))?;
+            received.map_err(|why| format!("Initial home receive failed: {why}"))?;
         }
         let missing = match case {
             Scenario::MissingFirst => 1,
@@ -256,6 +334,26 @@ async fn exercise_signed(case: Scenario) -> Result<(), String> {
                         .queue_message(&src, r, sign(&mac_key, &bad)?)
                         .is_err());
                 }
+                if start {
+                    let target = apex_host::one_alfred::status::ThreadTarget::local(
+                        &dst,
+                        &dst_id,
+                        "w",
+                        vec!["coder".into()],
+                    )?;
+                    doc = send_path.start_thread_document(
+                        &src,
+                        r.head(),
+                        target,
+                        "Check the build",
+                    )?;
+                    let mut bad = doc.clone();
+                    bad["kind"] = json!("alfred.chat.send.v1");
+                    bad["button"] = json!("Send");
+                    assert!(send_path
+                        .queue_message(&src, r, sign(&mac_key, &bad)?)
+                        .is_err());
+                }
                 if case == Scenario::Ordinary {
                     doc["kind"] = json!("alfred.chat.send.v1");
                     doc["button"] = json!("Send");
@@ -271,6 +369,15 @@ async fn exercise_signed(case: Scenario) -> Result<(), String> {
                     }
                 }
                 let key = send_path.queue_message(&src, r, sign(&mac_key, &doc)?)?;
+                if case == Scenario::PollBatch {
+                    let second = send_path.start_thread_document(
+                        &src,
+                        r.head(),
+                        serde_json::from_value(doc["start"].clone()).unwrap(),
+                        "Check another build",
+                    )?;
+                    send_path.queue_message(&src, r, sign(&mac_key, &second)?)?;
+                }
                 if case == Scenario::Refusal {
                     let second = send_path.fixture_status(&src, r.head(), THREAD)?;
                     send_path.queue_message(&src, r, sign(&mac_key, &second)?)?;
@@ -293,21 +400,32 @@ async fn exercise_signed(case: Scenario) -> Result<(), String> {
             host: &hub,
             path: &send_path,
         };
-        let total = 1 + missing + usize::from(case == Scenario::Refusal || question.is_some());
+        let total = 1
+            + missing
+            + usize::from(
+                matches!(case, Scenario::Refusal | Scenario::PollBatch) || question.is_some(),
+            );
         for start in (0..total).step_by(DRAIN_LIMIT) {
             let (sent, received) = tokio::join!(
                 source.drain(out.clone(), author, from_mac, false),
                 remote.receive_batch(incoming.clone(), 1, "/home", roots, server.secret_key())
             );
             let expected = DRAIN_LIMIT.min(total - start);
-            assert_eq!(sent?, expected);
-            assert_eq!(received?, expected);
+            assert_eq!(
+                sent.map_err(|why| format!("Queue send failed: {why}"))?,
+                expected
+            );
+            assert_eq!(
+                received.map_err(|why| format!("Queue receive failed: {why}"))?,
+                expected
+            );
         }
         let mut queue =
             status::Home::open(&hub, &home, 1, "/home", roots, server.secret_key(), true)?;
         let file =
             protected_fixture_path(&temp.0.join("home/saved-chats-v1/alfred-home-jobs-v1.json"));
         let initial = std::fs::read(&file).unwrap();
+        let reopened = std::sync::OnceLock::new();
         let mut worker = status::Computer::new(&dst, &worker_store, &dst_id, target, from_pc, true);
         // The replaced connections still look live but nobody serves them.
         let stale = if case == Scenario::Automatic {
@@ -324,6 +442,197 @@ async fn exercise_signed(case: Scenario) -> Result<(), String> {
             status::Computer::new(&src, &source_store, &src_id, author, from_mac, true);
         let (other, origin) = dial(&mac, &server, status::ALPN).await;
         let all = [origin.clone(), peer.clone(), peer.clone()];
+        if start {
+            // The home saves the exact target while it is offline. No
+            // discovery or live connection to the sender is required.
+            assert_eq!(queue.step(&owner, &[]).await?, Progress::WaitingForComputer);
+            if case == Scenario::PollBatch {
+                let server = listener.as_ref().unwrap();
+                let tickets = queue.pending()?;
+                assert_eq!(tickets.len(), 2);
+                tokio::select! {
+                    result = queue.run_ready(&owner, &all[1..2]) => assert_eq!(result?, Progress::Running),
+                    result = worker.serve_connection(local.clone()) => panic!("Worker ended early: {result:?}"),
+                }
+                assert_eq!(alfred_worker_threads(&dst)?.len(), 2);
+                let _first = timeout(WAIT, server.accept()).await.unwrap().unwrap();
+                let _second = timeout(WAIT, server.accept()).await.unwrap().unwrap();
+                // The first worker is still live. Refuse the next exchange
+                // and verify the home keeps its polling timer armed.
+                let (progress, served) = timeout(WAIT * 2, async {
+                    tokio::join!(queue.run_ready(&owner, &all[1..2]), async {
+                        worker.handle(local.clone()).await?;
+                        let (mut output, _input) =
+                            local.accept_bi().await.map_err(|e| e.to_string())?;
+                        output.reset(1u32.into()).map_err(|e| e.to_string())
+                    })
+                })
+                .await
+                .unwrap();
+                served?;
+                assert_eq!(progress?, Progress::Running);
+                // The previous round visited the second ticket last. Stop
+                // must jump ahead of a fresh poll for the first one.
+                queue.cancel(&owner, tickets[1])?;
+                let (progress, handled) =
+                    tokio::join!(queue.step(&owner, &all[1..2]), worker.handle(local.clone()));
+                handled?;
+                assert!(matches!(progress?, Progress::Running | Progress::Advanced));
+                let receipts =
+                    protected_fixture_path(&temp.0.join("pc/saved-chats-v1/alfred-jobs-v1.json"));
+                let book: serde_json::Value =
+                    serde_json::from_slice(&std::fs::read(receipts).unwrap()).unwrap();
+                assert_eq!(book["rows"][0]["phase"], "Attempted");
+                assert!(
+                    book["rows"][1]["phase"] == "Stopping"
+                        || book["rows"][1]["phase"]["Finished"] == "Stopped"
+                );
+                return Ok(());
+            }
+            let ticket = queue.pending()?[0];
+            assert!(queue.cancel("another-alfred", ticket).is_err());
+            if case == Scenario::StopOffline {
+                queue.cancel(&owner, ticket)?;
+            }
+            let mut held = None;
+            let mut predecessor = None;
+            let mut accepted = None;
+            for pass in 0..15 {
+                let (progress, handled) =
+                    tokio::join!(queue.step(&owner, &all[1..2]), worker.handle(local.clone()));
+                if case == Scenario::ChangeWorker && pass == 1 {
+                    assert_eq!(handled.unwrap_err(), "Changed Alfred worker or project");
+                    assert!(progress.is_err());
+                    assert!(alfred_worker_threads(&dst)?.is_empty());
+                    return Ok(());
+                }
+                let progress = match (progress, handled) {
+                    (Ok(step), Ok(())) => step,
+                    (home, computer) => {
+                        return Err(format!(
+                            "Thread step {pass} failed, home {home:?}, computer {computer:?}"
+                        ))
+                    }
+                };
+                if pass == 0 && matches!(case, Scenario::LateStop | Scenario::StopAndReset) {
+                    accepted = Some(std::fs::read(&file).unwrap());
+                } else if case == Scenario::LateStop && progress == Progress::Advanced {
+                    // The target finished but the home lost the result.
+                    // A later Stop cannot serve as a fresh project grant.
+                    std::fs::write(&file, accepted.take().unwrap()).unwrap();
+                    queue.cancel(&owner, ticket)?;
+                    seed_alfred_worker(
+                        &dst,
+                        &dst_id,
+                        json!({"kind":"scripted","lines":["Replacement"]}),
+                    )?;
+                    let (home, served) =
+                        tokio::join!(queue.step(&owner, &all[1..2]), worker.handle(local.clone()));
+                    assert_eq!(served.unwrap_err(), "Changed Alfred worker or project");
+                    assert!(home.is_err());
+                    assert!(exchange_page(&hub, &owner, message, |_, _| Ok(())).is_err());
+                    return Ok(());
+                }
+                if case == Scenario::ChangeWorker && pass == 0 {
+                    seed_alfred_worker(
+                        &dst,
+                        &dst_id,
+                        json!({"kind":"scripted","lines":["Replacement"]}),
+                    )?;
+                }
+                if pass == 0 && case == Scenario::Launch {
+                    // Restart after acceptance requires a fresh confirmation.
+                    worker =
+                        status::Computer::new(&dst, &worker_store, &dst_id, target, from_pc, false);
+                }
+                if progress == Progress::Running {
+                    if let Some(server) = &listener {
+                        if held.is_none() {
+                            held = Some(
+                                timeout(WAIT, server.accept())
+                                    .await
+                                    .map_err(|_| "No worker request")?
+                                    .unwrap(),
+                            );
+                            if case == Scenario::RestartRunning {
+                                // Reopen the folder with a separate Host while
+                                // keeping the old Host and its worker alive.
+                                let replacement = status::Computer::new(
+                                    reopened.get_or_init(|| temp.reopen("pc")),
+                                    &worker_store,
+                                    &dst_id,
+                                    target,
+                                    from_pc,
+                                    false,
+                                );
+                                predecessor = Some(std::mem::replace(&mut worker, replacement));
+                            } else {
+                                if case == Scenario::StopAndReset {
+                                    // A restored home may not remember dispatch.
+                                    std::fs::write(&file, accepted.take().unwrap()).unwrap();
+                                }
+                                queue.cancel(&owner, ticket)?;
+                                if case == Scenario::StopAndReset {
+                                    hub.personal_conversation_new(&owner)?;
+                                    assert_eq!(
+                                        queue.step(&owner, &[]).await?,
+                                        Progress::WaitingForComputer
+                                    );
+                                }
+                            }
+                        }
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                }
+                if queue.pending()?.is_empty() {
+                    break;
+                }
+            }
+            assert!(queue.pending()?.is_empty());
+            assert_eq!(queue.step(&owner, &[]).await?, Progress::Idle);
+            let result = exchange_page(&hub, &owner, message, |_, _| Ok(()));
+            let threads = alfred_worker_threads(&dst)?;
+            assert_eq!(threads.len(), usize::from(case != Scenario::StopOffline));
+            assert!(alfred_worker_threads(&src)?.is_empty());
+            assert!(alfred_worker_threads(&hub)?.is_empty());
+            if matches!(case, Scenario::RestartRunning | Scenario::StopAndReset) {
+                assert!(result.is_err());
+                let saved = hub.personal_get(&owner)?;
+                assert!(saved.extra["alfredChatV1"][0]["reply"]["Unknown"].is_object());
+                assert_eq!(threads[0].client_messages.len(), 1);
+                // The original provider connection closes on retirement.
+                // No replacement request may be waiting on the listener.
+                let (mut stream, _) = held.unwrap();
+                let closed = timeout(WAIT, tokio::io::copy(&mut stream, &mut tokio::io::sink()))
+                    .await
+                    .expect("orphaned worker after restart");
+                assert!(
+                    closed.is_ok()
+                        || closed.unwrap_err().kind() == std::io::ErrorKind::ConnectionReset
+                );
+                let server = listener.unwrap().into_std().unwrap();
+                assert!(
+                    matches!(server.accept(), Err(e) if e.kind() == std::io::ErrorKind::WouldBlock)
+                );
+                drop(predecessor);
+                return Ok(());
+            }
+            let History::Quote { text, .. } = &result?.quotes[1] else {
+                panic!("missing answer")
+            };
+            if case == Scenario::Launch {
+                assert!(text.contains("finished"), "{text}");
+                assert_eq!(threads[0].transcript[0].text, "Check the build");
+                assert_eq!(threads[0].transcript[1].text, "Headless answer.");
+                assert_eq!(threads[0].client_messages.len(), 1);
+            } else {
+                assert!(text.contains("stopped"), "{text}");
+                if case == Scenario::StopRunning {
+                    assert!(held.is_some());
+                }
+            }
+            return Ok(());
+        }
         if matches!(case, Scenario::Ordinary | Scenario::Expire) {
             assert_eq!(queue.step(&owner, &all).await?, Progress::Idle);
             assert!(queue.pending()?.is_empty());
