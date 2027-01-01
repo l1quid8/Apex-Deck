@@ -1259,3 +1259,185 @@ async fn code_mode_whole_output_refusals_and_long_lists_stay_short() {
     assert!(!dir.join("x").exists());
     std::fs::remove_dir_all(dir).unwrap();
 }
+
+#[tokio::test]
+async fn code_mode_aggregate_filters_globally_and_tests_sums_after_grouping() {
+    let dir = scratch("aggregate-group");
+    std::fs::create_dir_all(dir.join("events/sub")).unwrap();
+    std::fs::write(dir.join("events/one.log"), concat!(
+        "FEE {\"kind\":\"a\",\"zone\":3,\"paid\":true,\"n\":35}\n",
+        "FEE {\"kind\":\"a\",\"zone\":2,\"paid\":true,\"n\":9}\n",
+        "FEE {\"kind\":\"a\",\"zone\":4,\"paid\":true,\"n\":20}\n",
+    )).unwrap();
+    std::fs::write(dir.join("events/sub/two.log"), concat!(
+        "FEE {\"kind\":\"a\",\"zone\":3,\"paid\":true,\"n\":-16}\n",
+        "FEE {\"kind\":\"a\",\"zone\":2,\"paid\":true,\"n\":12}\n",
+        "FEE {\"kind\":\"b\",\"zone\":3,\"paid\":true,\"n\":90}\n",
+        "FEE {\"kind\":\"a\",\"zone\":4,\"n\":100}\n",
+        "RETRY {\"kind\":\"a\",\"zone\":2,\"paid\":true,\"n\":12}\n",
+    )).unwrap();
+    std::fs::copy(dir.join("events/one.log"), dir.join("archived.log")).unwrap();
+    let tools = toolbox(&dir);
+    let answers = approver(Decision::Reject);
+    let mut turn = Turn::new(&tools, Access::Read, false, Access::Read, &answers, &|_| {});
+    let mut spec = json!({"glob":"events/**/*.log","prefix":"FEE ","where":{"kind":"a","paid":true},
+                          "groupBy":"zone","sum":"n","having":{"gt":20}});
+    for (having, expected) in [
+        (json!({"gt":20}), json!({"count":1,"total":21})),
+        (json!({"gte":20}), json!({"count":2,"total":41})),
+        (json!({"gt":21}), json!({"count":0,"total":0})),
+    ] {
+        spec["having"] = having;
+        let result = turn.run(&call("deck_code_mode", json!({"aggregate":spec}))).await;
+        let report: Value = serde_json::from_str(&result.text).expect(&result.text);
+        assert_eq!(report["status"], "ok");
+        assert_eq!(report["output"], expected);
+        assert_eq!(report["steps"][1]["items"], 2);
+    }
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[tokio::test]
+async fn code_mode_aggregate_latest_precedes_where_and_conflicting_winners_are_unavailable() {
+    let dir = scratch("aggregate-latest");
+    let record = json!({"account":1,"seq":9007199254740993u64,"ok":true,"net":-6});
+    std::fs::write(dir.join("a"), format!("{record}\n{}\n",
+        json!({"account":2,"seq":1,"ok":true,"net":900}))).unwrap();
+    std::fs::write(dir.join("b"), format!("{record}\n{}\n{}\n",
+        json!({"account":1,"seq":9007199254740992u64,"ok":true,"net":25}),
+        json!({"account":2,"seq":2,"ok":false,"net":200}))).unwrap();
+    let tools = toolbox(&dir);
+    let answers = approver(Decision::Reject);
+    let mut turn = Turn::new(&tools, Access::Read, false, Access::Read, &answers, &|_| {});
+    let spec = json!({"files":["a","b"],"prefix":"","latestBy":{"field":"account","order":"seq"},
+                      "where":{"ok":true},"sum":"net"});
+    let query = call("deck_code_mode", json!({"aggregate":spec}));
+    let result = turn.run(&query).await;
+    let report: Value = serde_json::from_str(&result.text).expect(&result.text);
+    assert_eq!(report["output"], json!({"count":1,"total":-6}));
+    for invalid in [
+        json!({"account":1,"seq":9007199254740993u64,"ok":true,"net":2,"note":"PRIVATE"}),
+        json!({"account":1,"seq":"PRIVATE","ok":false}),
+        json!({"seq":12,"note":"PRIVATE"}),
+    ] {
+        std::fs::write(dir.join("b"), format!("{invalid}\n")).unwrap();
+        let result = turn.run(&query).await;
+        let report: Value = serde_json::from_str(&result.text).expect(&result.text);
+        assert_eq!(report["status"], "partial");
+        assert!(report["output"].is_null());
+        assert!(report["outputError"].as_str().unwrap().contains("latestBy"));
+        assert!(!result.text.contains("PRIVATE"));
+    }
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[tokio::test]
+async fn code_mode_aggregate_manifest_respects_denials_incomplete_reads_and_call_limit() {
+    let dir = scratch("aggregate-manifest");
+    let outside = scratch("aggregate-outside");
+    std::fs::write(outside.join("private"), "PRIVATE").unwrap();
+    std::fs::write(dir.join("wide"), "x".repeat(2001)).unwrap();
+    std::fs::write(dir.join("good file"), "Q {\"n\":15}\n").unwrap();
+    let tools = toolbox(&dir);
+    let answers = approver(Decision::Reject);
+    let mut turn = Turn::new(&tools, Access::Ask, false, Access::Ask, &answers, &|_| {});
+    let spec = json!({"manifest":{"path":"index","prefix":"USE ","field":"file","where":{"on":true}},
+                      "prefix":"Q ","sum":"n"});
+    let query = call("deck_code_mode", json!({"arguments":{"aggregate":spec}}));
+    let line = |file: Value, on| format!("USE {}\n", json!({"file":file,"on":on}));
+    let included = line(json!("good file"), true);
+    let excluded = line(json!(outside.join("private")), false);
+    for (extra, status, expected) in [
+        (excluded, "ok", json!({"count":1,"total":15})),
+        (line(json!(outside.join("private")), true), "refused", Value::Null),
+        (line(json!("wide"), true), "error", Value::Null),
+        (included.repeat(127), "blocked", Value::Null),
+    ] {
+        std::fs::write(dir.join("index"), format!("{included}{extra}")).unwrap();
+        let result = turn.run(&query).await;
+        let report: Value = serde_json::from_str(&result.text).expect(&result.text);
+        assert_eq!(report["steps"][1]["status"], status);
+        assert_eq!(report["output"], expected);
+        assert!(!result.text.contains("PRIVATE"));
+    }
+    assert_eq!(answers.asked.lock().unwrap().len(), 1);
+    std::fs::remove_dir_all(dir).unwrap();
+    std::fs::remove_dir_all(outside).unwrap();
+}
+
+#[tokio::test]
+async fn code_mode_aggregate_rejects_ambiguous_inputs_before_any_child_runs() {
+    let dir = scratch("aggregate-invalid");
+    let tools = toolbox(&dir);
+    let answers = approver(Decision::Approve);
+    let steps = Mutex::new(Vec::new());
+    let progress = |event: Progress<'_>| {
+        if let Progress::Work(step) = event { steps.lock().unwrap().push(step.key.clone()); }
+    };
+    let mut turn = Turn::new(&tools, Access::Full, false, Access::Full, &answers, &progress);
+    let spec = json!({"glob":"*.txt","prefix":"Q ","sum":"n"});
+    let write = json!([[{"id":"w","tool":"write_file","args":{"path":"x","content":"x"}}]]);
+    let mut invalid = vec![json!({"aggregate":spec,"stages":write,"output":null}),
+                           json!({"arguments":{"aggregate":spec},"stages":write,"output":null})];
+    for extra in [json!({"files":["file"]}), json!({"sum":null}), json!({"whre":{}}),
+                  json!({"where":{"flag":[]}}), json!({"having":{"gt":1}}),
+                  json!({"groupBy":"unit","having":{"gt":1,"lt":4}}),
+                  json!({"latestBy":{"field":"name","order":"r","max":1}}),
+                  json!({"glob":{"$ref":"foo"}}), json!({"prefix":"x".repeat(65536)})] {
+        let mut bad = spec.clone();
+        bad.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+        invalid.push(json!({"aggregate":bad}));
+    }
+    for value in invalid {
+        let (reply, ok) = turn.run_checked(&call("deck_code_mode", value)).await;
+        assert!(!ok && reply.text.contains("No children executed"), "{}", reply.text);
+    }
+    assert!(steps.lock().unwrap().iter().all(|key| !key.contains(":batch:")));
+    assert!(!dir.join("x").exists());
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[tokio::test]
+async fn code_mode_aggregate_rejects_invalid_sources_instead_of_silent_zeroes() {
+    let dir = scratch("aggregate-input-shape");
+    std::fs::write(dir.join("data"), "S {\"id\":1,\"n\":3}\n").unwrap();
+    std::fs::write(dir.join("manifest"), "R {\"f\":{\"$ref\":\"data\"}}\n").unwrap();
+    let tools = toolbox(&dir);
+    let answers = approver(Decision::Reject);
+    let mut turn = Turn::new(&tools, Access::Read, false, Access::Read, &answers, &|_| {});
+    for spec in [
+        json!({"glob":"absent/*.ndjson","prefix":"S ","sum":"n"}),
+        json!({"files":["data"],"prefix":"MISS ","sum":"n"}),
+        json!({"manifest":{"path":"manifest","prefix":"R ","field":"f"},"prefix":"S "}),
+        json!({"manifest":{"path":"manifest","prefix":"MISS ","field":"f"},"prefix":"S "}),
+    ] {
+        let result = turn.run(&call("deck_code_mode", json!({"aggregate":spec}))).await;
+        let report: Value = serde_json::from_str(&result.text).expect(&result.text);
+        assert_eq!(report["status"], "partial", "{}", result.text);
+        assert!(report["output"].is_null());
+    }
+    let spec = json!({"files":["data"],"prefix":"S ","where":{"id":2},"sum":"n"});
+    let result = turn.run(&call("deck_code_mode", json!({"aggregate":spec}))).await;
+    let report: Value = serde_json::from_str(&result.text).expect(&result.text);
+    assert_eq!(report["output"], json!({"count":0,"total":0}));
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn code_mode_aggregate_does_not_split_one_filename_into_unrelated_files() {
+    let dir = scratch("aggregate-glob-lines");
+    std::fs::write(dir.join("a\nb.log"), "S {\"n\":2}\n").unwrap();
+    std::fs::write(dir.join("a"), "S {\"n\":1}\n").unwrap();
+    std::fs::write(dir.join("b.log"), "S {\"n\":4}\n").unwrap();
+    let tools = toolbox(&dir);
+    let answers = approver(Decision::Reject);
+    let mut turn = Turn::new(&tools, Access::Read, false, Access::Read, &answers, &|_| {});
+    let spec = json!({"glob":"*.log","prefix":"S ","sum":"n"});
+    let result = turn.run(&call("deck_code_mode", json!({"aggregate":spec}))).await;
+    let report: Value = serde_json::from_str(&result.text).expect(&result.text);
+    assert_eq!(report["status"], "partial");
+    assert!(report["output"].is_null());
+    assert_eq!(report["steps"][1]["status"], "blocked");
+    std::fs::remove_dir_all(dir).unwrap();
+}

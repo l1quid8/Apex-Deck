@@ -18,7 +18,7 @@ spec = importlib.util.spec_from_file_location("study_turns", SCRIPTS / "code-mod
 study = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(study)
 METER = SCRIPTS / "code-mode-provider-meter.py"
-DRIVER = ROOT / "target" / "debug" / "examples" / "code_mode_turn"
+DRIVER = Path(os.environ.get("CARGO_TARGET_DIR", ROOT / "target")).resolve() / "debug" / "examples" / "code_mode_turn"
 MODEL = "gemini-4-neon-high"
 
 FAKE_AGY = '''#!/usr/bin/env python3
@@ -37,14 +37,16 @@ elif args == ["usage", "--json"]:
         {"name": "Gemini Models", "buckets": [{"remaining_fraction": 1}]}]}}}))
 else:
     print(json.dumps({"event": "init", "init": {"model": "gemini-4-neon-high"}}))
-    prompt = sys.stdin.read()
+    prompt = json.loads(sys.stdin.read())["message"]["content"]
     if "Deck provides Apex Code Mode" in prompt and "These tool calls already ran." not in prompt:
         marker = re.search(r"DECK_UCU_[0-9a-f]+", prompt).group()
-        call = {"id": "r", "tool": "read_file", "args": {"path": "input.txt"}}
-        answer = marker + " " + json.dumps({"tool": "deck_code_mode", "arguments": {
-            "stages": [[call]], "output": {"$ref": "r"}}})
+        example, _ = json.JSONDecoder().raw_decode(prompt[prompt.index('{"aggregate":'):])
+        answer = marker + " " + json.dumps({"tool": "deck_code_mode", "arguments": example})
+    elif "These tool calls already ran." in prompt:
+        record = json.loads(prompt.strip().splitlines()[-1])
+        answer = json.dumps(json.loads(record["result"])["output"])
     else:
-        answer = "fixture answer"
+        answer = json.dumps({"count":1,"total":-4})
     print(json.dumps({"event": "result", "result": {"status": "SUCCESS", "response": answer}}))
 '''
 
@@ -70,7 +72,8 @@ class MeterTests(unittest.TestCase):
         self.flags = ["--model", MODEL, "--input-format", "stream-json", "--output-format", "stream-json"]
 
     def meter(self, args):
-        return subprocess.run([METER, *args], env=self.env, cwd=self.root, input="", text=True,
+        message = json.dumps({"event": "user", "message": {"role": "user", "content": "Meter check"}})
+        return subprocess.run([METER, *args], env=self.env, cwd=self.root, input=message, text=True,
                               capture_output=True, timeout=5)
 
     def recorded_calls(self):
@@ -124,8 +127,12 @@ class MeterTests(unittest.TestCase):
             with self.subTest(arm=arm), patch.dict(os.environ, {
                     "PATH": os.path.relpath(self.bin), "FIXTURE_CALLS": str(self.calls),
                     "APEX_DECK_BIN": sys.executable}):
-                row = study.run(options, {"input.txt": "fixture"}, "Read input.txt", arm)
-                self.assertEqual(row["result"].get("answer"), "fixture answer", row["result"])
+                row = study.run(options, {"meters/a.log": 'USE {"day":true,"watts":-4}'}, "Read meters.", arm)
+                study.score(row, {"count": 1, "total": -4}, arm, MODEL)
+                self.assertTrue(row["valid_correct"], row["result"])
+                self.assertEqual(row["executed_batches"], rounds - 1)
+                self.assertEqual(row["completed_native_children"], 2 * (rounds - 1))
+                self.assertEqual(row["native_partial_replies"], 0)
                 self.assertEqual([launch["observed"] for launch in row["provider_launches"]], [[MODEL]] * rounds)
                 metadata, usage, *inference = self.recorded_calls()
                 self.assertEqual([metadata, usage], [["models"], ["usage", "--json"]])

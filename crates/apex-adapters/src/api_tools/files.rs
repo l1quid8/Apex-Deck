@@ -368,14 +368,21 @@ fn matches(matcher: &(globset::GlobMatcher, bool), rel: &Path) -> bool {
 pub(super) fn glob(root: &Path, pattern: &str) -> Result<Output, String> {
     let matcher = matcher(pattern)?;
     let mut found: Vec<(SystemTime, String)> = Vec::new();
+    let mut lossy = false;
     let mut incomplete = false;
     for entry in walked_files(root, &mut incomplete) {
         let Ok(rel) = entry.path().strip_prefix(root) else { continue };
         if matches(&matcher, rel) {
+            // Batch callers split this display on newlines and reuse paths.
+            // A lossy name cannot safely stand for the original file.
+            lossy |= rel.to_str().is_none_or(|s| {
+                s.contains(['\r', '\n']) || (cfg!(unix) && s.contains('\\'))
+            });
             let modified = entry.metadata().ok().and_then(|m| m.modified().ok()).unwrap_or(SystemTime::UNIX_EPOCH);
             found.push((modified, rel.to_string_lossy().replace('\\', "/")));
         }
     }
+    incomplete |= lossy;
     if found.is_empty() {
         return Ok(Output { text: "No files match.".into(), extent: if incomplete { Extent::Shortened } else { Extent::DataTo(0) } });
     }

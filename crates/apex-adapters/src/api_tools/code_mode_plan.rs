@@ -35,10 +35,15 @@ pub(super) struct Plan<'a> {
     pub output: &'a Value,
 }
 
-pub(super) fn validate(value: &Value) -> Result<Plan<'_>, String> {
+pub(super) fn check_size(value: &Value) -> Result<(), String> {
     if value.to_string().len() > 65_536 {
         return Err("plan exceeds 64KiB".into());
     }
+    Ok(())
+}
+
+pub(super) fn validate(value: &Value) -> Result<Plan<'_>, String> {
+    check_size(value)?;
     let stages = value["stages"]
         .as_array()
         .filter(|v| !v.is_empty())
@@ -221,10 +226,29 @@ fn validate_pipe(pipe: Option<&Value>) -> Result<(), String> {
         .filter(|v| v.len() <= 8)
         .ok_or("pipe must be an array of at most 8 filters")?;
     for op in pipe {
+        if op.get("requireMatch").is_some_and(|v| !v.is_boolean() ||
+            !matches!(op["op"].as_str(), Some("lines" | "jsonLines"))) {
+            return Err("requireMatch must be a boolean on lines or jsonLines".into());
+        }
         match op["op"].as_str() {
             Some("jsonLines") => {
-                if op["prefix"].as_str().filter(|s| !s.is_empty()).is_none() {
-                    return Err("jsonLines requires a nonempty prefix".into());
+                if !op["prefix"].is_string() {
+                    return Err("jsonLines needs a literal prefix (empty string for JSONL)".into());
+                }
+            }
+            Some("latestBy") => {
+                if op["field"].as_str().is_none_or(str::is_empty)
+                    || op["order"].as_str().is_none_or(str::is_empty)
+                    || op.as_object().is_none_or(|fields| fields.len() != 3)
+                {
+                    return Err("use {op:latestBy,field:keyName,order:numericField}".into());
+                }
+            }
+            Some("stats") => {
+                if op.get("field").is_some_and(|v| v.as_str().is_none_or(str::is_empty))
+                    || op.as_object().is_none_or(|fields| fields.keys().any(|k| !matches!(k.as_str(), "op" | "field")))
+                {
+                    return Err("use {op:stats} for count or {op:stats,field:name} for count and total".into());
                 }
             }
             Some("fieldEquals") => {
@@ -268,7 +292,7 @@ fn validate_pipe(pipe: Option<&Value>) -> Result<(), String> {
                 }
             }
             Some("length" | "lines") => (),
-            _ => return Err("unknown filter; use lines, jsonLines, fieldEquals, fieldCompare, groupBy, pick, sum or length".into()),
+            _ => return Err("unknown filter; use lines, jsonLines, latestBy, fieldEquals, fieldCompare, groupBy, pick, stats, sum or length".into()),
         }
     }
     Ok(())
@@ -548,6 +572,41 @@ impl NumericTotal {
     }
 }
 
+// Select across all files before applying row predicates. Keep only a
+// reference to each winner. A tie at a superseded revision is irrelevant.
+fn latest_rows(value: &Value, op: &Value) -> Result<Value, String> {
+    let rows = value.as_array().ok_or("expected a list of rows")?;
+    let key = op["field"].as_str().ok_or("invalid key")?;
+    let order = op["order"].as_str().ok_or("invalid order field")?;
+    let mut positions = HashMap::new();
+    let mut winners: Vec<(&Number, &Value, bool)> = Vec::new();
+    for (index, row) in rows.iter().enumerate() {
+        let id = row.get(key).filter(|id| id.is_string() || id.is_number() || id.is_boolean())
+            .ok_or_else(|| format!("row {index}: expected a non-null scalar key"))?;
+        let revision = row.get(order).and_then(Value::as_number)
+            .ok_or_else(|| format!("row {index}: expected a numeric order field"))?;
+        if let Some(&position) = positions.get(id) {
+            let winner: &mut (&Number, &Value, bool) = &mut winners[position];
+            match compare_numbers(revision, winner.0) {
+                Ordering::Greater => *winner = (revision, row, false),
+                Ordering::Equal => winner.2 |= winner.1 != row,
+                Ordering::Less => (),
+            }
+        } else {
+            if winners.len() == GROUPS_MAX {
+                return Err(format!("more than {GROUPS_MAX} distinct keys"));
+            }
+            positions.insert(id, winners.len());
+            winners.push((revision, row, false));
+        }
+    }
+    if winners.iter().any(|winner| winner.2) {
+        return Err("conflicting rows tied for highest order".into());
+    }
+    // A subset of the already bounded rows cannot increase their size.
+    Ok(Value::Array(winners.into_iter().map(|(_, row, _)| row.clone()).collect()))
+}
+
 fn group_rows(value: &Value, op: &Value) -> Result<Value, String> {
     let rows = value.as_array().ok_or("expected a list of rows")?;
     let field = op["field"].as_str().ok_or("invalid group field")?;
@@ -615,6 +674,9 @@ fn filter(value: &Value, op: &Value) -> Result<Value, String> {
                     }
                 }
             }
+            if rows.is_empty() && op["requireMatch"] == true {
+                return Err("no paths matched. Check the glob and project folder".into());
+            }
             Ok(Value::Array(rows))
         }
         Some("jsonLines") => {
@@ -623,6 +685,9 @@ fn filter(value: &Value, op: &Value) -> Result<Value, String> {
             let mut size = 2;
             for text in texts(value)? {
                 for line in text.split('\n') {
+                    if prefix.is_empty() && line.trim().is_empty() {
+                        continue;
+                    }
                     if let Some(json) = line.strip_prefix(prefix) {
                         let row: Value = serde_json::from_str(json)
                             .map_err(|_| "a line with the prefix is not followed by valid JSON")?;
@@ -630,6 +695,13 @@ fn filter(value: &Value, op: &Value) -> Result<Value, String> {
                         rows.push(row);
                     }
                 }
+            }
+            // A manifest predicate selecting no files is an actual empty
+            // population. A file with no recognized records may mean the
+            // model guessed the wrong format. Never certify it as zero.
+            if rows.is_empty() && op["requireMatch"] == true
+                && !value.as_array().is_some_and(Vec::is_empty) {
+                return Err("no records matched. Check the literal prefix on a sample line".into());
             }
             Ok(Value::Array(rows))
         }
@@ -674,6 +746,7 @@ fn filter(value: &Value, op: &Value) -> Result<Value, String> {
             }
             Ok(Value::Array(matches))
         }
+        Some("latestBy") => latest_rows(value, op),
         Some("groupBy") => group_rows(value, op),
         Some("pick") => {
             let fields = op["fields"].as_array().ok_or("invalid fields")?;
@@ -701,10 +774,14 @@ fn filter(value: &Value, op: &Value) -> Result<Value, String> {
                 pick(value)
             }
         }
-        Some("sum") => {
+        Some("stats" | "sum") => {
             let rows = value
                 .as_array()
                 .ok_or_else(|| format!("got {}; expected a list", kind(value)))?;
+            let stats = op["op"] == "stats";
+            if stats && op.get("field").is_none() {
+                return Ok(json!({"count":rows.len()}));
+            }
             let mut total = NumericTotal::Integer(0);
             for (index, row) in rows.iter().enumerate() {
                 let number = match op.get("field") {
@@ -722,7 +799,12 @@ fn filter(value: &Value, op: &Value) -> Result<Value, String> {
                     .ok_or_else(|| format!("item {index} is {}; expected a number", kind(number)))?;
                 total.add(number)?;
             }
-            Ok(Value::Number(total.finish()?))
+            let sum = Value::Number(total.finish()?);
+            if stats {
+                Ok(json!({"count":rows.len(),"total":sum}))
+            } else {
+                Ok(sum)
+            }
         }
         Some("length") => match value {
             Value::Array(rows) => Ok(json!(rows.len())),

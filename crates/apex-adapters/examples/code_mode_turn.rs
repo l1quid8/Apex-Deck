@@ -28,18 +28,7 @@ impl Approver for BatchReads {
                 action.title.as_str(),
                 "apex-code-mode: deck_code_mode" | "apex_code_mode: deck_code_mode"
             )
-            && args["stages"].as_array().is_some_and(|stages| {
-                stages.iter().all(|stage| {
-                    stage.as_array().is_some_and(|calls| {
-                        calls.iter().all(|c| {
-                            matches!(
-                                c["tool"].as_str(),
-                                Some("read_file" | "glob" | "grep" | "list_dir")
-                            )
-                        })
-                    })
-                })
-            })
+            && apex_adapters::api_tools::is_read_only_code_mode_plan(&args)
         {
             Decision::Approve
         } else {
@@ -134,4 +123,27 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         json!({"result":result,"denied_actions":approvals.denied.into_inner().unwrap(),"seconds":started.elapsed().as_secs_f64(),"steps":steps.into_inner().unwrap()})
     );
     Ok(())
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn benchmark_approves_only_validated_read_plans() {
+    let reads = BatchReads::default();
+    let query = json!({"aggregate":{"glob":"logs/**","prefix":"RATE ","sum":"hours"}});
+    let action = |args: Value| ProposedAction {
+        kind: ActionKind::Tool,
+        title: "apex-code-mode: deck_code_mode".into(),
+        detail: args.to_string(),
+        expires_at: None,
+        risky: false,
+        every_time: false,
+    };
+    assert_eq!(reads.decide(action(query.clone())).await, Decision::Approve);
+    let mut plan = json!({"stages":[[{"id":"r","tool":"read_file","args":{"path":"a"}}]],"output":{"$ref":"r"}});
+    assert_eq!(reads.decide(action(plan.clone())).await, Decision::Approve);
+    plan["stages"][0][0]["tool"] = json!("write_file");
+    assert_eq!(reads.decide(action(plan.clone())).await, Decision::Reject);
+    plan["aggregate"] = query["aggregate"].clone();
+    assert_eq!(reads.decide(action(plan)).await, Decision::Reject);
+    assert_eq!(reads.decide(action(json!({"aggregate":{"shell":"x"}}))).await, Decision::Reject);
 }

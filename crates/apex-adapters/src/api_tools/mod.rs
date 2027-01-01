@@ -20,6 +20,7 @@
 pub(crate) mod files;
 pub(crate) mod print;
 mod code_mode;
+pub use code_mode::is_read_only_code_mode_plan;
 pub mod mcp_client;
 pub(crate) mod shell;
 pub(crate) mod web;

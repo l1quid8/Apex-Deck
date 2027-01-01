@@ -2,6 +2,8 @@
 use super::*;
 use std::sync::atomic::{AtomicBool, Ordering};
 
+#[path = "code_mode_aggregate.rs"]
+mod aggregate;
 #[path = "code_mode_plan.rs"]
 mod expressions;
 
@@ -18,17 +20,55 @@ const REPORT_MAX: usize = 28_000;
 /// Most missing output parts a report spells out; the rest are counted.
 const UNAVAILABLE_MAX: usize = 16;
 
+/// Check the actual expanded plan for callers such as the read-only
+/// benchmark approver. Every child still goes through its own access check.
+pub fn is_read_only_code_mode_plan(input: &Value) -> bool {
+    let Ok(value) = aggregate::normalize(input) else { return false };
+    expressions::validate(&value).is_ok_and(|plan| {
+        plan.stages.iter().flatten().all(|call| {
+            matches!(call.tool, "read_file" | "glob" | "grep" | "list_dir")
+        })
+    })
+}
+
 pub(super) fn definition() -> Value {
     tool(
         "deck_code_mode",
-        concat!("Batch dependent file operations and reduce large multi-file inputs to a small answer. Use ordinary tools for a single lookup. For repeated reads use one call with forEach. The list may come from an earlier stage: after [{\"id\":\"found\",\"tool\":\"glob\",\"args\":{\"pattern\":\"*.txt\"}}], use \"forEach\":{\"$ref\":\"found\",\"pipe\":[{\"op\":\"lines\"}]}. Independent reads run up to four at a time and every child call gets its normal permission check. Writes go one per stage, in order, and cannot use forEach. No shell, MCP, computer, nested batches or JavaScript. A failed child or filter gives status partial; nothing is rolled back. Each part of an output object or list stands alone: a part that needs a refused, failed or blocked call comes back null and is listed under unavailable with the reason, and the other parts are still returned. A step the person or the access level refused has status refused; do not retry it. Use offset and limit for explicit read_file pages. Page notices and line numbers are removed. A shortened input is unavailable to dependent filters; read smaller ranges or narrow the search. Intermediates are kept for this batch only. Example: count paid invoices and sum their cents across two ledgers. ",
-            r#"{"stages":[[{"id":"ledgers","tool":"read_file","forEach":["jan.txt","feb.txt"],"args":{"path":{"$item":true}}}]],"output":{"paid":{"$ref":"ledgers","pipe":[{"op":"jsonLines","prefix":"INVOICE "},{"op":"fieldEquals","field":"state","value":"paid"},{"op":"length"}]},"cents":{"$ref":"ledgers","pipe":[{"op":"jsonLines","prefix":"INVOICE "},{"op":"fieldEquals","field":"state","value":"paid"},{"op":"sum","field":"cents"}]}}}"#),
+        concat!(
+            "For multi-file JSON records send just aggregate, e.g. ",
+            r#"{"aggregate":{"glob":"meters/**/*.log","prefix":"USE ","where":{"day":true},"sum":"watts"}}. "#,
+            "One source: glob, files (paths), or manifest {path,prefix,where?,field} with field naming the row's path key. ",
+            "Literal prefix before JSON (empty for JSONL). Missing files or no matching prefix gives partial. Optional latestBy {field,order} takes the highest numeric order per key BEFORE where (exact scalar matches, AND). ",
+            "Returns count and optional total. groupBy returns groups. Adding having {gt:number} (also gte,lt,lte) returns count and total of qualifying group sums. ",
+            "Up to 128 keys and 128 calls including discovery. ",
+            "Alternatively send stages + output. Checked reads run four at a time. Writes require separate stages without forEach. ",
+            "No code or shell. Partial means dependent results unavailable, no rollback. Never retry refused calls. Example: ",
+            r#"{"stages":[[{"id":"ledgers","tool":"read_file","forEach":["jan.txt","feb.txt"],"args":{"path":{"$item":true}}}]],"output":{"paid":{"$ref":"ledgers","pipe":[{"op":"jsonLines","prefix":"INVOICE "},{"op":"fieldEquals","field":"state","value":"paid"},{"op":"length"}]},"cents":{"$ref":"ledgers","pipe":[{"op":"jsonLines","prefix":"INVOICE "},{"op":"fieldEquals","field":"state","value":"paid"},{"op":"sum","field":"cents"}]}}}"#
+        ),
         object(
             json!({
-                "stages": {"type":"array", "minItems":1, "maxItems":128, "description":"ARRAY OF ARRAYS: stages=[[call,...],[...]]. Each stage is an array, never an object. A call is {id,tool,args}, or {id,tool,forEach,args} to run once per list item. Tools: read_file,list_dir,glob,grep,write_file,edit_file, with their ordinary args. At most 128 child calls counting every forEach item, and a 64KiB plan. A write must be alone in its stage.", "items":{"type":"array","minItems":1,"maxItems":128,"items":object(json!({"id":{"type":"string","pattern":"^[a-z0-9_-]{1,40}$"},"tool":{"type":"string","enum":TOOLS},"forEach":{"description":"Optional, read tools only. A list, or a $ref/$collect expression from an earlier stage that yields one. The call runs once per item, {\"$item\":true} in args standing for the item, and its result is the list of per-item results in order."},"args":{"type":"object"}}), &["id","tool","args"]) }},
-                "output": {"description":"JSON expression built from literals, arrays, objects, {$ref:id,path?:[keys],pipe?:[filters]} and {$collect:[expressions],pipe?:[filters]}. A plain call's result is its text; a forEach call's result is a list of texts. Filters run left to right: {op:lines} gives the non-empty lines; {op:jsonLines,prefix:string} gives the JSON that follows the prefix on each matching line, as rows; on a list of texts both give ONE flat list across all items. {op:fieldEquals,field:name,value:scalar} keeps rows with that exact JSON value and skips missing fields; apply it before length or sum for conditional aggregates. {op:fieldCompare,field:name,cmp:gt|gte|lt|lte,value:number} keeps rows matching a numeric threshold, skipping missing and nonnumeric fields. {op:groupBy,field:name,sum?:numericField} returns up to 128 {key,count,sum?} groups in first-seen order. Group keys must be present JSON scalars. When sum is requested every grouped row needs a numeric sum field. {op:pick,fields:[names]} keeps those fields of each row; {op:sum,field?:name} adds numbers, or one field of each row; {op:length} counts a list or text. Refs in args may only name earlier stages; output may use any call. Max output 16KiB."}
+                "aggregate": object(json!({
+                    "glob":{"type":"string"}, "files":{"type":"array","items":{"type":"string"}},
+                    "manifest":{"type":"object"}, "prefix":{"type":"string"}, "where":{"type":"object"},
+                    "latestBy":{"type":"object"}, "groupBy":{"type":"string"}, "sum":{"type":"string"},
+                    "having":{"type":"object"}
+                }), &["prefix"]),
+                "stages": {
+                    "type":"array","minItems":1,"maxItems":128,
+                    "description":"[[call,...], ...] in dependency order. Ordinary file args. forEach accepts a list or earlier reference. In args use {$item:true,path?:[keys]}.",
+                    "items":{"type":"array","minItems":1,"maxItems":128,"items":object(json!({
+                        "id":{"type":"string","pattern":"^[a-z0-9_-]{1,40}$"},
+                        "tool":{"type":"string","enum":TOOLS},"forEach":{},"args":{"type":"object"}
+                    }), &["id","tool","args"])}
+                },
+                "output":{"description":concat!(
+                    "JSON with {$ref:id,path?:[keys],pipe?:[filters]} or {$collect:[expressions],pipe?:[filters]}. ",
+                    "Reads yield text without line numbers, forEach a list. Up to 8 filters: {op:lines} for paths, {op:jsonLines,prefix} flattens texts, ",
+                    "{op:fieldEquals,field,value}, {op:fieldCompare,field,cmp:gt|gte|lt|lte,value}, {op:groupBy,field,sum?} yields {key,count,sum?}, ",
+                    "{op:latestBy,field,order}, {op:pick,fields:[names]}, {op:stats,field?}, {op:sum,field?}, {op:length}. 16KiB output, 64KiB plan."
+                )}
             }),
-            &["stages", "output"],
+            &[],
         ),
     )
 }
@@ -93,19 +133,12 @@ impl Turn<'_> {
         parent: &ToolCall,
         value: &Value,
     ) -> Result<Done, String> {
-        // A plan wrapped the way the API wraps a call is still that plan.
-        let value = match value.as_object() {
-            Some(only) if only.len() == 1 && only.get("arguments").is_some_and(Value::is_object) => {
-                &only["arguments"]
-            }
-            _ => value,
+        let invalid = |why: String| {
+            format!("Invalid Code Mode plan: {why}. No children executed; correct the plan and retry.")
         };
-        // Validate every stage AND expression before permitting any effect.
-        let plan = expressions::validate(value).map_err(|why| {
-            format!(
-                "Invalid Code Mode plan: {why}. No children executed; correct the plan and retry."
-            )
-        })?;
+        // Preflight the same lowered stages and expressions for both forms.
+        let normalized = aggregate::normalize(value).map_err(invalid)?;
+        let plan = expressions::validate(&normalized).map_err(invalid)?;
         let started = Instant::now();
         let mut results = expressions::Results::new();
         let mut steps = Vec::new();
@@ -163,6 +196,9 @@ impl Turn<'_> {
                 for (slot, item) in items.iter().enumerate() {
                     index += 1;
                     match expressions::resolve(call.args, &results, item.as_ref()) {
+                        Ok(args) if call.tool == "read_file" && args["path"].as_str().is_none_or(|s| s.trim().is_empty()) => {
+                            trace["error"] = json!("read_file requires a nonempty path string for each item");
+                        }
                         Ok(args) if args.is_object() => children.push((
                             position,
                             slot,
