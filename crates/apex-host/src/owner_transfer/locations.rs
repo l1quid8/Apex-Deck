@@ -1,6 +1,6 @@
-//! A move has two authorities. Only the original desktop can export its agent.
-//! Only the authenticated paired client named in the signed route can import it
-//! or release that exact import. No request changes the daemon's policy.
+//! Local moves require the signed desktop. A paired controller can move
+//! only the agents it created or brought to this host. The signed route
+//! pins which sides are reached over the paired transport.
 use super::*;
 use serde_json::Value;
 
@@ -10,7 +10,12 @@ pub(crate) enum Mode {
 }
 
 pub trait Pairing: Send + Sync {
-    fn endpoint(&self, client: Option<&str>) -> Result<String>;
+    fn commit_creation(
+        &self,
+        client: &DevicePeer,
+        save: &mut dyn FnMut() -> Result<()>,
+    ) -> Result<()>;
+    fn endpoint(&self, client: Option<&DevicePeer>) -> Result<String>;
     fn identity(&self, route: &Route, role: Role) -> Result<Arc<dyn Identity>>;
 }
 
@@ -21,6 +26,8 @@ pub struct Locations {
     endpoint_id: String,
     client_endpoint_id: Option<String>,
     pending: Vec<PendingMove>,
+    arrivals: Vec<PendingMove>,
+    movable: Vec<String>,
     providers: Vec<MoveProvider>,
 }
 
@@ -66,6 +73,7 @@ impl Request {
             | Self::PrepareReturn { approval, .. }
             | Self::CheckReturn { approval, .. }
             | Self::Release { approval, .. }
+            | Self::AcknowledgeReturn { approval, .. }
             | Self::Restore { approval, .. } => Ok(approval),
         }
     }
@@ -83,6 +91,40 @@ fn ready_provider(a: &PersonalAssistant) -> Result<&ParticipantConfig> {
     Ok(profile)
 }
 
+const CREATOR: &str = "ownerTransferCreator";
+
+pub(crate) fn remember_creator(a: &mut PersonalAssistant, client: &str) -> Result<()> {
+    a.extra
+        .insert(CREATOR.into(), Value::String(digest(&client)?));
+    Ok(())
+}
+
+impl Route {
+    fn accepts(&self, role: Role, client: Option<&str>) -> bool {
+        let local = match role {
+            Role::Source => self.controller.is_none(),
+            Role::Destination => self.controller == Some(Controller::Destination),
+        };
+        if local {
+            client.is_none()
+        } else {
+            client == Some(&self.client_endpoint_id)
+        }
+    }
+}
+
+fn controlled(a: &PersonalAssistant, client: &str, records: &[Transition]) -> Result<bool> {
+    Ok(
+        a.extra.get(CREATOR).and_then(Value::as_str) == Some(digest(&client)?.as_str())
+            || records.iter().any(|entry| {
+                entry.phase == Phase::Active
+                    && entry.plan.paired
+                    && entry.plan.target_id() == a.id
+                    && entry.plan.route.client_endpoint_id == client
+            }),
+    )
+}
+
 impl Host {
     pub fn enable_agent_locations(
         &self,
@@ -94,6 +136,17 @@ impl Host {
             .map_err(|_| MISMATCH.into())
     }
 
+    pub(crate) fn commit_creation(
+        &self,
+        creator: &DevicePeer,
+        save: &mut dyn FnMut() -> Result<()>,
+    ) -> Result<()> {
+        let Some(Mode::Paired(pairing, _)) = self.owner_transfer.get() else {
+            return Err(MISMATCH.into());
+        };
+        pairing.commit_creation(creator, save)
+    }
+
     pub fn supports_agent_locations(&self) -> bool {
         matches!(self.owner_transfer.get(), Some(Mode::Paired(..)))
     }
@@ -102,44 +155,54 @@ impl Host {
         &self,
         request: Request,
         expected: Option<String>,
-        client: Option<String>,
+        peer: Option<DevicePeer>,
     ) -> Result<Value> {
         let host = self.local_host_id()?;
-        if expected.as_ref().is_some_and(|id| *id != host) {
+        let client = peer.as_ref().map(|peer| peer.id.as_str());
+        if expected.as_ref().is_some_and(|id| *id != host) || expected.is_some() != client.is_some()
+        {
             return Err("The paired machine changed. Reopen setup.".into());
         }
-        let Some(Mode::Paired(pairing, limit)) = self.owner_transfer.get() else {
-            if !self.owner_transfer_admitted(client.as_deref())
-                || matches!(
+        let (pairing, limit) = match self.owner_transfer.get() {
+            None => return Err(MISMATCH.into()),
+            Some(Mode::Paired(pairing, limit)) => (pairing, limit),
+            Some(Mode::Fixed(authority)) => {
+                if !self.owner_transfer_admitted(client)
+                    || matches!(
+                        request,
+                        Request::Locations
+                            | Request::InspectRoute { .. }
+                            | Request::CancelOffer { .. }
+                    )
+                {
+                    return Err(MISMATCH.into());
+                }
+                return serde_json::to_value(self.transfer_with(
+                    authority,
                     request,
-                    Request::Locations | Request::InspectRoute { .. } | Request::CancelOffer { .. }
-                )
-            {
-                return Err(MISMATCH.into());
-            }
-            return serde_json::to_value(self.personal_transfer(request)?)
+                    peer.as_ref(),
+                )?)
                 .map_err(|_| INVALID.into());
+            }
         };
-        // from_device_json derives client from the live transport, never the payload.
-        if expected.is_some() != client.is_some() {
-            return Err(MISMATCH.into());
-        }
         if matches!(request, Request::Locations) {
-            let endpoint = pairing.endpoint(client.as_deref())?;
-            let locations = self.move_locations(host, endpoint, client)?;
+            let endpoint = pairing.endpoint(peer.as_ref())?;
+            let locations = self.move_locations(host, endpoint, client.map(str::to_owned))?;
             return serde_json::to_value(locations).map_err(|_| INVALID.into());
         }
         let route = request.route()?;
-        let role = match client {
-            None if host == route.source_host_id => Role::Source,
-            Some(id) if id == route.client_endpoint_id && host == route.destination_host_id => {
-                Role::Destination
-            }
-            _ => return Err(MISMATCH.into()),
+        let role = if host == route.source_host_id {
+            Role::Source
+        } else {
+            Role::Destination
         };
+        if !route.accepts(role, client) {
+            return Err(MISMATCH.into());
+        }
         let identity = pairing.identity(route, role)?;
         let authority = self.transfer_authority(role, route.clone(), identity, *limit, true)?;
-        serde_json::to_value(self.transfer_with(&authority, request)?).map_err(|_| INVALID.into())
+        serde_json::to_value(self.transfer_with(&authority, request, peer.as_ref())?)
+            .map_err(|_| INVALID.into())
     }
 
     fn move_locations(
@@ -150,40 +213,59 @@ impl Host {
     ) -> Result<Locations> {
         let doc = self.store().personal()?.unwrap_or_default();
         let mut pending = Vec::new();
+        let mut arrivals = Vec::new();
+        let mut movable = Vec::new();
         let mut providers = Vec::new();
-        if client_endpoint_id.is_none() {
-            for entry in read::<Transition>(&doc)? {
-                if !entry.plan.paired || !matches!(entry.phase, Phase::Offered | Phase::Frozen) {
-                    continue;
-                }
-                let route = &entry.plan.route;
+        let records = read::<Transition>(&doc)?;
+        let client = client_endpoint_id.as_deref();
+        for entry in records.iter().filter(|e| e.plan.paired) {
+            let route = &entry.plan.route;
+            let target_id = entry.plan.target_id();
+            if matches!(entry.phase, Phase::Offered | Phase::Frozen)
+                && route.accepts(Role::Source, client)
+            {
                 let a = find(&doc, &host_id, &route.source_assistant_id)?;
                 pending.push(PendingMove {
                     route: route.clone(),
                     name: a.name.clone(),
-                    target_id: entry.plan.target_id(),
+                    target_id,
                     can_cancel: entry.phase == Phase::Offered,
                 });
-            }
-        } else {
-            // Send display names and selectors only. The complete config is
-            // always resolved on this machine and checked again at activation.
-            for (id, profile) in self.move_profiles()? {
-                providers.push(MoveProvider {
-                    id,
-                    name: profile.display_name,
-                });
-            }
-            for a in &doc.assistants {
-                if a.host_id != host_id {
-                    continue;
-                }
-                if let Ok(profile) = ready_provider(a) {
-                    providers.push(MoveProvider {
-                        id: a.id.clone(),
-                        name: format!("{} · {}", profile.display_name, a.name),
+            } else if entry.phase == Phase::Active && route.accepts(Role::Destination, client) {
+                let a = find(&doc, &host_id, &target_id)?;
+                if a.archived_at.is_none() {
+                    arrivals.push(PendingMove {
+                        route: route.clone(),
+                        name: a.name.clone(),
+                        target_id,
+                        can_cancel: false,
                     });
                 }
+            }
+        }
+        // Only selectors leave this machine. Resolve the complete profile here
+        // again at activation. A source can also receive a later direct move.
+        for (id, profile) in self.move_profiles()? {
+            providers.push(MoveProvider {
+                id,
+                name: profile.display_name,
+            });
+        }
+        for a in doc
+            .assistants
+            .iter()
+            .filter(|a| a.host_id == host_id && a.archived_at.is_none())
+        {
+            if let Some(id) = client {
+                if controlled(a, id, &records)? {
+                    movable.push(a.id.clone());
+                }
+            }
+            if let Ok(profile) = ready_provider(a) {
+                providers.push(MoveProvider {
+                    id: a.id.clone(),
+                    name: format!("{} · {}", profile.display_name, a.name),
+                });
             }
         }
         Ok(Locations {
@@ -191,6 +273,8 @@ impl Host {
             endpoint_id,
             client_endpoint_id,
             pending,
+            arrivals,
+            movable,
             providers,
         })
     }
@@ -243,17 +327,28 @@ impl Host {
         &self,
         doc: &PersonalDocument,
         route: &Route,
+        peer: Option<&DevicePeer>,
     ) -> Result<()> {
-        for entry in read::<Transition>(doc)? {
-            if entry.phase == Phase::Active && entry.plan.target_id() == route.source_assistant_id {
+        let records = read::<Transition>(doc)?;
+        if let Some(peer) = peer {
+            let a = find(doc, &route.source_host_id, &route.source_assistant_id)?;
+            if !self.supports_agent_locations() || !controlled(a, &peer.id, &records)? {
                 return Err(
-                    "Return this agent to the original computer before choosing a new location."
-                        .into(),
+                    "Use the desktop that created or moved this agent to this machine.".into(),
                 );
+            }
+        }
+        for entry in &records {
+            if entry.phase == Phase::Active
+                && entry.plan.target_id() == route.source_assistant_id
+                && (!entry.plan.paired || !self.supports_agent_locations())
+            {
+                return Err("Finish the managed move before choosing a new location.".into());
             }
             if matches!(entry.phase, Phase::Offered | Phase::Frozen)
                 && entry.plan.route.source_assistant_id == route.source_assistant_id
-                && (!entry.plan.paired || &entry.plan.route != route)
+                && (entry.plan.paired != self.supports_agent_locations()
+                    || &entry.plan.route != route)
             {
                 return Err("Resume the existing move for this agent first.".into());
             }

@@ -1521,10 +1521,10 @@ impl crate::Host {
     }
 
     pub(crate) fn change_personal<T>(&self, change: impl FnOnce(&mut Vec<PersonalAssistant>) -> Result<T, String>) -> Result<T, String> {
-        self.edit_personal(|assistants, _, _| change(assistants))
+        self.edit_personal(None, |assistants, _, _| change(assistants))
     }
 
-    fn edit_personal<T>(&self, change: impl FnOnce(&mut Vec<PersonalAssistant>, &[PersonalAssistant], &std::collections::BTreeSet<String>) -> Result<T, String>) -> Result<T, String> {
+    fn edit_personal<T>(&self, creator: Option<&crate::owner_transfer::DevicePeer>, change: impl FnOnce(&mut Vec<PersonalAssistant>, &[PersonalAssistant], &std::collections::BTreeSet<String>) -> Result<T, String>) -> Result<T, String> {
         let _held = authority_guard(self.store().folder());
         let mut document = self.store().personal()?.unwrap_or_default();
         let before = document.assistants.clone();
@@ -1540,7 +1540,13 @@ impl crate::Host {
                     crate::personal_worker::long_work::reconcile(assistant, now());
                 }
             }
-            self.store().save_personal(&PersonalDocument { version: document.version.max(1), assistants: document.assistants.clone(), extra: document.extra.clone() })?;
+            document.version = document.version.max(1);
+            let mut save = || self.store().save_personal(&document);
+            if let Some(peer) = creator {
+                self.commit_creation(peer, &mut save)?;
+            } else {
+                save()?;
+            }
             for (assistant, previous) in document.assistants.iter().map(|a| (a, before.iter().find(|b| b.id == a.id))) {
                 if previous != Some(assistant) {
                     self.emit_personal_changed(&assistant.id, assistant.revision);
@@ -1626,6 +1632,10 @@ impl crate::Host {
     /// Make an assistant that lives on this machine. Its folder is created if
     /// missing and must be absolute.
     pub fn personal_create(&self, input: CreateInput) -> Result<PersonalAssistant, String> {
+        self.personal_create_for(input, None)
+    }
+
+    pub(crate) fn personal_create_for(&self, input: CreateInput, creator: Option<crate::owner_transfer::DevicePeer>) -> Result<PersonalAssistant, String> {
         apex_adapters::assistant_profile_ok(&input.profile)?;
         let name = input.name.trim();
         if name.is_empty() || name.len() > 64 {
@@ -1651,7 +1661,7 @@ impl crate::Host {
             _=>return Err("Apply a complete avatar candidate before creating the assistant.".into())
         };
         let owner=crate::assistant_avatar::Owner::Creation{host_id:host_id.clone(),draft_id:input.avatar_draft_id.clone().unwrap_or_else(||"pixel-create".into())};
-        self.with_avatar_selection(owner, selection, |image| self.edit_personal(|assistants, all, locked| {
+        self.with_avatar_selection(owner, selection, |image| self.edit_personal(creator.as_ref(), |assistants, all, locked| {
             if let Some(draft) = input.avatar_draft_id.as_ref() {
                 if all.iter().any(|a|a.extra.get("avatarCreationDraftId").and_then(serde_json::Value::as_str)==Some(draft.as_str())) {return Err("This avatar creation draft was already attached. Refresh the assistant list.".into())}
             }
@@ -1678,6 +1688,9 @@ impl crate::Host {
                 policy: None,
             };
             let mut assistant = assistant;
+            if let Some(client) = &creator {
+                crate::owner_transfer::remember_creator(&mut assistant, &client.id)?;
+            }
             crate::alfred::policy::migrate(&mut assistant, at);
             if let Some(mut look) = input.look { if image.is_some() && (look.image.is_none() || look.image == image) {look.image=None;look.kind=None;} assistant.look = Some(crate::personal_workspace::merge_look(&assistant,look)?); }
             if let Some(image) = image {let look=assistant.look.get_or_insert_with(Look::default);look.kind=Some(crate::personal_workspace::AvatarKind::Image);look.image=Some(image);}

@@ -25,33 +25,47 @@ export function createHostLinks({ open, emit }) {
       } catch (error) { stop(state); throw error; }
     },
     send(windowId, hostId, gen, line, gitClick) { const s = slot(windowId, hostId); if (s?.live && s.gen === gen) s.link?.send(line, gitClick); },
-    // A protected local move may only name an independently connected full
-    // pairing in this window. Recheck both generations after broker approval.
+    // For either direction, check the paired side(s) in this window. Local
+    // receipts also pin the exact connections across the async broker call.
     bindAgentMove(windowId, localId, gen, request, currentHosts, clientId) {
       const local = slot(windowId, localId);
       const changed = () => { throw new Error('The paired computer changed. Reconnect and review the move.'); };
-      if (!local?.live || local.gen !== gen || !local.link) return changed();
+      if (!local?.live || (gen != null && local.gen !== gen) || !local.link) return changed();
       const policy = local.link.localMovePolicy();
-      if (!policy.locations || request?.step === 'locations') return () => {};
+      if (!policy.locations) {
+        if (gen == null || (request?.route ?? request?.approval?.route)?.controller != null) return changed();
+        return () => {};
+      }
+      if (request?.step === 'locations') return () => {};
       const cancel = request?.step === 'cancelOffer';
       const route = (cancel || request?.step === 'inspectRoute') ? request.route : request?.approval?.route;
-      if (!route || route.sourceHostId !== policy.hostId || route.clientEndpointId !== clientId()) return changed();
-      const checkLocal = () => {
+      if (!route || route.clientEndpointId !== clientId() || route.sourceHostId === route.destinationHostId) return changed();
+      const check = () => {
         if (local !== slot(windowId, localId) || !local.live || clientId() !== route.clientEndpointId) changed();
+        const peer = side => {
+          const id = route[side + 'HostId'], endpoint = route[side + 'EndpointId'];
+          if (id === policy.hostId) return changed();
+          const matches = currentHosts().filter(h => h.daemonHostId === id || h.hostEndpointId === endpoint);
+          if (matches.length !== 1) return changed();
+          const host = matches[0], state = slot(windowId, host.id);
+          if (!state?.live || !state.link?.acceptsMove(route, host, side)) return changed();
+          return state;
+        };
+        const sides = [];
+        if (route.controller == null) {
+          if (route.sourceHostId !== policy.hostId) return changed();
+        } else if (route.controller === 'destination' || route.controller === 'paired') {
+          sides.push(peer('source'));
+        } else return changed();
+        // The exact offer can be retired solely by its writable owner.
+        if (route.controller === 'destination') {
+          if (route.destinationHostId !== policy.hostId) return changed();
+        } else if (!cancel || !request.targetId) sides.push(peer('destination'));
+        return sides;
       };
-      // The Host also checks the precise stored attempt is still Offered.
-      if (cancel && request.targetId) return checkLocal;
-      const destination = () => {
-        const matches = currentHosts().filter(h => h.daemonHostId === route.destinationHostId || h.hostEndpointId === route.destinationEndpointId);
-        if (matches.length !== 1) return changed();
-        const host = matches[0], peer = slot(windowId, host.id);
-        if (!peer?.live || !peer.link?.acceptsMove(route, host)) return changed();
-        return peer;
-      };
-      const peer = destination();
+      const pinned = check();
       return () => {
-        checkLocal();
-        if (destination() !== peer) changed();
+        if (check().some((peer, i) => peer !== pinned[i])) changed();
       };
     },
     sendPairedAlfred(windowId, hostId, gen, frame, current) {

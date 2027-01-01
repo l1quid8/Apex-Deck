@@ -94,6 +94,38 @@ mod paired_moves {
             let offer = ask(&mut local, false, json!({
                 "step": "offer", "approval": src["approval"], "ready": dst["ready"], "confirmCopy": true
             })).await;
+            // On this single-thread runtime run() queues the operation until
+            // we yield. A replacement grant for the same key must not authorize
+            // the queued request, even if the frame supplies its new revision.
+            let admitted = target.devices.revision(&desktop);
+            let intent = json!({
+                "cmd": "personal_transfer",
+                "args": {"expectedHostId":"new","revision":admitted + 2,
+                    "endpoint":{"id":desktop,"revision":admitted + 2},
+                    "request":{"step":"stage","approval":dst["approval"],"offer":offer["proof"]}}
+            });
+            let (send, mut replies) = mpsc::unbounded_channel();
+            run(
+                target.clone(),
+                12,
+                Command::from_json(intent.clone()).unwrap(),
+                CommandContext::from_frame(&intent),
+                send,
+                apex_host::Caller::in_process(apex_host::GeneratedUiCapability::Unsupported),
+                Some((desktop.clone(), admitted, "queued".into(), intent)),
+                false,
+            );
+            target.devices.revoke(&desktop).unwrap();
+            target.devices.add(&desktop, "Restored", true).unwrap();
+            let failure = replies.recv().await.unwrap().result.unwrap_err();
+            assert!(failure.contains("Pairing changed"), "{failure}");
+            drop(remote);
+            let (mut remote, _) = connect_device(&target, &desktop, 1 << 16);
+            remote.hello().await;
+            assert_eq!(
+                ask(&mut remote, true, inspect.clone()).await["approval"],
+                dst["approval"]
+            );
             let staged = ask(
                 &mut remote,
                 true,

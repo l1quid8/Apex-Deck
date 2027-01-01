@@ -99,10 +99,10 @@ export async function verifiedLink({ open, handlers, accept, remote }) {
       if (ended || !ready || !localHost) throw new Error('Reconnect this computer to review the move.');
       return { hostId: localHost, locations: localMoves };
     },
-    acceptsMove(route, current) {
+    acceptsMove(route, current, side = "destination") {
       return !ended && ready && fullAccess && !!pairedId && current?.transport === 'paired' && current.tier === 'full'
         && pairedId === current.daemonHostId && endpoint === current.hostEndpointId
-        && pairedId === route.destinationHostId && endpoint === route.destinationEndpointId
+        && pairedId === route[side + "HostId"] && endpoint === route[side + "EndpointId"]
         && ['alfred_paired_setup_v1', 'alfred_return_preview_v1', 'alfred_agent_location_v1'].every(cap => pairedCapabilities.has(cap));
     },
     sendPairedAlfred(frame, current) {
@@ -122,8 +122,12 @@ export async function verifiedLink({ open, handlers, accept, remote }) {
         if (frame.cmd === 'personal_transfer' && !pairedCapabilities.has('alfred_return_preview_v1')) return false;
         const request = frame.args.request;
         if (frame.cmd === 'personal_transfer' && request?.step !== (locations ? 'locations' : 'inspect')) {
-          const route = locations && request?.step === 'inspectRoute' ? request.route : request?.approval?.route;
-          if (route?.destinationHostId !== pairedId || route.destinationEndpointId !== endpoint) return false;
+          const route = locations && ['inspectRoute', 'cancelOffer'].includes(request?.step) ? request.route : request?.approval?.route;
+          const source = locations && ['destination', 'paired'].includes(route?.controller)
+            && route.sourceHostId === pairedId && route.sourceEndpointId === endpoint;
+          const destination = route?.controller !== 'destination'
+            && route?.destinationHostId === pairedId && route.destinationEndpointId === endpoint;
+          if (source === destination || (request?.step === 'cancelOffer' && !source)) return false;
         }
       }
       link.send(JSON.stringify({ id: frame.id, cmd: frame.cmd, args: frame.args }));

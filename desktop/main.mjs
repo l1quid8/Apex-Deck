@@ -421,6 +421,18 @@ ipcMain.on('daemon:send', async (event, hostId, gen, line, gitClick) => {
     return;
   }
   if (usesPairedAlfred(frame.cmd) && (hostId !== LOCAL || frame.cmd === 'personal_machine_copy' || frame.cmd === 'personal_project_request')) {
+    if (frame.cmd === 'personal_transfer') {
+      const request = frame.args?.request;
+      const route = request?.route ?? request?.approval?.route;
+      if (route?.controller != null) {
+        try {
+          links.bindAgentMove(event.sender.id, LOCAL, undefined, request, () => hosts.hosts, () => desktopEndpoint(remoteKey()));
+        } catch (error) {
+          event.sender.send('daemon:line', hostId, gen, JSON.stringify({id:frame.id,err:error.message}));
+          return;
+        }
+      }
+    }
     links.sendPairedAlfred(event.sender.id, hostId, gen, frame, remoteHost(hostId));
     return;
   }

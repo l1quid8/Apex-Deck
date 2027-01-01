@@ -5,7 +5,7 @@ import { ArrowLeft } from "../phone/icons";
 import { AlfredProvider, PARENT, TITLE, clock, useAlfred, type AlfredEnv, type PageId } from "./useAlfred.tsx";
 import { RemoteProjects } from "./RemoteProjects.tsx";
 import { SharedSetting } from "./SharedAlfred.tsx";
-import { Group, LinkRow, Row } from "./kit.tsx";
+import { Group, LinkRow } from "./kit.tsx";
 import { limited } from "./parts/Limits.tsx";
 import WorkerHealth from "./WorkerHealth.tsx";
 import { neverAsk } from "./neverAsk.ts";
@@ -39,10 +39,8 @@ function Main() {
     {lane.settingsReadOnly && <p className="al-group-note">{lane.settingsReadOnly}</p>}
     <Group>
       <Part name="Identity" readOnly={lane.settingsReadOnly}><Identity /></Part>
-      {!phone && onMove && (lane.routeHostId === "local" && record.ownerTransfer?.phase === "active"
-        ? <Row label="Agent location" note="Use the original desktop to move this agent again.">This computer</Row>
-        : <LinkRow label="Agent location" value={lane.routeHostId === "local" ? "This computer" : machineName}
-          note="Move agent to a trusted computer or VPS" onClick={onMove} />)}
+      {!phone && onMove && <LinkRow label="Agent location" value={lane.routeHostId === "local" ? "This computer" : machineName}
+          note="Move agent to a trusted computer or VPS" onClick={onMove} />}
       <Part name="Background worker"><WorkerHealth /></Part>
     </Group>
     <Group><Part name="Model"><Model /></Part></Group>

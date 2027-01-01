@@ -40,6 +40,13 @@ function fixture() {
         checks.push([role,step]);
         return {acceptedReturn:'verified'};
       }
+      if (step === 'acknowledgeReturn') {
+        assert.equal(role, 'destination');
+        assert.equal(state.source, 'restored');
+        assert.equal(state.destination, 'released');
+        calls.push([role,step]);
+        return;
+      }
       if (step !== 'inspect') {
         calls.push([role, step]);
         if (step === 'release') assert.equal(request.acceptedReturn, state.destination === 'active' ? 'verified' : undefined);
@@ -301,7 +308,31 @@ test('location selection binds a full paired computer and moves and returns unde
   const home = await performMove(f.live,away,'release',[],step=>progress.push(step));
   assert.equal(home.source.approval.phase,'restored');
   assert.deepEqual(progress.slice(-2),['release','restore']);
+  assert.deepEqual(f.calls.at(-1), ['destination', 'acknowledgeReturn']);
   assert.equal(f.inspected.length,14);
+});
+
+test('a lost return receipt leaves the restored agent usable and is retried only on an explicit move',async()=>{
+  const f = locationFixture();
+  f.state.source = 'frozen';
+  f.state.destination = 'released';
+  const original = f.backends.server.call;
+  let attempts = 0;
+  f.backends.server.call = async (cmd,args)=>{
+    if (args.request.step !== 'acknowledgeReturn') return original(cmd,args);
+    assert.equal(args.request.restored.body, 'peer proof');
+    assert.equal(args.request.approval.phase, 'released');
+    assert.equal(f.state.source, 'restored');
+    if (++attempts === 1) throw new Error('ack lost');
+  };
+  await advanceMove(f.live,await inspectMove(f.live,route),'restore');
+  assert.equal(f.state.source,'restored');
+  const next = await inspectMove(f.live,route);
+  assert.equal(attempts,1);
+  assert.deepEqual(availableSteps(next),['offer']);
+  await advanceMove(f.live,next,'offer');
+  assert.equal(attempts,2);
+  assert.equal(f.state.source,'offered');
 });
 
 test('location review stops at a dropped activation and only a fresh decision resumes it',async()=>{
@@ -398,4 +429,51 @@ test('losing a pairing allows local cancellation only for the exact outstanding 
   assert.deepEqual(writes,[]);
   await cancelOffer(f.live,route,'second');
   assert.deepEqual(writes,[{step:'cancelOffer',route,targetId:'second'}]);
+});
+
+test('an imported agent switches from its current PC to a VPS or this desktop without contacting the first host', async () => {
+  const { performMove } = await import('../src/alfred/transfer.ts');
+  for (const controller of ['paired', 'destination']) {
+    const current = { id:'pc', remote:true, name:'Studio PC', transport:'paired', tier:'full',
+      hostEndpointId:'pc-key', daemonHostId:'pc-owner' };
+    const target = controller === 'paired' ? { id:'server', remote:true, name:'Linux VPS', transport:'paired',
+      tier:'full', hostEndpointId:'vps-key', daemonHostId:'vps' }
+      : { id:'local', remote:false, name:'This computer', hostEndpointId:'desk-key', daemonHostId:'desk' };
+    const selected = { ...route, controller, sourceHostId:current.daemonHostId, sourceEndpointId:current.hostEndpointId,
+      sourceAssistantId:'alfred-previous', destinationHostId:target.daemonHostId, destinationEndpointId:target.hostEndpointId };
+    const state = {...phases};
+    const calls = [];
+    const machine = (host,role) => ({
+      supports:()=>true,
+      host:{connection:{get:()=>({status:{kind:'connected',hostId:host.daemonHostId}})}},
+      async call(cmd,{request,expectedHostId}) {
+        assert.equal(cmd,'personal_transfer');
+        assert.equal(expectedHostId, host.remote ? host.daemonHostId : undefined);
+        assert.deepEqual(request.route ?? request.approval.route,selected);
+        if (request.step !== 'inspectRoute') {
+          calls.push([host.id,request.step]);
+          state[role]={offer:'offered',stage:'staged',freeze:'frozen',activate:'active'}[request.step];
+        }
+        const phase=state[role];
+        return {role,approval:{route:selected,phase,attempt:phase==='ready'?'':'attempt',digest:'match'},
+          targetId:phase==='ready'?null:'next',proof:{count:0,body:'signed'},ready:{count:0,body:'ready'}};
+      }
+    });
+    const backends = {pc:machine(current,'source'),[target.id]:machine(target,'destination')};
+    const live = () => ({hosts:[current,target],backend:id=>{
+      assert.ok(backends[id], 'only contact the active pair');
+      return backends[id];
+    }});
+    const first = await inspectMove(live, selected);
+    assert.equal(first.sourceName, current.name);
+    assert.equal(first.destinationName, target.name);
+    assert.deepEqual(calls,[]);
+    current.hostEndpointId='replaced';
+    await assert.rejects(advanceMove(live, first, 'offer'));
+    current.hostEndpointId='pc-key';
+    assert.deepEqual(calls,[]);
+    const moved = await performMove(live,first,'offer',[],()=>{});
+    assert.deepEqual(calls, [['pc','offer'],[target.id,'stage'],['pc','freeze'],[target.id,'activate']]);
+    assert.deepEqual(availableSteps(moved),['release']);
+  }
 });

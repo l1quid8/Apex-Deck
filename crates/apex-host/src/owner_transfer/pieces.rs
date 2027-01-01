@@ -110,7 +110,9 @@ impl Authority {
     }
 
     pub(super) fn sign(&self, claim: Claim, page: Page) -> Result<Proof> {
-        let desktop = self.role == super::Role::Destination;
+        // A paired move may be controlled by the receiving desktop. Its
+        // attested submission has the smaller frame budget in either direction.
+        let desktop = self.role == super::Role::Destination || claim.plan.paired;
         let limit = if desktop {
             self.max_packet.min(DESKTOP_FRAME - COMMAND_RESERVE)
         } else {

@@ -29,8 +29,8 @@ export function TransferDialog(props: Props) {
   const [paired] = useState(() => !!props.backend("local").supports?.(LOCATIONS));
   const [selected, setSelected] = useState<Route>();
   const [expected, setExpected] = useState(props.expected);
-  function chooseAgain() {
-    if (selected) setExpected({hostId: selected.sourceHostId, assistantId: selected.sourceAssistantId});
+  function chooseAgain(current?: AssistantRef) {
+    if (selected) setExpected(current ?? {hostId: selected.sourceHostId, assistantId: selected.sourceAssistantId});
     setSelected(undefined);
   }
   return <AssistantCreationDialog title="Move agent" onClose={props.onClose}>
@@ -45,7 +45,7 @@ const progressLabel: Record<Step, string> = {
   activate: "Starting the agent", release: "Checking the return", restore: "Restoring the agent", discard: "Discarding the copy",
 };
 
-function MoveReview(props: Props & {selected?: Route; chooseAgain(): void}) {
+function MoveReview(props: Props & {selected?: Route; chooseAgain(current?: AssistantRef): void}) {
   const live = useRef(props);
   live.current = props;
   const [move, setMove] = useState<Move>();
@@ -154,25 +154,27 @@ function MoveReview(props: Props & {selected?: Route; chooseAgain(): void}) {
   const selected = returned ? to.selectedFiles : from?.selectedFiles;
   const limit = files.reduce((sum, file) => sum + file.bytes, 0) > 20 * 1024 * 1024;
   const verified = locked && active && from.targetId && from.targetId === to.targetId && from.approval.attempt === to.approval.attempt;
+  const sourceLabel = route?.controller ? move?.sourceName : "this computer";
   const actionLabel = (step: Step) => {
     if (step === "release" && staged) return "Discard the staged copy";
     if (!props.selected) return labels[step];
-    if (step === "release") return "Move back to this computer";
-    if (step === "restore" || step === "discard") return labels[step];
+    if (step === "release") return "Move back to " + sourceLabel;
+    if (step === "restore") return "Restore on " + sourceLabel;
+    if (step === "discard") return "Keep agent on " + sourceLabel;
     return (step === "offer" ? "Move to " : "Continue move to ") + move?.destinationName;
   };
   return <section className="assistant-transfer">
       {move && route && from && to && <>
-        <h3>{finished ? "Back on this computer" : verified ? "Agent location · " + move.destinationName :
-          returned ? move.destinationName + " → This computer" : move.sourceName + " → " + move.destinationName}</h3>
-        <p>{finished ? "Your chat and memory are back here. You can open your agent or choose another computer or VPS." :
-          verified ? <>Your agent lives on <strong>{move.destinationName}</strong>. Move it back here before choosing another computer or VPS.</> :
+        <h3>{finished ? "Back on " + sourceLabel : verified ? "Agent location · " + move.destinationName :
+          returned ? move.destinationName + " → " + move.sourceName : move.sourceName + " → " + move.destinationName}</h3>
+        <p>{finished ? "Your chat and memory are back on " + sourceLabel + "." :
+          verified ? <>Your agent lives on <strong>{move.destinationName}</strong>.</> :
           returned ? "The destination stopped. Restore the original to finish the return." :
           staged ? "The destination has a copy. It cannot run until the move finishes." :
           locked ? "The original is read-only. Reconnect both machines to verify the owner." :
-          "Your agent stays here until the destination verifies the copy. Only one machine can run it at a time."}</p>
+          <>Your agent stays on {sourceLabel} until the destination verifies the copy. Only one machine can run it at a time.</>}</p>
         {!returned && !finished && <p>Provider on {move.destinationName} · <strong>{to.provider || "Unavailable"}</strong></p>}
-        {actions.includes("offer") && <p>Check that this provider is signed in on {move.destinationName}. Your login stays on this computer.</p>}
+        {actions.includes("offer") && <p>Check that this provider is signed in on {move.destinationName}. Logins stay on their machine.</p>}
         {summary && <details className="agent-move-summary">
           <summary>{summary.messages} messages · {summary.memories} memory records</summary>
           <ul>
@@ -208,6 +210,7 @@ function MoveReview(props: Props & {selected?: Route; chooseAgain(): void}) {
         {!active && !returned && !finished && <p>History and memory may contain private text. The agent starts with read-only access. Grant folder access on the new machine.</p>}
         {!finished && (from.blocker || (!returned && to.blocker)) && <p role="alert">{from.blocker || to.blocker}</p>}
         {verified && <button type="button" disabled={busy} onClick={() => void openCurrent({hostId: route.destinationHostId, assistantId: from.targetId!})}>Open agent on {move.destinationName}</button>}
+        {verified && props.selected && <button type="button" disabled={busy} onClick={() => props.chooseAgain({hostId: route.destinationHostId, assistantId: from.targetId!})}>Choose another location</button>}
         {verified && to.jobs.length > 0 && <fieldset disabled={busy}>
           <legend>Review schedules on {move.destinationName}</legend>
           <p>Enter a new command for each schedule you want. Approve it separately in chat. Only future runs are scheduled.</p>
@@ -232,13 +235,13 @@ function MoveReview(props: Props & {selected?: Route; chooseAgain(): void}) {
             </div>
           </>}
         </fieldset>}
-        {(finished || (!props.selected && from.approval.phase === "restored")) && <button type="button" className="agent-move-primary" disabled={busy} onClick={() => void openCurrent({hostId: route.sourceHostId, assistantId: route.sourceAssistantId})}>Open agent here</button>}
+        {(finished || (!props.selected && from.approval.phase === "restored")) && <button type="button" className="agent-move-primary" disabled={busy} onClick={() => void openCurrent({hostId: route.sourceHostId, assistantId: route.sourceAssistantId})}>{route.controller ? "Open agent on " + move.sourceName : "Open agent here"}</button>}
         {props.selected && !locked && !staged && from.approval.phase !== "offered" &&
-          <button type="button" disabled={busy} onClick={props.chooseAgain}>Choose another location</button>}
+          <button type="button" disabled={busy} onClick={() => props.chooseAgain()}>Choose another location</button>}
         {actions.length > 0 && !job && <>
-          {active && <p>Deck will verify chat and memory here before stopping the agent on {move.destinationName}.</p>}
+          {active && <p>Deck will verify chat and memory on {sourceLabel} before stopping the agent on {move.destinationName}.</p>}
           <label><input type="checkbox" checked={confirmed} disabled={busy} onChange={e => setConfirmed(e.currentTarget.checked)}/>
-            {active ? " Move my agent back to this computer with its latest chat and memory." :
+            {active ? " Move my agent back to " + sourceLabel + " with its latest chat and memory." :
               actions.includes("restore") ? " I reviewed the return and want to restore the original." :
               props.selected && actions.some(s => ["offer", "stage", "freeze", "activate"].includes(s))
                 ? ` Share this history with ${move.destinationName}, make the original read-only and start the agent there.`
@@ -251,8 +254,8 @@ function MoveReview(props: Props & {selected?: Route; chooseAgain(): void}) {
       </>}
       {problem && <p role="alert">{problem} An interrupted move stays at its last saved step. Check both machines to continue.</p>}
       {problem && cancelTarget && <>
-        <p>The original is still writable. You can stop this move here. A partial copy may remain on the other machine, but it can’t run.</p>
-        <button type="button" disabled={busy} onClick={() => void keepHere()}>Stop move and keep agent here</button>
+        <p>The source is still writable. A partial copy may remain on the other machine, but it can’t run.</p>
+        <button type="button" disabled={busy} onClick={() => void keepHere()}>{props.selected?.controller ? "Stop move and keep agent on source" : "Stop move and keep agent here"}</button>
       </>}
       {busy ? <p role="status">{progress ? progressLabel[progress] : "Checking the move"}…</p>
         : !finished && <button type="button" className="agent-move-check" onClick={() => void run()}>Check both machines</button>}

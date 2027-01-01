@@ -4054,7 +4054,7 @@ export function App() {
                 ? assistants.creationProblem(host.routeHostId, host.hostId)
                 : host.problem || "Connect this machine first.",
             }));
-            const machinePicker = <label className="assistant-setting-row"><span>Agent location<small>{creationHost === "local" ? "Move it later in agent settings." : "Start here to keep the agent on this machine."}</small></span>
+            const machinePicker = <label className="assistant-setting-row"><span>Agent location<small>{creationHost === "local" ? "Move it later in agent settings." : "Moves require full access and support on both machines."}</small></span>
               <select aria-label="Assistant machine" value={creationHost} onChange={e=>setCreationHost(e.target.value)}>
                 {!machines.some(machine => machine.routeHostId === creationHost) &&
                   <option value={creationHost} disabled>{creationHost === "local" ? "This computer" : "Unavailable machine"}</option>}

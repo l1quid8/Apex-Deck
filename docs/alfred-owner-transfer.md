@@ -4,27 +4,31 @@ New desktop agents start on **This computer**. No VPS or pairing is required. Th
 
 ## Move an agent
 
-1. On the original desktop, open the agent’s **Settings → Agent location**. Use **Manage machines** to pair another Mac, Windows PC or Linux VPS if needed. Both machines must be online, updated and paired with full access. A LAN token or SSH connection alone cannot authorize a move.
+1. Open the agent’s **Settings → Agent location** on the computer running it or the desktop that created it there or moved it there. Use **Manage machines** to pair another Mac, Windows PC or Linux VPS if needed. Both ends of the move must be online and updated. Each remote machine needs a full-access pairing with the desktop you’re using. A LAN token or SSH connection alone cannot authorize a move.
 2. Choose a destination and a text provider configured there. Deck can use a saved provider, a detected agent on a machine with no saved profiles, or an eligible existing assistant’s provider. Check its sign-in on the destination. Moving does not copy credentials or change the other assistant.
 3. Choose **Review move**. Finish outstanding work and approvals, stop active watches and disconnect iMessage first. Local-only agents, agents with endpoint restrictions and participants in shared Alfred sessions cannot use this transfer.
-4. Review the destination, provider and history. Chat, memory, preferences, budget, spending history and schedule activity travel with the agent. History and files can contain private information. Projects, tasks, folder access, logins, approval grants and executable commands stay on their machine. Select any managed PNG, JPEG, WebP, text or PDF attachments you want to send. The total limit is 20 MB and may be lower when either machine has little room for the encoded history.
+4. Review the destination, provider and history. Chat, memory, preferences, budget, spending history and schedule activity travel with the agent. The daily limit still accounts for worker spending and holds for unknown charges. History and files can contain private information. Projects, tasks, folder access, logins, approval grants and executable commands stay on their machine. Select any managed PNG, JPEG, WebP, text or PDF attachments you want to send. The total limit is 20 MB and may be lower when either machine has little room for the encoded history.
 5. Confirm and choose **Move to** the selected machine. The original stays writable until the destination verifies a copy. If the original changes, discard the staged copy and review again. Deck makes the original read-only before activating the new copy. The new copy has its own ID and starts with read-only permissions. Review unsent drafts and grant folder access on the destination as needed.
 
 To replace an eligible schedule, grant a folder on the new machine. Reopen **Agent location**, select the schedule and enter a new executable and its arguments, one per line. Check the folder, command and interval, then choose **Propose in chat**. Approve each proposal separately in chat. Only future occurrences run. Other schedules move as history.
 
 ## Return or choose another location
 
-On the original desktop, open **Agent location** for the moved agent or choose **Add a teammate → Resume an agent move**. Finish work on the destination and select any new files you want to return. Confirm **Move back to this computer**. Deck verifies the latest chat, memory and selected files here before the other machine stops. The original stays locked until it receives the signed release. Previously active command schedules stay paused for review.
+Open **Agent location** on the active agent or choose **Choose another location** after a move. For example, after moving from a Mac to a PC, you can open Deck on the PC and move directly to a paired VPS while the Mac is offline. You can also use the Mac to coordinate that move if it has full access to both machines. The PC stays in charge until it signs the handoff. Earlier locations stay locked.
 
-Choose **Open agent here** to keep working locally, or **Choose another location** to move to another paired computer or VPS. Each switch goes through the original computer. A desktop cannot pull an unrelated agent created directly on a different machine.
+Choose **Return to previous location** and **Review return** to restore the previous copy using the desktop that coordinated that move. Finish work on the current machine and select new files to return. Deck verifies the latest chat, memory and selected files before the current machine stops. The previous copy stays locked until it receives the signed release. Previously active command schedules stay paused for review.
+
+Once the restore is saved, Deck sends a signed receipt. The machine you left can then drop identical chat and memory from that visit while keeping the old identity locked. Local files and history with local-only details stay there. A lost receipt leaves the restored agent usable. A later confirmed move on the same route can retry the receipt.
+
+A paired desktop can only move agents it created or brought to that host. Older agents created remotely without a saved creator identity must be moved from their current machine’s desktop. A headless host with no such record cannot confirm a remote owner.
 
 ## Recover an interrupted move
 
 Keep both machines’ saved data and pairing intact. Reconnect them and use **Resume an agent move** or **Check both machines** to review the last saved step. Reopening the dialog never authorizes a write. You can discard a staged copy before activation. If the original is already read-only, also restore it. If a file cannot be written, correct the file or disk problem and retry.
 
-Before the original becomes read-only, **Stop move and keep agent here** lets you cancel an unfinished transfer even if you lost the destination. The staged data may remain there but cannot run. If you reconnect, discard that staged copy before moving there again.
+If you lose the destination before the original becomes read-only, choose **Stop move** to keep using the agent on its current machine. The staged data may remain there but cannot run. If you reconnect, discard that staged copy before moving there again.
 
-Once the original is read-only, it stays locked if the destination cannot be checked. Do not downgrade either daemon or restore an independent backup while a move is in progress. An unavailable machine cannot be bypassed by selecting another one.
+Once the original is read-only, it stays locked if the destination cannot be checked. Do not downgrade either daemon or restore an independent backup while a move is in progress. Reconnect both ends of the interrupted move to finish it. A completed move can continue from its new location even if an earlier machine is offline.
 
 ## Managed installations with a fixed route
 

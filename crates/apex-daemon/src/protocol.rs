@@ -301,7 +301,7 @@ pub enum Trust {
     Token,
     /// A remote device, by the endpoint ID its transport authenticated. It
     /// must be in the registry and not revoked; `hello`'s token is ignored.
-    Device(String),
+    Device(String, u64),
 }
 
 /// How a session ended, so a transport can say why when it closes.
@@ -341,6 +341,7 @@ struct Guard {
     linux_trust_data: Option<std::path::PathBuf>,
     devices: Arc<Devices>,
     id: String,
+    revision: u64,
     revokes: broadcast::Receiver<String>,
 }
 
@@ -348,6 +349,9 @@ impl Guard {
     /// The device as the registry has it right now; `None` once revoked.
     fn device(&self) -> Option<Device> {
         let device = self.devices.get(&self.id)?;
+        if self.devices.revision(&self.id) != self.revision {
+            return None;
+        }
         if let Some(data) = &self.linux_trust_data {
             crate::trust_host::check_device_epoch(data, &device).ok()?;
         }
@@ -488,7 +492,7 @@ where
     // A device hears of revokes from before its registry check, so one that
     // lands between the check and `hello` is caught by one or the other.
     let mut guard = match &trust {
-        Trust::Device(id) => Some(Guard { linux_trust_data: daemon.uses_linux_device_policy().then(|| daemon.data.clone()), devices: Arc::clone(&daemon.devices), id: id.clone(), revokes: daemon.devices.subscribe() }),
+        Trust::Device(id, revision) => Some(Guard { revision: *revision, linux_trust_data: daemon.uses_linux_device_policy().then(|| daemon.data.clone()), devices: Arc::clone(&daemon.devices), id: id.clone(), revokes: daemon.devices.subscribe() }),
         _ => None,
     };
     if guard.as_ref().is_some_and(|g| g.device().is_none()) {
@@ -501,7 +505,7 @@ where
         first = async {
             match trust {
                 Trust::Local => input.next().await,
-                Trust::Token | Trust::Device(_) => tokio::time::timeout(HELLO_WAIT, input.next()).await.unwrap_or(None),
+                Trust::Token | Trust::Device(..) => tokio::time::timeout(HELLO_WAIT, input.next()).await.unwrap_or(None),
             }
         } => first,
         _ = cut_off(&mut guard) => return Ended::Revoked,
@@ -552,7 +556,7 @@ where
     let mut capabilities: Vec<&'static str> = CAPABILITIES.to_vec();
     let move_allowed = match &trust {
         Trust::Local => daemon.host.owner_transfer_admitted(None),
-        Trust::Device(id) => daemon.host.owner_transfer_admitted(Some(id)),
+        Trust::Device(id, _) => daemon.host.owner_transfer_admitted(Some(id)),
         Trust::Token => false,
     };
     if move_allowed { capabilities.extend(["alfred_owner_transfer_v1", "alfred_return_preview_v1"]); }
@@ -613,7 +617,7 @@ where
     let owner = crate::voice::Owner {
         session: VOICE_SESSION.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
         device: match &trust {
-            Trust::Device(id) => Some(id.clone()),
+            Trust::Device(id, _) => Some(id.clone()),
             _ => None,
         },
         label: guard
@@ -873,7 +877,7 @@ where
                                 Ok(value) => json!({ "id": id, "ok": value }),
                                 Err(why) => json!({ "id": id, "err": why }),
                             },
-                            Trust::Token | Trust::Device(_) => json!({ "id": id, "err": "not allowed from a remote connection" }),
+                            Trust::Token | Trust::Device(..) => json!({ "id": id, "err": "not allowed from a remote connection" }),
                         };
                         if let Err(stop) = send(&mut output, &mut guard, frame.to_string()).await {
                             return stop.into();
@@ -895,7 +899,7 @@ where
                                 Ok(value) => json!({ "id": id, "ok": value }),
                                 Err(why) => json!({ "id": id, "err": why }),
                             },
-                            Trust::Token | Trust::Device(_) => json!({ "id": id, "err": "not allowed from a remote connection" }),
+                            Trust::Token | Trust::Device(..) => json!({ "id": id, "err": "not allowed from a remote connection" }),
                         };
                         if let Err(stop) = send(&mut output, &mut guard, frame.to_string()).await {
                             return stop.into();
@@ -918,7 +922,7 @@ where
                                 let _ = frames_tx.send(frame.to_string());
                             });
                         }
-                        Trust::Token | Trust::Device(_) => {
+                        Trust::Token | Trust::Device(..) => {
                             if let Err(stop) = send(&mut output, &mut guard, refusal(json!(id), "not allowed from a remote connection")).await {
                                 return stop.into();
                             }
@@ -1004,7 +1008,7 @@ where
                                 in_flight += 1;
                                 let device_intent = guard.as_ref().map(|g| {
                                     let frame: Value = serde_json::from_str(&text).expect("request already parsed");
-                                    (g.id.clone(), session.to_string(), json!({"cmd":frame["cmd"],"args":frame.get("args").cloned().unwrap_or(json!({}))}))
+                                    (g.id.clone(), g.revision, session.to_string(), json!({"cmd":frame["cmd"],"args":frame.get("args").cloned().unwrap_or(json!({}))}))
                                 });
                                 let caller = apex_host::Caller { capability: hello.client_capability, session: Some(Arc::clone(&session)), cancel: Some(Arc::clone(&session_cancel)) };
                                 run(Arc::clone(&daemon), id, *command, context, replies_tx.clone(), caller, device_intent, local_linux_cli);
@@ -1147,7 +1151,7 @@ impl Drop for SearchSession {
 
 /// Run `command` on its own task and send its result to `replies`.
 #[allow(clippy::too_many_arguments)]
-fn run(daemon: Arc<Daemon>, id: u64, command: Command, context: CommandContext, replies: mpsc::UnboundedSender<Reply>, caller: apex_host::Caller, device_intent: Option<(String, String, Value)>, local_linux_cli: bool) {
+fn run(daemon: Arc<Daemon>, id: u64, command: Command, context: CommandContext, replies: mpsc::UnboundedSender<Reply>, caller: apex_host::Caller, device_intent: Option<(String, u64, String, Value)>, local_linux_cli: bool) {
     let host = Arc::clone(&daemon.host);
     // Every log line written while the command runs ends in `cmd=… room=…`.
     let span = tracing::info_span!("cmd", cmd = %context.cmd, room = tracing::field::Empty);
@@ -1159,12 +1163,12 @@ fn run(daemon: Arc<Daemon>, id: u64, command: Command, context: CommandContext, 
         tokio::spawn(async move {
             let _maintenance = admission?;
             match device_intent {
-                Some((endpoint, _session, intent)) if daemon.uses_linux_device_policy() => {
+                Some((endpoint, revision, _session, intent)) if daemon.uses_linux_device_policy() => {
                     let peer = endpoint.clone();
                     let check = Arc::new(move || daemon.authorize_linux_device(&endpoint, &command));
-                    host.call_from_confined_device(intent, caller, peer, check).await
+                    host.call_from_confined_device(intent, caller, peer, revision, check).await
                 }
-                Some((endpoint, session, intent)) => host.call_from_device(intent, endpoint, session, id, caller.capability).await,
+                Some((endpoint, revision, session, intent)) => host.call_from_device(intent, endpoint, revision, session, id, caller.capability).await,
                 None if local_linux_cli => host.call_from_local_linux_cli(command, caller).await,
                 None => host.call_from(command, caller).await,
             }
@@ -1547,7 +1551,7 @@ mod tests {
         let (daemon, _data) = daemon();
         let claim = json!({ "generated_ui": { "protocolVersion": 1, "adapterVersion": "open-intelligent-ui-8391a94-deck-1", "securityPolicyVersion": "generated-ui-deny-all-1", "electronVersion": "44.5.1", "chromiumVersion": "152.0.7977.130" } });
         for capabilities in [Value::Null, json!({}), claim.clone(), json!({ "generated_ui": true }), json!({"generated_ui": {"verified":true}}), json!({"generated_ui":claim["generated_ui"],"unexpected":true})] {
-            for trust in [Trust::Local, Trust::Token, Trust::Device("paired-desktop".into())] {
+            for trust in [Trust::Local, Trust::Token, Trust::Device("paired-desktop".into(), 1)] {
                 let frame = json!({"id":0,"cmd":"hello","args":{"protocol":1,"token":"secret","client_capabilities":capabilities}});
                 let hello = read_hello(&frame.to_string(), &trust, &daemon).unwrap();
                 assert_eq!(hello.client_capability, apex_host::GeneratedUiCapability::Unsupported);
@@ -2200,7 +2204,7 @@ mod tests {
         let (ours, theirs) = tokio::io::duplex(buffer);
         let (their_read, their_write) = tokio::io::split(theirs);
         let (input, output) = lines_up_to(their_read, their_write, DEVICE_MAX_FRAME);
-        let session = tokio::spawn(serve(Arc::clone(daemon), Trust::Device(device.to_string()), input, output));
+        let session = tokio::spawn(serve(Arc::clone(daemon), Trust::Device(device.to_string(), daemon.devices.revision(device)), input, output));
         let (read, write) = tokio::io::split(ours);
         let (read, write) = lines(read, write);
         (Client { read, write, _data: None }, session)
@@ -2472,6 +2476,7 @@ mod tests {
             linux_trust_data: daemon.uses_linux_device_policy().then(|| daemon.data.clone()),
             devices: Arc::clone(&daemon.devices),
             id: phone.clone(),
+            revision: daemon.devices.revision(&phone),
             revokes: daemon.devices.subscribe(),
         });
         let reply = Reply { after: 0, id: 7, cmd: "git_status".into(), result: Ok(json!({ "secret": true })) };

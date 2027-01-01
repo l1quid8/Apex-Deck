@@ -77,10 +77,13 @@ class SourceCompatibilityTests(unittest.TestCase):
         self.stage_native()
         current = self.command.read_text()
         binding = "Self::PersonalTransfer { endpoint, .. } | "
-        declaration = "request: crate::owner_transfer::Request,\n        #[serde(skip)]\n        endpoint: Option<String>,"
+        declaration = "request: crate::owner_transfer::Request,\n        #[serde(skip)]\n        endpoint: Option<crate::owner_transfer::DevicePeer>,"
         unbound = current.replace(binding, "", 1)
         for changed in (
             unbound,
+            current.replace("id: peer.to_owned(), revision }", "id: peer.to_owned(), revision: 0 }", 1),
+            current.replace("#[serde(skip)]\n        creator:", "#[serde(default)]\n        creator:", 1),
+            current.replace("host.personal_create_for(input, creator)", "host.personal_create(input)", 1),
             current.replace(declaration, declaration.replace("#[serde(skip)]", "#[serde(default)]"), 1),
             current.replace("host.transfer_command(request, expected_host_id, endpoint)",
                             "host.transfer_command(request, expected_host_id, None)", 1),
@@ -89,7 +92,17 @@ class SourceCompatibilityTests(unittest.TestCase):
             self.command.write_text(changed)
             with self.assertRaisesRegex(self.compat.CompatibilityError, "paired device command decoder"):
                 self.compat.prepare_source(self.source, native_only=True)
-        previous = unbound.replace(declaration, "request: crate::owner_transfer::Request,", 1)
+        # Reconstruct the pre-paired-location release with its original admission.
+        previous = current.replace(", peer: &str, revision: u64)", ", peer: &str)")
+        previous = previous.replace("endpoint: String, revision: u64,", "endpoint: String,")
+        previous = previous.replace(", &endpoint, revision)?", ", &endpoint)?")
+        first = previous.index("        if let Self::PersonalTransfer { endpoint, .. }")
+        previous = previous[:first] + previous[previous.index("        Ok(command)", first):]
+        previous = previous.replace("        #[serde(skip)]\n        creator: Option<crate::owner_transfer::DevicePeer>,\n", "")
+        previous = previous.replace("mut input, expected_host_id, creator", "mut input, expected_host_id")
+        previous = previous.replace("                let creator = creator.filter(|_| expected_host_id.is_some() && self.supports_agent_locations());\n", "")
+        previous = previous.replace("host.personal_create_for(input, creator)", "host.personal_create(input)")
+        previous = previous.replace(declaration, "request: crate::owner_transfer::Request,", 1)
         left, right = self.compat.PAIRED_COMMAND_REGIONS[2]
         previous = previous[:previous.index(left)] + """
             PersonalTransfer { request, expected_host_id } => {

@@ -117,6 +117,25 @@ NATIVE_PAIRED_COMMANDS = {
         "015779ccc0fb5fde1a8f95228ab37a11278ac1ec88e82eb6aa0158be3f6ac6c2",
     ),
 }
+# The revision-aware routes also bind the creator at admission. Pin both
+# command variants and their dispatch blocks to this admission family only.
+REVISION_ROUTES = {
+    "ab618b3afa86a1823e68bd8907b19e4dce46cc0569a44d7a8a5c8196a12df878",
+    "60da59d62d03869b2f64de9737933b4fc53c0edc6fa91a8569cde305b8d213ab",
+}
+REVISION_REGIONS = PAIRED_COMMAND_REGIONS + (
+    ("\n    PersonalCreate {", "\n    PersonalProjectDelegate {"),
+    ("\n            PersonalCreate { mut input,", "\n            PersonalProjectDelegate { input }"),
+)
+REVISION_COMMANDS = {
+    (
+        "36d259fa0a248d727e3525bfa0d3f2170e30895ef6880c981c6b6b172cda6eea",
+        "1ae0f819a9306ef18abb3cf9dd0f1815f35a23aa89b8b6e7289a10b60cddfc7e",
+        "015779ccc0fb5fde1a8f95228ab37a11278ac1ec88e82eb6aa0158be3f6ac6c2",
+        "6402c3eb87f26e2cadd6e8a5d6ffc1b6aac13b623b7a30ffc2b2f3e1bc4535e5",
+        "f26801aa319dc475b77b1698b12ed56caaed4a8145e4be37100cbed972ad138f",
+    ),
+}
 NATIVE_REGIONS = (
     ("pub fn local_linux_cli_surface(", "fn reply<T:", {
         "a3704e5a993f7614d5fd51420b2feb06d6cfd341870031bb66a24a6641aa2bf3",
@@ -155,6 +174,7 @@ NATIVE_REGIONS = (
         # and paired-device admission are unchanged.
         "45aa405b5a9ffb173a5398f4e2b8bbc47c6bdbb7fb52e9d7dd5ec179394fdbb4",
         *NATIVE_PAIRED_ROUTES,
+        *REVISION_ROUTES,
     }),
 )
 
@@ -173,12 +193,14 @@ def prepare_source(source_root: Path, *, native_only: bool = False) -> dict:
             digest = _digest(original[_one(original, begin):_one(original, end)])
             if digest not in accepted:
                 raise CompatibilityError("Unsupported native Linux admission routing")
-            if digest in NATIVE_PAIRED_ROUTES:
+            if digest in NATIVE_PAIRED_ROUTES or digest in REVISION_ROUTES:
+                regions, supported = ((REVISION_REGIONS, REVISION_COMMANDS) if digest in REVISION_ROUTES
+                                      else (PAIRED_COMMAND_REGIONS, NATIVE_PAIRED_COMMANDS))
                 command = tuple(
                     _digest(original[_one(original, left):_one(original, right)])
-                    for left, right in PAIRED_COMMAND_REGIONS
+                    for left, right in regions
                 )
-                if command not in NATIVE_PAIRED_COMMANDS:
+                if command not in supported:
                     raise CompatibilityError("Unsupported paired device command decoder")
         for module in ("apex-host", "apex-daemon"):
             if not (Path(source_root) / "crates" / module / "src/maintenance.rs").is_file():

@@ -106,7 +106,7 @@ impl Charge {
             input_tokens: None,
             output_tokens: None,
             bytes_out: 0,
-            endpoint: "Previous machine".into(),
+            endpoint: super::PREVIOUS_MACHINE.into(),
         }
     }
 }
@@ -258,6 +258,11 @@ fn transcript(text: &str) -> String {
 }
 
 impl Copy {
+    pub(super) fn portable_history(a: &PersonalAssistant) -> Result<String> {
+        let copy = Self::read(a, true)?;
+        super::digest(&(&copy.messages, &copy.events, &copy.facts))
+    }
+
     pub(super) fn capture(host: &Host, a: &PersonalAssistant, paired: bool) -> Result<Self> {
         let mut copy = Self::read(a, paired)?;
         // A stopped owner must reproduce its signed digest even after midnight.

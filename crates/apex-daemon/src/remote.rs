@@ -142,6 +142,7 @@ pub async fn serve(daemon: Arc<Daemon>, connection: Connection) {
     let id = connection.remote_id().to_string();
     // Hear of revokes before the check, so one in between isn't missed.
     let mut revokes = daemon.devices.subscribe();
+    let revision = daemon.devices.revision(&id);
     // Linux admission uses the same fail-closed policy as every protocol
     // command/frame; Mac and Windows do not need a Linux trust record.
     if daemon.uses_linux_device_policy() {
@@ -178,7 +179,7 @@ pub async fn serve(daemon: Arc<Daemon>, connection: Connection) {
         return;
     };
     let (input, output) = protocol::lines_up_to(recv, send, DEVICE_MAX_FRAME);
-    let ended = protocol::serve(daemon, Trust::Device(id), input, output).await;
+    let ended = protocol::serve(daemon, Trust::Device(id, revision), input, output).await;
     let (code, reason): (u32, &[u8]) = match ended {
         Ended::Closed => (close::BYE, b"bye"),
         Ended::Refused => (close::NOT_PAIRED, b"refused"),

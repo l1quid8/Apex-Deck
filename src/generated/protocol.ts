@@ -146,6 +146,8 @@ export type AlfredTransferAsset = {
   sha256: string;
 };
 
+export type AlfredTransferController = "destination" | "paired";
+
 export type AlfredTransferPhase = "ready" | "offered" | "staged" | "frozen" | "active" | "released" | "restored" | "discarded";
 
 export type AlfredTransferProof = {
@@ -226,6 +228,10 @@ export type AlfredTransferRequest = {
   step: "release";
 } | {
   approval: AlfredTransferApproval;
+  restored: AlfredTransferProof;
+  step: "acknowledgeReturn";
+} | {
+  approval: AlfredTransferApproval;
   confirmRestore: boolean;
   released: AlfredTransferProof;
   step: "restore";
@@ -235,6 +241,7 @@ export type AlfredTransferRole = "source" | "destination";
 
 export type AlfredTransferRoute = {
   clientEndpointId: string;
+  controller?: AlfredTransferController | null;
   destinationEndpointId: string;
   destinationHostId: string;
   profileAssistantId: string;
@@ -1965,9 +1972,11 @@ export type WorkflowKey = {
 };
 
 export type AlfredTransferLocations = {
+  arrivals: Array<PendingMove>;
   clientEndpointId?: string | null;
   endpointId: string;
   hostId: string;
+  movable: Array<string>;
   pending: Array<PendingMove>;
   providers: Array<MoveProvider>;
 };

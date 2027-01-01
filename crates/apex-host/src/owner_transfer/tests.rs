@@ -11,6 +11,7 @@ const ID: &str = "asst-1";
 #[derive(Default)]
 struct TestSigner {
     serial: AtomicUsize,
+    deny_on: std::sync::Mutex<usize>,
     issued: std::sync::Mutex<Vec<Vec<u8>>>,
 }
 struct Link {
@@ -18,6 +19,17 @@ struct Link {
     peer: Arc<TestSigner>,
 }
 impl Identity for Link {
+    fn commit(&self, _: Option<&DevicePeer>, save: &mut dyn FnMut() -> Result<()>) -> Result<()> {
+        let mut countdown = self.local.deny_on.lock().unwrap();
+        if *countdown > 0 {
+            *countdown -= 1;
+            if *countdown == 0 {
+                return Err("Pairing changed at commit".into());
+            }
+        }
+        drop(countdown);
+        save()
+    }
     fn sign(&self, bytes: &[u8]) -> String {
         assert!(bytes.starts_with(DOMAIN));
         let mut issued = self.local.issued.lock().unwrap();
@@ -44,7 +56,7 @@ impl Identity for Link {
 }
 
 struct Pair {
-    home: tempfile::TempDir,
+    home: Arc<tempfile::TempDir>,
     source: Arc<TestSigner>,
     destination: Arc<TestSigner>,
     route: Route,
@@ -54,12 +66,13 @@ struct Pair {
 impl Pair {
     fn new() -> Self {
         let pair = Self {
-            home: tempfile::tempdir().unwrap(),
+            home: Arc::new(tempfile::tempdir().unwrap()),
             source: Default::default(),
             destination: Default::default(),
             max_packet: 8 * 1024 * 1024,
             paired: false,
             route: Route {
+                controller: None,
                 source_host_id: "laptop".into(),
                 destination_host_id: "server".into(),
                 source_endpoint_id: "source-key".into(),
@@ -86,7 +99,11 @@ impl Pair {
     }
     fn boot(&self, role: Role, enabled: bool) -> Arc<Host> {
         let (name, local, peer) = match role {
-            Role::Source => ("laptop", &self.source, &self.destination),
+            Role::Source => (
+                self.route.source_host_id.as_str(),
+                &self.source,
+                &self.destination,
+            ),
             Role::Destination => (
                 self.route.destination_host_id.as_str(),
                 &self.destination,
@@ -142,12 +159,15 @@ impl Pair {
                 },
                 other => other,
             };
-            let remote = role == Role::Destination;
+            let remote = match role {
+                Role::Source => self.route.controller.is_some(),
+                Role::Destination => self.route.controller != Some(Controller::Destination),
+            };
             let answer = host
                 .transfer_command(
                     request,
-                    remote.then(|| self.route.destination_host_id.clone()),
-                    remote.then(|| self.route.client_endpoint_id.clone()),
+                    remote.then(|| host.local_host_id().unwrap()),
+                    remote.then(|| device(&self.route.client_endpoint_id)),
                 )
                 .unwrap();
             serde_json::from_value(answer).unwrap()
@@ -1423,6 +1443,13 @@ async fn an_ignored_setting_offer_never_blocks_a_move() {
     assert_eq!(blocker(), None);
 }
 
+fn device(id: &str) -> DevicePeer {
+    DevicePeer {
+        id: id.to_owned(),
+        revision: 1,
+    }
+}
+
 struct TrialPair {
     name: String,
     local: Arc<TestSigner>,
@@ -1430,7 +1457,11 @@ struct TrialPair {
 }
 
 impl Pairing for TrialPair {
-    fn endpoint(&self, _: Option<&str>) -> Result<String> {
+    fn commit_creation(&self, _: &DevicePeer, save: &mut dyn FnMut() -> Result<()>) -> Result<()> {
+        save()
+    }
+
+    fn endpoint(&self, _: Option<&DevicePeer>) -> Result<String> {
         Ok(format!("{}-key", self.name))
     }
 
@@ -1505,9 +1536,11 @@ async fn paired_desktop_roundtrip_then_empty_vps_preserves_agent_and_daily_spend
     nested.source_host_id = pair.route.destination_host_id.clone();
     nested.source_assistant_id = id.clone();
     nested.destination_host_id = "other".into();
+    nested.source_endpoint_id = pair.route.destination_endpoint_id.clone();
+    nested.destination_endpoint_id = "other-key".into();
     assert!(remote
         .transfer_command(Request::InspectRoute { route: nested }, None, None)
-        .is_err());
+        .is_ok());
     chat(&remote, &id, "while-away", "second");
     record_spend(&remote, &id, 80);
     remote
@@ -1551,7 +1584,7 @@ async fn paired_desktop_roundtrip_then_empty_vps_preserves_agent_and_daily_spend
         .transfer_command(
             Request::Locations,
             Some("vps".into()),
-            Some("paired-client".into()),
+            Some(device("paired-client")),
         )
         .unwrap();
     assert!(!choices.to_string().contains("PRIVATE_PERSONA"));
@@ -1598,7 +1631,7 @@ async fn a_paired_request_cannot_claim_another_client_or_export_the_hosts_own_ag
     let inspect = || Request::InspectRoute {
         route: pair.route.clone(),
     };
-    let client = || Some(pair.route.client_endpoint_id.clone());
+    let client = || Some(device(&pair.route.client_endpoint_id));
     let dest = || Some(pair.route.destination_host_id.clone());
     assert!(pair
         .remote()
@@ -1610,7 +1643,7 @@ async fn a_paired_request_cannot_claim_another_client_or_export_the_hosts_own_ag
         .is_err());
     assert!(pair
         .remote()
-        .transfer_command(inspect(), dest(), Some("other".into()))
+        .transfer_command(inspect(), dest(), Some(device("other")))
         .is_err());
     assert!(pair
         .remote()
@@ -1800,7 +1833,7 @@ async fn only_the_current_local_offer_can_be_cancelled_without_the_other_machine
         .transfer_command(
             cancel(&first),
             Some("server".into()),
-            Some("paired-client".into())
+            Some(device("paired-client"))
         )
         .is_err());
     assert!(pair
@@ -1846,4 +1879,377 @@ async fn only_the_current_local_offer_can_be_cancelled_without_the_other_machine
         .is_err());
     assert_eq!(pair.inspect(Role::Source).approval.phase, Phase::Frozen);
     pair.activate();
+}
+
+#[tokio::test]
+async fn only_a_signed_durable_return_compacts_duplicate_history_and_keeps_old_ids_locked() {
+    let mut pair = Pair::new();
+    pair.paired = true;
+    chat(&pair.local(), ID, "first", &"a".repeat(10000));
+    pair.local().personal_memory_add(ID, "portable").unwrap();
+    let mut previous = None;
+    for visit in 0..2 {
+        pair.offer();
+        pair.stage();
+        pair.freeze();
+        let target = pair.activate().target_id.unwrap();
+        let remote = pair.remote();
+        let attachment = (visit == 1).then(|| {
+            let path = remote
+                .save_attachment(&target, "keep.txt", b"local")
+                .unwrap();
+            chat(&remote, &target, "new", &format!("Attached file: {path}"));
+            path
+        });
+        let released = pair.release();
+        let restored = pair.restore().proof.unwrap();
+        let persisted = pair.inspect(Role::Source).proof.unwrap();
+        assert_eq!(restored.body, persisted.body);
+        let ack = |restored| Request::AcknowledgeReturn {
+            approval: released.approval.clone(),
+            restored,
+        };
+        let mut forged = restored.clone();
+        forged.body.push(' ');
+        for wrong in previous.take().into_iter().chain([forged]) {
+            assert!(remote
+                .transfer_command(
+                    ack(wrong),
+                    Some("server".into()),
+                    Some(device("paired-client"))
+                )
+                .is_err());
+        }
+        assert!(!remote.personal_get(&target).unwrap().messages.is_empty());
+        assert!(pair.inspect(Role::Destination).proof.is_some());
+        let compacted = pair.run(Role::Destination, ack(persisted));
+        assert!(compacted.proof.is_none());
+        assert!(compacted.ready.is_some());
+        assert!(pair.inspect(Role::Destination).proof.is_none());
+        let old = pair.remote().personal_get(&target).unwrap();
+        if let Some(path) = attachment {
+            assert_eq!(std::fs::read(path).unwrap(), b"local");
+            assert!(!old.messages.is_empty());
+        } else {
+            assert!(old.messages.is_empty() && old.events.is_empty() && old.facts.is_empty());
+        }
+        assert!(remote.personal_send(&target, "stale", "late").is_err());
+        let writer = pair.local().personal_get(ID).unwrap();
+        assert!(writer.messages.iter().any(|m| m.text.len() >= 10000));
+        assert_eq!(writer.facts[0].text, "portable");
+        previous = Some(restored);
+    }
+}
+
+#[tokio::test]
+async fn losing_the_grant_at_activation_never_publishes_attachments() {
+    let mut pair = Pair::new();
+    pair.paired = true;
+    let host = pair.local();
+    let path = host.save_attachment(ID, "note.txt", b"fixture").unwrap();
+    chat(&host, ID, "files", &format!("Attached file: {path}"));
+    let preview = pair.inspect(Role::Source);
+    assert_eq!(preview.assets.len(), 1);
+    pair.run(
+        Role::Source,
+        Request::Offer {
+            files: preview.assets,
+            approval: preview.approval,
+            ready: pair.inspect(Role::Destination).ready.unwrap(),
+            confirm_copy: true,
+        },
+    );
+    let stage = pair.stage();
+    let frozen = pair.freeze();
+    let target = stage.target_id.unwrap();
+    let remote = pair.remote();
+    // Permit the initial check, then simulate a revoke at final publication.
+    *pair.destination.deny_on.lock().unwrap() = 2;
+    let error = remote
+        .transfer_command(
+            Request::Activate {
+                approval: stage.approval,
+                frozen: frozen.proof.unwrap(),
+                confirm_provider: true,
+                confirm_new_access: true,
+            },
+            Some("server".into()),
+            Some(device("paired-client")),
+        )
+        .unwrap_err();
+    assert_eq!(error, "Pairing changed at commit");
+    assert!(!remote.data_dir().join("attachments").join(&target).exists());
+    assert!(remote.personal_get(&target).is_err());
+    assert_eq!(
+        pair.inspect(Role::Destination).approval.phase,
+        Phase::Staged
+    );
+    assert_eq!(pair.activate().verified_files, 1);
+}
+
+#[tokio::test]
+async fn unknown_cli_cost_keeps_its_spending_hold_across_a_move_and_return() {
+    let mut pair = Pair::new();
+    pair.paired = true;
+    for host in [pair.local(), pair.remote()] {
+        host.change_assistant(ID, |a| {
+            a.profile.as_mut().unwrap().backend = apex_core::Backend::Agent {
+                tool: apex_core::AgentTool::Codex,
+                model: None,
+            };
+            Ok(())
+        })
+        .unwrap();
+    }
+    let host = pair.local();
+    chat(&host, ID, "test", "message");
+    record_spend(&host, ID, 0);
+    host.change_assistant(ID, |a| {
+        a.budget.unknown_cost_ok = false;
+        let entry = a.costs.last_mut().unwrap();
+        entry.endpoint = crate::personal_worker::endpoint(a.profile.as_ref().unwrap());
+        entry.source = personal::CostSource::Unknown;
+        entry.micros = None;
+        Ok(())
+    })
+    .unwrap();
+    let held = |a: &PersonalAssistant| {
+        crate::personal_worker::spend_hold(a, a.profile.as_ref().unwrap(), &a.events[0], 0)
+            .is_some()
+    };
+    assert!(held(&host.personal_get(ID).unwrap()));
+    let offered = pair.offer();
+    assert!(!offered.proof.unwrap().body.contains("api.openai.com"));
+    pair.stage();
+    pair.freeze();
+    let target = pair.activate().target_id.unwrap();
+    let mut imported = pair.remote().personal_get(&target).unwrap();
+    assert!(held(&imported));
+    imported.budget.unknown_cost_ok = true;
+    assert!(!held(&imported));
+    pair.release();
+    pair.restore();
+    assert!(held(&host.personal_get(ID).unwrap()));
+}
+
+#[tokio::test]
+async fn active_pc_forwards_to_vps_without_the_first_host_and_only_the_last_writer_can_return() {
+    for controller in [
+        None,
+        Some(Controller::Paired),
+        Some(Controller::Destination),
+    ] {
+        let mut first = Pair::new();
+        first.paired = true;
+        chat(&first.local(), ID, "first", "from laptop");
+        record_spend(&first.local(), ID, 40);
+        first.offer();
+        first.stage();
+        first.freeze();
+        let active = first.activate();
+        let middle = active.target_id.clone().unwrap();
+        let pc = first.remote();
+        chat(&pc, &middle, "second", "from PC");
+        record_spend(&pc, &middle, 50);
+        let earlier = first.inspect(Role::Destination).approval;
+        let accepted = first.check_return(first.receive_preview(&[]));
+        first.destination.serial.store(10, Ordering::SeqCst);
+        let second = Pair {
+            home: first.home.clone(),
+            source: first.destination.clone(),
+            destination: Default::default(),
+            route: Route {
+                source_host_id: "server".into(),
+                source_endpoint_id: "destination-key".into(),
+                source_assistant_id: middle.clone(),
+                destination_host_id: "third".into(),
+                destination_endpoint_id: "third-key".into(),
+                profile_assistant_id: ID.into(),
+                client_endpoint_id: if controller.is_none() {
+                    "pc-client"
+                } else {
+                    "paired-client"
+                }
+                .into(),
+                controller,
+            },
+            paired: true,
+            max_packet: first.max_packet,
+        };
+        let third = second.remote();
+        let input = json!({"name":"Other","folder":third.data_dir().join("work"),"profile":pc.personal_get(ID).unwrap().profile});
+        third
+            .personal_create(serde_json::from_value(input).unwrap())
+            .unwrap();
+        // No contact with the first host while moving PC -> third machine.
+        let mut wrong = second.route.clone();
+        wrong.client_endpoint_id = "another-client".into();
+        wrong.controller = Some(Controller::Paired);
+        assert!(pc
+            .transfer_command(
+                Request::InspectRoute { route: wrong },
+                Some("server".into()),
+                Some(device("another-client"))
+            )
+            .is_err());
+        second.offer();
+        let return_early = || {
+            pc.transfer_command(
+                Request::Release {
+                    approval: earlier.clone(),
+                    accepted_return: Some(accepted.clone()),
+                    files: vec![],
+                    confirm_read_only: true,
+                },
+                Some("server".into()),
+                Some(device("paired-client")),
+            )
+        };
+        assert!(return_early().is_err());
+        second.stage();
+        second.freeze();
+        let locked = second.inspect(Role::Source);
+        assert_eq!(locked.approval.phase, Phase::Frozen);
+        assert!(return_early().is_err());
+        assert!(pc.personal_send(&middle, "late", "not delivered").is_err());
+        let target = second.activate().target_id.unwrap();
+        let moved = third.personal_get(&target).unwrap();
+        assert_eq!(moved.spent_today(personal::now()), 90);
+        assert_eq!(moved.messages.last().unwrap().text, "Reply to from PC");
+        assert!(return_early().is_err());
+        assert!(first
+            .local()
+            .personal_send(ID, "late", "not delivered")
+            .is_err());
+        let path = third
+            .save_attachment(&target, "new.txt", b"third host")
+            .unwrap();
+        chat(&third, &target, "third", &format!("Attached file: {path}"));
+        third
+            .personal_memory_add(&target, "remember third")
+            .unwrap();
+        record_spend(&third, &target, 60);
+        let assets = second.inspect(Role::Destination).assets;
+        assert_eq!(assets.len(), 1);
+        second.release_files(assets);
+        assert!(return_early().is_err());
+        second.restore();
+        assert!(return_early().is_err());
+        let assets = first.inspect(Role::Destination).assets;
+        assert_eq!(assets.len(), 1);
+        first.release_files(assets);
+        first.restore();
+        let returned = first.local().personal_get(ID).unwrap();
+        assert_eq!(returned.facts.last().unwrap().text, "remember third");
+        assert_eq!(returned.spent_today(personal::now()), 150);
+        let file = returned
+            .messages
+            .iter()
+            .find_map(|m| m.text.strip_prefix("Attached file: "))
+            .unwrap();
+        assert_eq!(std::fs::read(file).unwrap(), b"third host");
+        assert!(third
+            .personal_send(&target, "late", "not delivered")
+            .is_err());
+        assert!(pc.personal_send(&middle, "late", "not delivered").is_err());
+    }
+}
+
+#[tokio::test]
+async fn only_creator_can_export_a_remote_agent_and_large_offers_fit_local_receipts() {
+    let mut pair = Pair::new();
+    pair.paired = true;
+    pair.route.controller = Some(Controller::Destination);
+    let remote = pair.local();
+    let local = pair.remote();
+    let inspect = |client: &str| {
+        let mut route = pair.route.clone();
+        route.client_endpoint_id = client.into();
+        remote.transfer_command(
+            Request::InspectRoute { route },
+            Some("laptop".into()),
+            Some(device(client)),
+        )
+    };
+    assert!(inspect("paired-client").is_err());
+    let profile = remote.personal_get(ID).unwrap().profile;
+    let input = json!({"name":"Created remotely","folder":remote.data_dir().join("remote-work"),"profile":profile});
+    let created = remote
+        .personal_create_for(
+            serde_json::from_value(input).unwrap(),
+            Some(device("paired-client")),
+        )
+        .unwrap();
+    assert!(personal::PersonalAssistantView::from(&created)
+        .extra
+        .get("ownerTransferCreator")
+        .is_none());
+    pair.route.source_assistant_id = created.id;
+    let mut wrong = pair.route.clone();
+    wrong.client_endpoint_id = "other".into();
+    assert!(remote
+        .transfer_command(
+            Request::InspectRoute { route: wrong },
+            Some("laptop".into()),
+            Some(device("other"))
+        )
+        .is_err());
+    let locations = remote
+        .transfer_command(
+            Request::Locations,
+            Some("laptop".into()),
+            Some(device("paired-client")),
+        )
+        .unwrap();
+    assert_eq!(
+        locations["movable"],
+        json!([pair.route.source_assistant_id])
+    );
+    let id = &pair.route.source_assistant_id;
+    let path = remote
+        .save_attachment(id, "large.txt", &vec![b'x'; 1100000])
+        .unwrap();
+    chat(&remote, id, "sample", &format!("Attached file: {path}"));
+    let from = pair.inspect(Role::Source);
+    let to = pair.inspect(Role::Destination);
+    let offer = pair.run(
+        Role::Source,
+        Request::Offer {
+            approval: from.approval,
+            ready: to.ready.unwrap(),
+            confirm_copy: true,
+            files: from.assets,
+        },
+    );
+    let manifest = offer.proof.unwrap();
+    assert!(manifest.count > 1);
+    for index in 0..manifest.count {
+        let proof = pair
+            .run(
+                Role::Source,
+                Request::ReadPiece {
+                    approval: offer.approval.clone(),
+                    index,
+                },
+            )
+            .proof
+            .unwrap();
+        let request = Request::AcceptPiece {
+            approval: to.approval.clone(),
+            proof,
+            index,
+        };
+        let envelope = json!({"cmd":"personal_transfer","args":{"request":request}}).to_string();
+        assert!(serde_json::to_string(&envelope).unwrap().len() < 1024 * 1024 - 64 * 1024);
+        pair.run(Role::Destination, request);
+    }
+    pair.stage();
+    pair.freeze();
+    let active = pair.activate();
+    assert_eq!(active.verified_files, 1);
+    assert!(local
+        .personal_get(&active.target_id.unwrap())
+        .unwrap()
+        .archived_at
+        .is_none());
 }
