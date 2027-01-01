@@ -8423,11 +8423,7 @@ impl Host {
             chosen.label.to_lowercase(),
             images::extension(&bytes)
         );
-        let path = export::write_new(&self.attachment_dir(&room)?, &file, &bytes)
-            .map_err(|e| format!("Could not save the picture: {e}"))?;
-        // The thread keeps its attachment for the bots to read; the Library a clone.
-        reply_images::import(&self.library_dir(), &path, &room, Some(chosen.label))?;
-        Ok(path.to_string_lossy().into_owned())
+        save_generated_picture(&self.attachment_dir(&room)?, &self.library_dir(), &room, &file, &bytes, chosen.label)
     }
 
     /// The Library: pictures models made, kept for the whole app rather than
@@ -8451,9 +8447,9 @@ impl Host {
     }
 
     /// Everything in the Library, newest first, with each file's full path.
-    pub fn library_list(&self) -> Vec<serde_json::Value> {
+    pub fn library_list(&self) -> Result<Vec<serde_json::Value>, String> {
         let dir = self.library_dir();
-        reply_images::list(&dir)
+        let items = reply_images::list(&dir)?
             .into_iter()
             .map(|item| {
                 let path = dir.join(&item.file);
@@ -8466,7 +8462,8 @@ impl Host {
                 }
                 value
             })
-            .collect()
+            .collect();
+        Ok(items)
     }
 
     /// Delete a picture from the Library; the tool's original is left alone.
@@ -10855,6 +10852,24 @@ const MAX_FOLDER: u64 = 100 * 1024 * 1024;
 /// Build output and caches that would only bloat a shared folder.
 const SKIPPED_DIRS: &[&str] = &[".git", "node_modules", "target", "dist", ".DS_Store"];
 
+/// Save a made picture with the thread's attachments, for the bots to read, and
+/// clone it into the Library. A Library failure still leaves the picture in chat.
+fn save_generated_picture(
+    attachments: &Path,
+    library: &Path,
+    room: &str,
+    file: &str,
+    bytes: &[u8],
+    by: &str,
+) -> Result<String, String> {
+    let path = export::write_new(attachments, file, bytes)
+        .map_err(|e| format!("Could not save the picture: {e}"))?;
+    if let Err(e) = reply_images::import(library, &path, room, Some(by)) {
+        eprintln!("[apex-deck] could not add a picture to the Library: {e}");
+    }
+    Ok(path.to_string_lossy().into_owned())
+}
+
 /// Copy a dropped or picked folder into the thread's attachments, skipping
 /// symlinks and build output. Returns the copy's path with a trailing slash,
 /// which is how the composer tells folders from files.
@@ -10999,6 +11014,21 @@ impl apex_adapters::LinkedThreadReader for HostLinkedThreadReader {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn generated_picture_is_returned_when_the_library_fails() {
+        let root = std::env::temp_dir().join(format!("apex-generated-picture-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let (attachments, library) = (root.join("attachments"), root.join("library"));
+        std::fs::create_dir_all(&attachments).unwrap();
+        std::fs::create_dir_all(&library).unwrap();
+        std::fs::write(library.join("index.json"), b"damaged").unwrap();
+        let bytes = b"\x89PNG\r\n\x1a\nexample";
+        let path = save_generated_picture(&attachments, &library, "pane-1", "grok-image.png", bytes, "Grok").unwrap();
+        assert_eq!(std::fs::read(path).unwrap(), bytes);
+        assert_eq!(std::fs::read(library.join("index.json")).unwrap(), b"damaged");
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
     struct RunnerApprovalBot {
         config: ParticipantConfig,
         calls: AtomicUsize,

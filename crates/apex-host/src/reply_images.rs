@@ -38,7 +38,7 @@ pub fn import(dir: &Path, source: &Path, room: &str, by: Option<&str>) -> Result
         return Ok(source.to_path_buf());
     }
     let _guard = INDEX.lock().unwrap_or_else(|e| e.into_inner());
-    let mut items = read_index(dir);
+    let mut items = read_index(dir)?;
     let seen = source.to_string_lossy();
     if let Some(item) = items.iter().find(|i| i.source == seen) {
         let saved = dir.join(&item.file);
@@ -62,54 +62,62 @@ pub fn import(dir: &Path, source: &Path, room: &str, by: Option<&str>) -> Result
 }
 
 /// Every picture in the library, newest first, each once.
-pub fn list(dir: &Path) -> Vec<Item> {
-    let mut items = read_index(dir);
+pub fn list(dir: &Path) -> Result<Vec<Item>, String> {
+    let mut items = read_index(dir)?;
     items.sort_by_key(|item| std::cmp::Reverse(item.created));
     let mut shown = std::collections::HashSet::new();
     items.retain(|i| dir.join(&i.file).exists() && shown.insert(i.file.clone()));
-    items
+    Ok(items)
 }
 
 /// Delete a picture from the library. The tool's original is left alone.
 pub fn remove(dir: &Path, file: &str) -> Result<(), String> {
-    if file.contains('/') || file.starts_with('.') {
-        return Err(format!("{file} is not in the library"));
-    }
+    check_name(file)?;
     let _guard = INDEX.lock().unwrap_or_else(|e| e.into_inner());
-    let mut items = read_index(dir);
-    items.retain(|i| i.file != file);
-    write_index(dir, &items)?;
-    match std::fs::remove_file(dir.join(file)) {
-        Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(format!("could not delete the picture: {e}")),
-        _ => Ok(()),
+    let mut items = read_index(dir)?;
+    if !items.iter().any(|i| i.file == file) {
+        return Ok(());
     }
+    // The file goes first, so one that can't be deleted stays listed for a retry.
+    match std::fs::remove_file(dir.join(file)) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(format!("could not delete the picture: {e}")),
+        _ => {}
+    }
+    items.retain(|i| i.file != file);
+    write_index(dir, &items)
 }
 
 /// Set an editable display name without changing the stored file or its source.
 pub fn rename(dir: &Path, file: &str, name: &str) -> Result<(), String> {
-    if file.contains('/') || file.starts_with('.') { return Err(format!("{file} is not in the library")); }
+    check_name(file)?;
     let name = name.trim();
     if name.is_empty() { return Err("Enter a name for this picture.".into()); }
     if name.chars().count() > 160 { return Err("Names must be 160 characters or fewer.".into()); }
     if name.chars().any(char::is_control) { return Err("Names cannot contain control characters.".into()); }
     let _guard = INDEX.lock().unwrap_or_else(|e| e.into_inner());
-    let mut items = read_index(dir);
+    let mut items = read_index(dir)?;
     let item = items.iter_mut().find(|item| item.file == file && dir.join(&item.file).is_file())
         .ok_or_else(|| "This picture is no longer in the Library.".to_string())?;
     item.name = Some(name.to_string());
     write_index(dir, &items)
 }
 
-fn read_index(dir: &Path) -> Vec<Item> {
-    std::fs::read(dir.join("index.json")).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default()
+/// One plain file name inside the library folder, never a path or the list itself.
+fn check_name(file: &str) -> Result<(), String> {
+    if file.is_empty() || file.starts_with('.') || file.contains(['/', '\\', ':']) || file.eq_ignore_ascii_case("index.json") {
+        return Err(format!("{file} is not in the library"));
+    }
+    Ok(())
+}
+
+/// A missing list is a new library; one that can't be read is an error, so it is never written over.
+fn read_index(dir: &Path) -> Result<Vec<Item>, String> {
+    Ok(crate::plain_file::read(&dir.join("index.json"))?.unwrap_or_default())
 }
 
 fn write_index(dir: &Path, items: &[Item]) -> Result<(), String> {
     std::fs::create_dir_all(dir).map_err(|e| format!("could not make the library folder: {e}"))?;
-    let temp = dir.join(".index.json.tmp");
-    let body = serde_json::to_vec_pretty(items).map_err(|e| e.to_string())?;
-    std::fs::write(&temp, body).and_then(|_| std::fs::rename(&temp, dir.join("index.json")))
-        .map_err(|e| format!("could not save the library: {e}"))
+    crate::plain_file::save(&dir.join("index.json"), &items)
 }
 
 fn now() -> u64 {
@@ -169,7 +177,7 @@ mod tests {
         assert_eq!(std::fs::read(&saved).unwrap(), bytes);
         std::fs::remove_file(&source).unwrap();
         assert_eq!(import(&dir, &source, "pane-1", Some("Null")).unwrap(), saved);
-        let items = list(&dir);
+        let items = list(&dir).unwrap();
         assert_eq!(items.len(), 1);
         assert_eq!((items[0].room.as_str(), items[0].by.as_deref(), items[0].kind.as_str()), ("pane-1", Some("Null"), "image"));
         std::fs::remove_dir_all(root).unwrap();
@@ -185,7 +193,7 @@ mod tests {
         let a = import(&dir, &root.join("a.jpg"), "pane-1", None).unwrap();
         let b = import(&dir, &root.join("b.jpg"), "pane-2", None).unwrap();
         assert_eq!(a, b);
-        assert_eq!(list(&dir).len(), 1);
+        assert_eq!(list(&dir).unwrap().len(), 1);
         assert_eq!(import(&dir, &a, "pane-3", None).unwrap(), a);
         std::fs::remove_dir_all(root).unwrap();
     }
@@ -201,7 +209,111 @@ mod tests {
         assert!(remove(&dir, "../pic.gif").is_err());
         remove(&dir, &file).unwrap();
         assert!(!saved.exists() && source.exists());
-        assert!(list(&dir).is_empty());
+        assert!(list(&dir).unwrap().is_empty());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    /// A library holding one picture, and that picture's file name.
+    fn one_picture(root: &Path) -> (PathBuf, String) {
+        let dir = root.join("library");
+        let source = root.join("pic.gif");
+        std::fs::write(&source, b"GIF89a....").unwrap();
+        let saved = import(&dir, &source, "pane-1", None).unwrap();
+        (dir, saved.file_name().unwrap().to_str().unwrap().to_string())
+    }
+
+    #[test]
+    fn delete_and_rename_refuse_anything_but_a_plain_file_name() {
+        let root = scratch("names");
+        let (dir, file) = one_picture(&root);
+        let outside = root.join("api-keys.json");
+        std::fs::write(&outside, b"secret").unwrap();
+        std::fs::create_dir_all(dir.join("sub")).unwrap();
+        let index = std::fs::read(dir.join("index.json")).unwrap();
+        let absolute = outside.to_string_lossy().into_owned();
+        let bad = [
+            "", ".", "..", ".hidden", "../api-keys.json", "..\\api-keys.json", "sub\\..\\..\\api-keys.json",
+            "sub/../../api-keys.json", "C:api-keys.json", "C:\\api-keys.json", "\\api-keys.json", "file:stream",
+            "index.json", "INDEX.Json", absolute.as_str(),
+        ];
+        for name in bad {
+            assert!(remove(&dir, name).is_err(), "delete {name:?}");
+            assert!(rename(&dir, name, "New").unwrap_err().ends_with("is not in the library"), "rename {name:?}");
+        }
+        assert_eq!(std::fs::read(&outside).unwrap(), b"secret");
+        assert_eq!(std::fs::read(dir.join("index.json")).unwrap(), index);
+        assert!(dir.join(&file).exists());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn delete_leaves_unlisted_files_alone() {
+        let root = scratch("unlisted");
+        let (dir, _) = one_picture(&root);
+        std::fs::write(dir.join("stray.txt"), b"keep").unwrap();
+        let index = std::fs::read(dir.join("index.json")).unwrap();
+        remove(&dir, "stray.txt").unwrap();
+        assert!(dir.join("stray.txt").exists());
+        assert_eq!(std::fs::read(dir.join("index.json")).unwrap(), index);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn a_damaged_list_stops_every_action_and_stays_unchanged() {
+        let root = scratch("damaged");
+        let (dir, file) = one_picture(&root);
+        let other = root.join("other.png");
+        std::fs::write(&other, b"\x89PNG\r\n\x1a\nother").unwrap();
+        std::fs::write(dir.join("index.json"), b"[{ damaged").unwrap();
+        assert!(import(&dir, &other, "pane-1", None).is_err());
+        assert!(remove(&dir, &file).is_err());
+        assert!(rename(&dir, &file, "New").is_err());
+        assert!(list(&dir).is_err());
+        assert_eq!(std::fs::read(dir.join("index.json")).unwrap(), b"[{ damaged");
+        assert!(dir.join(&file).exists());
+
+        // A list that exists but can't be read at all is not a missing one.
+        std::fs::remove_file(dir.join("index.json")).unwrap();
+        std::fs::create_dir(dir.join("index.json")).unwrap();
+        assert!(import(&dir, &other, "pane-1", None).is_err());
+        assert!(remove(&dir, &file).is_err());
+        assert!(rename(&dir, &file, "New").is_err());
+        assert!(list(&dir).is_err());
+        assert!(dir.join(&file).exists());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn a_failed_save_keeps_the_old_list_and_delete_can_be_finished() {
+        let root = scratch("failed-save");
+        let (dir, file) = one_picture(&root);
+        let index = std::fs::read(dir.join("index.json")).unwrap();
+        // A folder where the temporary file goes makes the save fail.
+        let blocker = dir.join(format!("index.json.tmp-{}", std::process::id()));
+        std::fs::create_dir(&blocker).unwrap();
+        assert!(rename(&dir, &file, "New").is_err());
+        assert!(remove(&dir, &file).is_err());
+        assert_eq!(std::fs::read(dir.join("index.json")).unwrap(), index);
+        assert!(list(&dir).unwrap().is_empty(), "a deleted file is not shown");
+        std::fs::remove_dir(&blocker).unwrap();
+        remove(&dir, &file).unwrap();
+        assert_eq!(read_index(&dir).unwrap(), vec![]);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_locked_file_stays_listed_and_can_be_deleted_later() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let root = scratch("locked");
+        let (dir, file) = one_picture(&root);
+        let lock = std::fs::OpenOptions::new().read(true).share_mode(0).open(dir.join(&file)).unwrap();
+        assert!(remove(&dir, &file).is_err());
+        assert_eq!(read_index(&dir).unwrap().len(), 1);
+        drop(lock);
+        assert_eq!(list(&dir).unwrap().len(), 1);
+        remove(&dir, &file).unwrap();
+        assert!(!dir.join(&file).exists() && list(&dir).unwrap().is_empty());
         std::fs::remove_dir_all(root).unwrap();
     }
 
@@ -214,7 +326,7 @@ mod tests {
         let saved = import(&dir, &source, "pane-1", Some("Luna")).unwrap();
         let file = saved.file_name().unwrap().to_string_lossy().to_string();
         rename(&dir, &file, "A better name").unwrap();
-        let item = list(&dir).remove(0);
+        let item = list(&dir).unwrap().remove(0);
         assert_eq!(item.name.as_deref(), Some("A better name"));
         assert_eq!(item.file, file);
         assert_eq!(item.source, source.to_string_lossy());
@@ -241,7 +353,7 @@ mod tests {
         }
         std::fs::write(root.join("photo.heic"), b"\x00\x00\x00\x18ftypheicexample").unwrap();
         assert!(import(&dir, &root.join("photo.heic"), "pane-1", None).is_err(), "a HEIC photo is not a video");
-        let items = list(&dir);
+        let items = list(&dir).unwrap();
         assert_eq!(items.len(), 3);
         assert!(items.iter().all(|i| i.kind == "video"));
         std::fs::remove_dir_all(root).unwrap();
@@ -267,7 +379,7 @@ mod tests {
             assert_eq!(saved.extension().unwrap(), ext, "{name}");
             assert_eq!(std::fs::read(&saved).unwrap(), bytes);
         }
-        let items = list(&dir);
+        let items = list(&dir).unwrap();
         assert_eq!(items.len(), 7);
         assert!(items.iter().all(|i| i.kind == "audio"));
         std::fs::remove_dir_all(root).unwrap();
