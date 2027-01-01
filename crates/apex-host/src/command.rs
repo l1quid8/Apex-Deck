@@ -1636,6 +1636,8 @@ pub enum Command {
     RoomRunnersList {},
     /// Every thread's active `task run` background commands, keyed by room id.
     RoomBackgroundCommandsList {},
+    /// Every thread's pending approvals (IDs only), keyed by room id.
+    RoomApprovalsList {},
     QuitHeard {
         request: u64,
     },
@@ -1898,6 +1900,7 @@ impl Command {
             | RoomRunnerState { .. }
             | RoomRunnersList {}
             | RoomBackgroundCommandsList {}
+            | RoomApprovalsList {}
             | RoomDismissAgentCopy { .. }
             | UsageSnapshot { .. }
             | UsagePlanReset { .. }
@@ -3959,6 +3962,7 @@ impl Host {
             RoomRunnerState { id } => reply(self.room_runner_state(id)?),
             RoomRunnersList {} => reply(self.room_runners_list()?),
             RoomBackgroundCommandsList {} => reply(self.room_background_commands_list()),
+            RoomApprovalsList {} => reply(self.room_approvals_list()),
             QuitHeard { request } => {
                 self.quit_heard(request);
                 reply(())

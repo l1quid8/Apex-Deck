@@ -224,6 +224,7 @@ pub(crate) mod participant_holds;
 
 mod command_wake_runtime;
 mod merged_task_folders_runtime;
+mod pending_approvals;
 mod pr_watch_runtime;
 mod thread_pulls_runtime;
 
@@ -289,6 +290,10 @@ pub struct Host {
     pub(crate) tool_inventory: crate::tool_inventory::ToolInventoryStore,
     ptys: PtyManager,
     pub(crate) rooms: Mutex<HashMap<String, RoomHandle>>,
+    /// Each thread's event counter, kept in memory across a close. Opened
+    /// again, it must not count from zero: a client would take its new events
+    /// for ones it already has.
+    room_recovery: Mutex<HashMap<String, Arc<Mutex<u64>>>>,
     /// Turn chains running now, counted until they have saved.
     chains: AtomicUsize,
     /// Set by a shell whose command line isn't a list of folders (the daemon).
@@ -647,6 +652,7 @@ impl Host {
             tool_inventory,
             ptys: PtyManager::default(),
             rooms: Mutex::default(),
+            room_recovery: Mutex::default(),
             chains: AtomicUsize::new(0),
             startup: Mutex::new(None),
             assistant_tasks,
@@ -3025,11 +3031,12 @@ impl Host {
             }
         }
         self.tool_inventory.clear_room(&id);
+        let recovery = Arc::clone(self.room_recovery.lock().unwrap().entry(id.clone()).or_default());
         self.rooms.lock().unwrap().insert(
             id.clone(),
             RoomHandle {
                 checkout_action: Arc::default(),
-                recovery: Arc::default(),
+                recovery,
                 live: Arc::default(),
                 observation_revision: Arc::default(),
                 room: runtime.room(),
