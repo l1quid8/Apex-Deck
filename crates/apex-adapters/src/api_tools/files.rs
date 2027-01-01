@@ -241,14 +241,66 @@ pub(crate) fn replace(text: &str, old: &str, new: &str, all: bool) -> Result<(St
     if old == new {
         return Err("old_string and new_string are the same, so there is nothing to change.".into());
     }
-    let count = text.matches(old).count();
+    if text.contains("\r\n") {
+        return replace_crlf(text, old, new, all);
+    }
+    let count = matched(text.matches(old).count(), all)?;
+    Ok((if all { text.replace(old, new) } else { text.replacen(old, new, 1) }, count))
+}
+
+/// `count` matches, if that many can be replaced.
+fn matched(count: usize, all: bool) -> Result<usize, String> {
     match count {
         0 => Err("old_string wasn't found. Read the file again and copy the exact text, including spaces and line breaks.".into()),
         n if n > 1 && !all => Err(format!(
             "old_string appears {n} times. Add more of the surrounding lines so it matches once, or set replace_all to change every one."
         )),
-        n => Ok((if all { text.replace(old, new) } else { text.replacen(old, new, 1) }, n)),
+        n => Ok(n),
     }
+}
+
+/// `replace` for a file with at least one CRLF, where LF and CRLF match each
+/// other and new lines follow the file. Matching is done on a copy with every
+/// ending as LF; the result is cut from the original, so bytes outside a match
+/// stay as they were. The endings are walked once, however many matches.
+fn replace_crlf(text: &str, old: &str, new: &str, all: bool) -> Result<(String, usize), String> {
+    let old = old.replace("\r\n", "\n");
+    let new = new.replace("\r\n", "\n");
+    if old == new {
+        return Err("old_string and new_string differ only in line endings, which edit_file takes from the file, so there is nothing to change.".into());
+    }
+    let plain = text.replace("\r\n", "\n");
+    let count = matched(plain.matches(&old).count(), all)?;
+    // Where in `plain` each LF that was a CRLF sits, in order.
+    let windows: Vec<usize> = text.match_indices("\r\n").enumerate().map(|(removed, (at, _))| at - removed).collect();
+    // A position in `plain` as one in `text`. At a CRLF's LF this is its CR,
+    // so a match never splits the pair.
+    let original = |at: usize| at + windows.partition_point(|&lf| lf < at);
+    let with_crlf = new.replace('\n', "\r\n");
+    let adds_lines = new.contains('\n');
+    let mut endings = plain.match_indices('\n').map(|(at, _)| at).peekable();
+    let mut previous = None;
+    let mut out = String::with_capacity(text.len());
+    let mut copied = 0;
+    for (start, found) in plain.match_indices(&old) {
+        out.push_str(&text[copied..original(start)]);
+        copied = original(start + found.len());
+        let mut replacement = &new;
+        if adds_lines {
+            while let Some(at) = endings.next_if(|&at| at < start) {
+                previous = Some(at);
+            }
+            // The first ending inside the match, or else the one closing its
+            // line; on an unterminated last line, the one before.
+            let ending = endings.peek().copied().or(previous);
+            if ending.is_some_and(|at| windows.binary_search(&at).is_ok()) {
+                replacement = &with_crlf;
+            }
+        }
+        out.push_str(replacement);
+    }
+    out.push_str(&text[copied..]);
+    Ok((out, count))
 }
 
 /// A short diff: the lines between the unchanged start and end, as `-` and
@@ -621,6 +673,69 @@ mod tests {
         assert_eq!(replace("a b a", "a", "c", true).unwrap(), ("c b c".into(), 2));
         assert!(replace("abc", "x", "y", false).unwrap_err().contains("wasn't found"));
         assert!(replace("abc", "", "y", false).is_err());
+    }
+
+    fn edited(text: &str, old: &str, new: &str, all: bool) -> String {
+        replace(text, old, new, all).unwrap().0
+    }
+
+    #[test]
+    fn replace_edits_several_lines_in_a_windows_file() {
+        let text = "one\r\ntwo\r\nthree\r\n";
+        assert_eq!(edited(text, "one\ntwo", "1\n2", false), "1\r\n2\r\nthree\r\n");
+        assert_eq!(edited(text, "one\r\ntwo", "1\r\n2", false), "1\r\n2\r\nthree\r\n");
+        assert_eq!(edited(text, "two", "2\nmore", false), "one\r\n2\r\nmore\r\nthree\r\n");
+        assert_eq!(edited(text, "\nthree", "", false), "one\r\ntwo\r\n");
+        assert_eq!(edited(text, "two\n", "", false), "one\r\nthree\r\n");
+        assert!(replace(text, "four\nfive", "x", false).unwrap_err().contains("wasn't found"));
+    }
+
+    #[test]
+    fn replace_counts_matches_whatever_their_endings() {
+        let text = "a\r\nb\r\n-\na\nb\n";
+        assert!(replace(text, "a\nb", "c\nd", false).unwrap_err().contains("2 times"));
+        assert!(replace(text, "a\r\nb", "c", false).unwrap_err().contains("2 times"));
+        assert_eq!(replace(text, "a\nb", "c\nd", true).unwrap(), ("c\r\nd\r\n-\nc\nd\n".into(), 2));
+    }
+
+    #[test]
+    fn replace_keeps_the_rest_of_a_mixed_file() {
+        let text = "a\nb\r\nc\nd\r\n";
+        // A match across both styles takes its first ending.
+        assert_eq!(edited(text, "a\nb\nc", "x\ny\nz", false), "x\ny\nz\nd\r\n");
+        assert_eq!(edited(text, "b\nc", "x\ny", false), "a\nx\r\ny\nd\r\n");
+        // With none inside, the line's own ending.
+        assert_eq!(edited(text, "a", "x\ny", false), "x\ny\nb\r\nc\nd\r\n");
+        assert_eq!(edited(text, "d", "x\ny", false), "a\nb\r\nc\nx\r\ny\r\n");
+    }
+
+    #[test]
+    fn replace_handles_the_last_line_stray_returns_and_accents() {
+        assert_eq!(edited("a\r\nb", "b", "c\nd", false), "a\r\nc\r\nd");
+        assert_eq!(edited("a\r\nb\nc", "c", "d\ne", false), "a\r\nb\nd\ne");
+        assert_eq!(edited("a\rb\r\r\nc\r", "a\rb\r\r\nc", "d\ne", false), "d\r\ne\r");
+        assert_eq!(edited("é\r\nnaïve 🦀\r\nfin\r\n", "é\nnaïve 🦀", "à\nœuf", false), "à\r\nœuf\r\nfin\r\n");
+        // Half of a Windows ending is never matched.
+        assert!(replace("a\r\nb", "a\r", "x", false).unwrap_err().contains("wasn't found"));
+    }
+
+    #[test]
+    fn replace_refuses_a_change_of_line_endings_alone() {
+        for (old, new) in [("a\nb", "a\r\nb"), ("a\r\nb", "a\nb")] {
+            assert!(replace("a\r\nb\r\n", old, new, false).unwrap_err().contains("only in line endings"));
+        }
+        // A file without Windows endings is edited byte for byte, as before.
+        assert_eq!(edited("a\nb\n", "a\nb", "a\r\nb", false), "a\r\nb\n");
+    }
+
+    /// Looking for each match's ending from scratch would take minutes here.
+    #[test]
+    fn replace_all_stays_quick_on_a_very_long_line() {
+        let matches = 500_000;
+        let text = format!("x\r\n{}", "a,".repeat(matches));
+        let (after, count) = replace(&text, ",", ",\n", true).unwrap();
+        assert_eq!(count, matches);
+        assert_eq!(after, format!("x\r\n{}", "a,\r\n".repeat(matches)));
     }
 
     #[test]
