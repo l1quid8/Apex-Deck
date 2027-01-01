@@ -216,6 +216,7 @@ test('phone Machine page, Unified Computer Use, and App permissions work end-to-
     const assert = require('node:assert/strict');
     const fs = require('node:fs');
     const path = require('node:path');
+    const codeModeFiles = ${JSON.stringify([macData, linuxData].map((dir) => path.join(dir, 'saved-chats-v1', 'settings.json')))};
     const macSettingsFile = ${JSON.stringify(path.join(macData, 'computer-enabled.json.protected-fixture'))};
 
     app.whenReady().then(async () => {
@@ -249,24 +250,34 @@ test('phone Machine page, Unified Computer Use, and App permissions work end-to-
         await win.loadURL(${JSON.stringify(url)});
         await wait(() => window.ready && document.querySelector('button[aria-label="Settings"]'), 'app ready');
 
-        // Settings has NO General row; Code Mode lives on each machine's page.
+        // Settings has NO General row, and one Code Mode switch for every machine.
         await run(() => document.querySelector('button[aria-label="Settings"]').click());
         await wait(() => document.querySelector('h2')?.textContent === 'Settings', 'Settings screen');
         const settingsButtons = await run(() => [...document.querySelectorAll('.ph-list button')].map((b) => b.textContent));
         assert.equal(settingsButtons.some((t) => /^General/.test(t)), false, 'General row is removed from Settings');
         assert.ok(settingsButtons.some((t) => t.includes('Machines')), 'Machines row is present');
+        await wait(() => document.querySelectorAll('[aria-label="Apex Code Mode"]').length === 1 && !document.querySelector('[aria-label="Apex Code Mode"]').disabled, 'one Code Mode switch');
 
         // Open Machines and wait until both throwaway daemons connect.
         await clickButton('Machines');
         await wait(() => document.querySelector('h2')?.textContent === 'Machines' && document.body.innerText.includes('MacBook Pro') && document.body.innerText.includes('Linux Box'), 'Machines list');
         await wait(() => [...document.querySelectorAll('.ph-dot.on')].length === 2, 'both daemons connected');
 
-        // Linux host (available: false): Code Mode, Edit connection, Unpair present; NO UCU row.
+        // One change reaches both machines: with one left behind, it would have a tag.
+        await clickButton('Settings');
+        await wait(() => document.querySelector('h2')?.textContent === 'Settings', 'Settings again');
+        const flipped = await run(() => { const box = document.querySelector('[aria-label="Apex Code Mode"]'); window.wasOn = box.checked; box.click(); return window.wasOn ? 'off' : 'auto'; });
+        await wait(() => { const box = document.querySelector('[aria-label="Apex Code Mode"]'); return box.checked !== window.wasOn && !box.disabled && !document.querySelector('.shared-tag'); }, 'Code Mode changed on both machines');
+        for (const file of codeModeFiles) assert.equal(JSON.parse(fs.readFileSync(file, 'utf8')).apexCodeMode, flipped, file);
+        await clickButton('Machines');
+        await wait(() => document.querySelector('h2')?.textContent === 'Machines', 'Machines again');
+
+        // Linux host (available: false): Edit connection, Unpair present; NO UCU row, and no Code Mode of its own.
         await clickButton('Linux Box');
-        await wait(() => document.querySelector('h2')?.textContent.includes('Linux Box') && document.querySelector('select[aria-label="Apex Code Mode"]'), 'Linux machine page');
+        await wait(() => document.querySelector('h2')?.textContent.includes('Linux Box') && document.body.innerText.includes('Edit connection'), 'Linux machine page');
         await wait(() => !document.body.innerText.includes('Checking…'), 'Linux status settled');
         assert.equal(await run(() => document.body.innerText.includes('Unified Computer Use')), false, 'Linux host hides UCU row');
-        assert.ok(await run(() => document.body.innerText.includes('Apex Code Mode')), 'Code Mode on machine page');
+        assert.equal(await run(() => document.body.innerText.includes('Apex Code Mode')), false, 'Code Mode is not repeated on the machine page');
         assert.ok(await run(() => document.body.innerText.includes('Edit connection')), 'Edit connection on machine page');
         assert.ok(await run(() => document.body.innerText.includes('Unpair…')), 'Unpair on machine page');
 
@@ -275,7 +286,7 @@ test('phone Machine page, Unified Computer Use, and App permissions work end-to-
         await wait(() => document.querySelector('h2')?.textContent === 'Machines', 'back on Machines');
         await clickButton('MacBook Pro');
         await wait(() => document.querySelector('h2')?.textContent.includes('MacBook Pro') && document.body.innerText.includes('Unified Computer Use') && !document.body.innerText.includes('Checking…'), 'MacBook Pro machine page');
-        assert.ok(await run(() => document.body.innerText.includes('Apex Code Mode')), 'Code Mode on Mac page');
+        assert.equal(await run(() => document.body.innerText.includes('Apex Code Mode')), false, 'Code Mode is not repeated on the Mac page');
         assert.ok(await run(() => document.body.innerText.includes('Edit connection')));
         assert.ok(await run(() => document.body.innerText.includes('Unpair…')));
 
