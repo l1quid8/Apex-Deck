@@ -12,10 +12,10 @@ const TOKEN: &str = "APEX_CODE_MODE_TOKEN";
 const MAX: u64 = 131_072;
 pub(crate) const SERVER: &str = "apex-code-mode";
 pub(crate) const HINT: &str = concat!(
-    "\nUse ordinary tools for single lookups. For multi-file JSON summaries, prefer one deck_code_mode ",
-    "aggregate over listings or raw files. It discovers files via glob or manifest. ",
-    "Sample first only to resolve unclear scope, format or keys. ",
-    "Deck checks each call. Never retry a declined operation.\n",
+    "\nUse ordinary tools for a single lookup. For multi-file JSON counts or totals, prefer deck_code_mode ",
+    "with aggregate as the first call when scope, format and fields are known. ",
+    "It discovers and reads files itself. Use glob for a tree or manifest for an index. ",
+    "Each child follows Deck permissions. Never retry a declined operation.\n",
 );
 
 pub(crate) const SKILLS_HINT: &str = "\nDeck keeps skills: short guides for particular kinds of work, some written by the person. When a task clearly calls for one that isn't already attached, find it with the apex-code-mode MCP server's search_skills tool and read it with load_skill, giving your reason. Load at most a few, and none for simple questions.\n";

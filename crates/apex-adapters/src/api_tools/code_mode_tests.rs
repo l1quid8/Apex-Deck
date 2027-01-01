@@ -1407,6 +1407,14 @@ async fn code_mode_aggregate_rejects_ambiguous_inputs_before_any_child_runs() {
         let (reply, ok) = turn.run_checked(&call("deck_code_mode", value)).await;
         assert!(!ok && reply.text.contains("No children executed"), "{}", reply.text);
     }
+    // Five conditions fit a normal sum. Do not tell the caller to remove
+    // one when the query actually lacks a grouping key.
+    let mut ungrouped = spec.clone();
+    ungrouped["where"] = json!({"a":1,"b":2,"c":3,"d":4,"e":5});
+    ungrouped["having"] = json!({"gt":1});
+    let (reply, ok) = turn.run_checked(&call("deck_code_mode", json!({"aggregate":ungrouped}))).await;
+    assert!(!ok && reply.text.contains("No children executed"), "{}", reply.text);
+    assert!(reply.text.contains("requires groupBy"), "{}", reply.text);
     // Explain the limit in terms of the submitted query, including filters
     // consumed by revision selection and group thresholds.
     for (mut query, field, limit) in [

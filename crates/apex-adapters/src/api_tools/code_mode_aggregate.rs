@@ -111,7 +111,11 @@ fn expand(spec: &Value) -> Result<Value, String> {
     stages.push(json!([{"id":"data","tool":"read_file","forEach":files,"args":{"path":path}}]));
 
     // Reserve stats or groupBy. A having query needs groupBy, comparison and stats.
-    let trailing_filters = if spec.get("having").is_some() { 3 } else { 1 };
+    let trailing_filters = match (spec.get("having"), spec.get("groupBy")) {
+        (Some(_), None) => return Err("having applies to group sums and requires groupBy".into()),
+        (Some(_), Some(_)) => 3,
+        (None, _) => 1,
+    };
     let mut pipe = rows(spec, "aggregate", trailing_filters)?;
     let mut stats = json!({"op":"stats"});
     if let Some(group) = spec.get("groupBy") {
@@ -135,9 +139,6 @@ fn expand(spec: &Value) -> Result<Value, String> {
             pipe.push(stats);
         }
     } else {
-        if spec.get("having").is_some() {
-            return Err("having applies to group sums and requires groupBy".into());
-        }
         if spec.get("sum").is_some() {
             stats["field"] = json!(name(spec, "sum")?);
         }
