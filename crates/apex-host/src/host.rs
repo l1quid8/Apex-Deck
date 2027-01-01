@@ -359,6 +359,7 @@ pub struct Host {
     pub(crate) finance: Arc<crate::finance::Finance>,
     pub(crate) auto_resets: crate::auto_resets::AutoResets,
     pub(crate) providers: crate::provider_connections::ProviderConnections,
+    pub(crate) logins: crate::provider_logins::ProviderLogins,
     /// When the worker loop next looks for Sendblue texts.
     pub(crate) sendblue: crate::personal_sendblue::Schedule,
     /// One lock per assistant around its Sendblue polling state, so a poll, a
@@ -691,6 +692,7 @@ impl Host {
             finance,
             auto_resets,
             providers,
+            logins: Default::default(),
             sendblue: Default::default(),
             sendblue_locks: Mutex::default(),
             sendblue_stream: Default::default(),
@@ -9896,6 +9898,7 @@ impl Host {
         if let Some(clock) = self.monitor_clock.lock().unwrap().take() {
             clock.abort();
         }
+        self.logins.cancel_all();
         self.ptys.kill_all();
     }
 
@@ -9927,7 +9930,7 @@ impl Host {
                 tokio::time::sleep(std::time::Duration::from_millis(20)).await;
             }
         };
-        tokio::join!(chains, self.phone.close(limit));
+        tokio::join!(chains, self.phone.close(limit), self.logins.end_all());
         eprintln!(
             "DIAGNOSTIC winding down: closing the assistant browser chains={}",
             self.chains.load(Ordering::SeqCst)

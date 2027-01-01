@@ -39,13 +39,20 @@ export type PtySnapshot = { id: string; output: string; cursor: number; state: "
 export type KeyState = "saved" | "environment" | "missing";
 /** One API provider set up on a machine. Says whether it has a key, never what it is. `key` is null when none is needed (no `keyName`) or it isn't told. */
 export type ProviderConnection = Omit<import("./generated/protocol").ProviderConnection, "key" | "keyName"> & { key: KeyState | null; keyName: string | null };
+export type { ProviderLogin, ProviderLoginProgress } from "./generated/protocol";
+type ProviderLogin = import("./generated/protocol").ProviderLogin;
+type ProviderLoginProgress = import("./generated/protocol").ProviderLoginProgress;
 const demoKeys = new Set<string>();
 
 /** Providers for the preview, kept only while the page is open. */
-function demoProviders(): Pick<Backend, "providerList" | "providerSave" | "providerRemove" | "providerKeySet" | "providerKeyRemove" | "providerModels" | "onProvidersChanged"> {
+function demoProviders(): Pick<Backend, "providerList" | "providerSave" | "providerRemove" | "providerKeySet" | "providerKeyRemove" | "providerModels" | "onProvidersChanged" | "providerLoginList" | "providerLoginStart" | "providerLoginStatus" | "providerLoginSubmit" | "providerLoginCancel"> {
   let list: ProviderConnection[] = [];
   let next = 1;
   const heard = new Set<() => void>();
+  // A pretend sign-in: Codex shows a code, Claude Code takes one.
+  const signedIn = new Set<string>();
+  let login: ProviderLoginProgress | null = null;
+  const during = (id: string) => { if (!login || login.id !== id) throw new Error("That sign-in is over. Start it again."); return login; };
   const change = (id: string, patch: Partial<ProviderConnection>) => {
     list = list.map((item) => (item.id === id ? { ...item, ...patch } : item));
     heard.forEach((cb) => cb());
@@ -63,6 +70,11 @@ function demoProviders(): Pick<Backend, "providerList" | "providerSave" | "provi
     providerKeySet: async (id) => change(id, { key: "saved" }),
     providerKeyRemove: async (id) => change(id, { key: "missing" }),
     providerModels: async () => [{ id: "demo-model" }, { id: "demo-model-mini" }],
+    providerLoginList: async () => (["claude_code", "codex"] as const).map((tool) => ({ tool, store: "person" as const, kind: tool === "codex" ? "device_code" as const : "paste_code" as const, state: signedIn.has(tool) ? "signed_in" as const : "signed_out" as const })),
+    providerLoginStart: async (tool, store) => login = { id: `demo-login-${next++}`, tool, store, kind: tool === "codex" ? "device_code" : "paste_code", stage: "waiting", url: "https://example.com/sign-in", code: tool === "codex" ? "DEMO-CODE" : null },
+    providerLoginStatus: async (id) => during(id),
+    providerLoginSubmit: async (id) => { login = { ...during(id), stage: "done", url: null }; signedIn.add(login.tool); return login; },
+    providerLoginCancel: async () => { login = null; },
     onProvidersChanged: async (cb) => { heard.add(cb); return () => { heard.delete(cb); }; },
   };
 }
@@ -136,6 +148,14 @@ export interface Backend extends ArtifactUpdateStore {
   providerKeyRemove?(id: string): Promise<ProviderConnection>;
   /** The models a provider offers, which also shows that its key works. */
   providerModels?(id: string): Promise<ApiModel[]>;
+  /** The coding tools on the machine, with whether each is signed in to a subscription. */
+  providerLoginList?(): Promise<ProviderLogin[]>;
+  /** Start signing a tool in. Answers with the page to open. */
+  providerLoginStart?(tool: AgentTool, store: ProviderLogin["store"]): Promise<ProviderLoginProgress>;
+  providerLoginStatus?(id: string): Promise<ProviderLoginProgress>;
+  /** Hand over the code the page showed. */
+  providerLoginSubmit?(id: string, code: string): Promise<ProviderLoginProgress>;
+  providerLoginCancel?(id: string): Promise<void>;
   onProvidersChanged?(cb: () => void): Promise<Unlisten>;
   /** Look at a web address before the Preview pane loads it: does anything answer, and may it be framed. */
   previewProbe(address: string): Promise<PreviewProbe>;

@@ -16,8 +16,10 @@ import { ProviderDialog } from "./ProviderDialog";
 import { ProviderLogo } from "./providerLogos";
 import { agentsLine, providerLogoFor } from "./providerList.ts";
 import { useProviders } from "./useProviders";
+import { SignInDialog } from "./SignInDialog";
+import { loginSummary, useProviderLogins, type LoginTool } from "./useProviderLogins.ts";
 import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
-import type { Backend, HostEntry, ProviderConnection, KeyState } from "./backend";
+import type { Backend, HostEntry, ProviderConnection, ProviderLogin, KeyState } from "./backend";
 import { forgetModels, rememberedModels } from "./modelMemory";
 import { isWindows, showInFileManagerLabel } from "./paths";
 import { LOCAL_HOST_NAME, LOCAL_HOST_REFERENCE } from "./hostFacts.ts";
@@ -679,9 +681,20 @@ function ProvidersSection({ settings, onChange, agents, profiles, backend, highl
   const setDisabled=(next:string[])=>onChange({ ...settings, disabledProviders: next });
   const providers=useProviders(backend);
   const [editing,setEditing]=useState<ProviderConnection | "new" | null>(null);
-  const shown=(key:string,label:string,note?:string,logo=key)=><div key={key} className="settings-row">
+  const logins=useProviderLogins(backend);
+  const [signingIn,setSigningIn]=useState<{ on: Backend; tool: LoginTool; stores: ProviderLogin["store"][] } | null>(null);
+  const signIn=(tool:LoginTool)=>{
+    const login=loginSummary(logins.list, tool);
+    if(!login) return null;
+    // Signing in again switches the account, so it stays quiet beside one that works.
+    return <>
+      {login.state==="signed_in" && <span className="key-state found"><span className="dot" aria-hidden="true"/>Signed in</span>}
+      <button type="button" className={login.state==="signed_in" ? "ghost sm" : "sm"} onClick={()=>setSigningIn({ on: backend, tool, stores: login.missing.length ? login.missing : login.stores })}>{login.state==="signed_in" ? "Switch account" : "Sign in"}</button>
+    </>;
+  };
+  const shown=(key:string,label:string,note?:string,logo=key,extra?:React.ReactNode)=><div key={key} className="settings-row">
     <div className="provider-row-name"><ProviderLogo preset={logo} label="" /><div className="settings-label"><strong>{label}</strong>{note && <small>{note}</small>}</div></div>
-    <SettingsSwitch label={label} on={providerEnabled(key, disabled)} onChange={on=>setDisabled(on ? disabled.filter(id=>id!==key) : [...disabled, key])} />
+    <span className="provider-row-state">{extra}<SettingsSwitch label={label} on={providerEnabled(key, disabled)} onChange={on=>setDisabled(on ? disabled.filter(id=>id!==key) : [...disabled, key])} /></span>
   </div>;
   // A provider's own key is changed on its row, so only the others are listed by name.
   const own=new Set((providers.list ?? []).flatMap(item=>item.keyName ? [item.keyName] : []));
@@ -697,7 +710,7 @@ function ProvidersSection({ settings, onChange, agents, profiles, backend, highl
   return <>
     <div className="settings-subhead"><h3>Subscriptions</h3></div>
     <div className={`settings-card ${highlightId==='provider-list' ? 'search-highlight' : ''}`} id="provider-list">
-      {agents.map(agent=>shown(agent.key, agent.label, agent.found ? undefined : "Not installed", agent.key==="claude" ? "claude_code" : agent.key))}
+      {agents.map(agent=>shown(agent.key, agent.label, agent.found ? undefined : "Not installed", agent.key==="claude" ? "claude_code" : agent.key, signIn((agent.key==="claude" ? "claude_code" : agent.key) as LoginTool)))}
     </div>
     {providers.supported && <>
       <div className="settings-subhead settings-subhead-row"><h3>API providers</h3><button type="button" className="sm" disabled={!providers.list} onClick={()=>setEditing("new")}>+ Add provider</button></div>
@@ -726,6 +739,7 @@ function ProvidersSection({ settings, onChange, agents, profiles, backend, highl
     <div className="settings-card" id="provider-others">
       {(providers.supported ? EXTRAS.filter(extra=>!API_EXTRAS.includes(extra.key)) : EXTRAS).map(extra=>shown(extra.key, extra.label))}
     </div>
+    {signingIn && <SignInDialog backend={signingIn.on} tool={signingIn.tool} stores={signingIn.stores} onDone={logins.reload} onClose={()=>setSigningIn(null)} />}
     {editing && <ProviderDialog backend={backend} provider={editing==="new" ? undefined : editing} onClose={()=>{ setEditing(null); providers.reload(); refresh(); }} />}
   </>;
 }

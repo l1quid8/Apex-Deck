@@ -6,7 +6,7 @@
 export const PROTOCOL = 1 as const;
 
 /** What a daemon may list in its welcome; clients gate features on these. */
-export const CAPABILITIES = ["monitor", "monitor_profile_update", "monitor_watch_v1", "assistant_delegation", "plan_run_v1", "assistant_isolation", "assistant_workspace_v3", "assistant_workspace_v4", "assistant_task_lifecycle_v1", "assistant_task_purge_v1", "assistant_archive_v1", "assistant_task_revise_startup_v1", "assistant_voice_v1", "assistant_live_context_v1", "design_context_v1", "design_files_v1", "assistant_permissions_v1", "alfred_home_v1", "alfred_delivery_v1", "alfred_reply_stop_v1", "alfred_worker_health_v1", "assistant_approval_grants_v1", "room_trash_v1", "sub_threads_v1", "sub_threads_anchor_v1", "project_lifecycle_v1", "assistant_provider_conversations_v1", "assistant_all_providers_v1", "assistant_project_folder_grant_v1", "assistant_avatar_generation_v1", "assistant_project_memory_v1", "assistant_legacy_import_v1", "personal_assistant", "assistant_conversation_handoff_v1", "voice_turn_correlation_v1", "model_metrics_v1", "chat_rooms", "work_profile_ids_v1", "chat_delivery_v1", "participant_holds_v1", "room_runner_v1", "attachment_chunks_v1", "search_v1", "reply_suggestions_v1", "telemetry_layer_v1", "git_settings_v1", "auto_compact_v1", "assistant_ship_v1", "tool_inventory_v1", "usage_v1", "auto_resets_v1", "finance_v1", "skills_v1", "alfred_machine_v2", "alfred_selection_v1", "alfred_task_controls_v1", "alfred_chat_work_v1", "alfred_remote_projects_v1", "alfred_worker_threads_v1", "push_gateway_v1", "provider_connections_v1", "room_approvals_v1", "voice_server_v1", "maintenance_v1", "phone_thread_git_v1", "alfred_owner_transfer_v1", "alfred_return_preview_v1", "alfred_agent_location_v1", "alfred_return_receipt_v1", "alfred_paired_setup_v1", "deck_viewer_v1"] as const;
+export const CAPABILITIES = ["monitor", "monitor_profile_update", "monitor_watch_v1", "assistant_delegation", "plan_run_v1", "assistant_isolation", "assistant_workspace_v3", "assistant_workspace_v4", "assistant_task_lifecycle_v1", "assistant_task_purge_v1", "assistant_archive_v1", "assistant_task_revise_startup_v1", "assistant_voice_v1", "assistant_live_context_v1", "design_context_v1", "design_files_v1", "assistant_permissions_v1", "alfred_home_v1", "alfred_delivery_v1", "alfred_reply_stop_v1", "alfred_worker_health_v1", "assistant_approval_grants_v1", "room_trash_v1", "sub_threads_v1", "sub_threads_anchor_v1", "project_lifecycle_v1", "assistant_provider_conversations_v1", "assistant_all_providers_v1", "assistant_project_folder_grant_v1", "assistant_avatar_generation_v1", "assistant_project_memory_v1", "assistant_legacy_import_v1", "personal_assistant", "assistant_conversation_handoff_v1", "voice_turn_correlation_v1", "model_metrics_v1", "chat_rooms", "work_profile_ids_v1", "chat_delivery_v1", "participant_holds_v1", "room_runner_v1", "attachment_chunks_v1", "search_v1", "reply_suggestions_v1", "telemetry_layer_v1", "git_settings_v1", "auto_compact_v1", "assistant_ship_v1", "tool_inventory_v1", "usage_v1", "auto_resets_v1", "finance_v1", "skills_v1", "alfred_machine_v2", "alfred_selection_v1", "alfred_task_controls_v1", "alfred_chat_work_v1", "alfred_remote_projects_v1", "alfred_worker_threads_v1", "push_gateway_v1", "provider_connections_v1", "room_approvals_v1", "provider_logins_v1", "voice_server_v1", "maintenance_v1", "phone_thread_git_v1", "alfred_owner_transfer_v1", "alfred_return_preview_v1", "alfred_agent_location_v1", "alfred_return_receipt_v1", "alfred_paired_setup_v1", "deck_viewer_v1"] as const;
 export type Capability = (typeof CAPABILITIES)[number];
 
 /** What a participant is allowed to do to the workspace it runs in. */
@@ -530,6 +530,9 @@ export type ClientMessageRequest = {
 /** Durable chat data. Running turns and provider processes are never resumed. */
 export type ClientMessageState = "fenced" | "running" | "done" | "interrupted";
 
+/** A code on its way to the tool. Never printed, whoever logs a command. */
+export type CodeText = string;
+
 /**
  * A summary the models see in place of the older part of the transcript.
  * The person still sees every message.
@@ -908,6 +911,15 @@ export type KeyScope = "sub" | "api" | "cli";
 
 /** Key text on its way to the store. Never printed, whoever logs a command. */
 export type KeyText = string;
+
+export type LoginKind = "device_code" | "paste_code";
+
+export type LoginStage = "done" | "failed" | "starting" | "waiting" | "checking";
+
+export type LoginState = "signed_in" | "signed_out" | "unknown";
+
+/** Whose sign-in it is. */
+export type LoginStore = "person" | "deck";
 
 export type Look = {
   color?: string | null;
@@ -3222,6 +3234,31 @@ export type Command = {
   };
   cmd: "provider_models";
 } | {
+  args: Record<string, never>;
+  cmd: "provider_login_list";
+} | {
+  args: {
+    store: LoginStore;
+    tool: AgentTool;
+  };
+  cmd: "provider_login_start";
+} | {
+  args: {
+    id: string;
+  };
+  cmd: "provider_login_status";
+} | {
+  args: {
+    code: CodeText;
+    id: string;
+  };
+  cmd: "provider_login_submit";
+} | {
+  args: {
+    id: string;
+  };
+  cmd: "provider_login_cancel";
+} | {
   args: {
     confirmationToken?: string | null;
     id: string;
@@ -4659,6 +4696,29 @@ export type ProviderConnection = {
   /** What an agent on this provider saves as its key name. None: it needs no key. */
   keyName?: string | null;
   name: string;
+};
+
+/** One tool's sign-in on this machine. */
+export type ProviderLogin = {
+  kind: LoginKind;
+  state: LoginState;
+  store: LoginStore;
+  tool: AgentTool;
+};
+
+/** A sign-in under way. The page and code are only good for this one. */
+export type ProviderLoginProgress = {
+  /** The code to enter there, for a tool that gives one. */
+  code?: string | null;
+  id: string;
+  kind: LoginKind;
+  /** Why it failed. */
+  problem?: string | null;
+  stage: LoginStage;
+  store: LoginStore;
+  tool: AgentTool;
+  /** The page to open. */
+  url?: string | null;
 };
 
 /** Things that happen while a room works through a human message. */
@@ -6128,6 +6188,21 @@ export interface Commands {
     key: KeyText;
   };
   provider_list: Record<string, never>;
+  provider_login_cancel: {
+    id: string;
+  };
+  provider_login_list: Record<string, never>;
+  provider_login_start: {
+    store: LoginStore;
+    tool: AgentTool;
+  };
+  provider_login_status: {
+    id: string;
+  };
+  provider_login_submit: {
+    code: CodeText;
+    id: string;
+  };
   provider_models: {
     id: string;
   };
