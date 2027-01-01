@@ -88,7 +88,9 @@ function MoveReview(props: Props & {selected?: Route; chooseAgain(current?: Assi
       }
       if (step && props.selected) setRestored(next.source.approval.phase === "restored");
       setMove(next);
-      if (step || replacement) await routes().refresh();
+      // Both machines already confirmed this checkpoint. A slow or offline
+      // third machine in the sidebar must not keep the move dialog busy.
+      if (step || replacement) void routes().refresh().catch(() => {});
     } catch (error) {
       setMove(undefined);
       setProblem(error instanceof Error ? error.message : "Check both machines to resume.");
@@ -125,18 +127,26 @@ function MoveReview(props: Props & {selected?: Route; chooseAgain(current?: Assi
     if (pending.current || !move) return;
     pending.current = true;
     setBusy(true);
+    let deadline: ReturnType<typeof setTimeout> | undefined;
     try {
+      // A list refresh includes unrelated machines. Give it a bounded head
+      // start, then verify the owner immediately before opening the agent.
+      await Promise.race([routes().refresh(), new Promise<void>(resolve => {
+        deadline = setTimeout(resolve, 30_000);
+      })]);
       const next = await inspectMove(routes, props.selected);
-      if (next.source.approval.attempt !== move.source.approval.attempt ||
+      if (next.sourceBackend !== move.sourceBackend || next.destinationBackend !== move.destinationBackend ||
+          next.source.targetId !== move.source.targetId || next.destination.targetId !== move.destination.targetId ||
+          next.source.approval.attempt !== move.source.approval.attempt ||
           next.destination.approval.attempt !== move.destination.approval.attempt ||
           next.source.approval.phase !== move.source.approval.phase ||
           next.destination.approval.phase !== move.destination.approval.phase) throw new Error("The owner changed.");
-      await routes().refresh();
       routes().onOpen(ref);
     } catch {
       setMove(undefined);
       setProblem("Reconnect both machines to verify the current owner.");
     } finally {
+      clearTimeout(deadline);
       pending.current = false;
       setBusy(false);
     }

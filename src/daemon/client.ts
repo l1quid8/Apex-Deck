@@ -72,12 +72,9 @@ interface Pending {
 function needsReplyDeadline([cmd, args]: HostCommandArgs): boolean {
   if (cmd === "personal_send_checked") return true;
   if (cmd !== "personal_transfer") return false;
-  // A lost reply on an otherwise live link must not stall receipt recovery.
-  // Only expire checkpoint reads and acknowledgements. The watcher rechecks
-  // the frozen attempt before retrying and never replays ownership changes.
-  const step = args?.request?.step;
-  return step === "locations" || step === "inspectRoute" || step === "activationReceipt"
-    || step === "acknowledgeActivation" || step === "acknowledgeReturn";
+  // A lost reply on a live link can strand the dialog at any step. Expire
+  // the request ID only. Never resend a transfer command on timeout.
+  return !!args?.request?.step;
 }
 
 export class DaemonClient {
@@ -184,7 +181,8 @@ export class DaemonClient {
     const waiting = this.pending.get(id);
     if (!waiting) return response;
     const deadline = this.timers.setTimeout(() => {
-      if (this.pending.delete(id)) waiting.reject(new Error(LOST));
+      if (this.pending.delete(id)) waiting.reject(new Error(cmd === "personal_transfer"
+        ? "The machine did not answer in time. The last step may have finished." : LOST));
     }, 30_000);
     return response.finally(() => this.timers.clearTimeout(deadline));
   }

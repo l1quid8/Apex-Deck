@@ -497,6 +497,42 @@ test('an imported agent switches from its current PC to a VPS or this desktop wi
   }
 });
 
+test('activation only reports the exact frozen and active pair, with or without a reply', async () => {
+  for (const lost of [true, false]) {
+    for (const change of ['none', 'staged', 'source phase', 'digest', 'target', 'attempt', 'route', 'replacement']) {
+      const f = locationFixture();
+      f.state.source = 'frozen';
+      f.state.destination = 'staged';
+      const before = await inspectMove(f.live, route);
+      const local = f.backends.local.call, remote = f.backends.server.call;
+      f.backends.local.call = async (cmd,args) => {
+        const result = await local(cmd,args);
+        if (args.request.step !== 'inspectRoute') return result;
+        if (change === 'digest') result.approval.digest = 'other';
+        if (change === 'source phase') result.approval.phase = 'restored';
+        return result;
+      };
+      f.backends.server.call = async (cmd,args) => {
+        const result = await remote(cmd,args);
+        if (args.request.step === 'activate') {
+          if (change === 'replacement') f.backends.server = { ...f.backends.server };
+          if (lost) throw new Error('reply lost');
+          return result;
+        }
+        if (change === 'staged') result.approval.phase = 'staged';
+        if (change === 'target') result.targetId = 'alfred-other';
+        if (change === 'attempt') result.approval.attempt = 'other';
+        if (change === 'route') result.approval.route.clientEndpointId = 'other';
+        return result;
+      };
+      const result = advanceMove(f.live,before,'activate');
+      if (change === 'none') assert.equal((await result).destination.approval.phase, 'active');
+      else await assert.rejects(result, /lost|changed|disagree|verify/i, change);
+      assert.deepEqual(f.calls.filter(([,step]) => step !== 'acknowledgeActivation'), [['destination','activate']], change);
+    }
+  }
+});
+
 test('reconnecting after a committed activation recovers only the signed cleanup for that attempt', async () => {
   const { watchActivationReceipts } = await import('../src/alfred/transfer.ts');
   for (const lost of ['activate', 'acknowledgeActivation']) {

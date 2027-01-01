@@ -314,6 +314,25 @@ export async function reviewSchedule(live: () => Connections, move: Move, schedu
   return inspectMove(live, move.selected);
 }
 
+// Even if the reply was lost, the destination may have committed and the
+// watcher may already have folded the source. Check both saved checkpoints.
+// Only the frozen digest is stable once the new agent starts taking work.
+async function verifyActivation(live: () => Connections, move: Move): Promise<Move> {
+  check(live(), move);
+  const saved = await inspectMove(live, move.selected);
+  const { attempt, digest, route } = move.source.approval;
+  const targetId = move.source.targetId;
+  if (!attempt || targetId !== "alfred-" + attempt ||
+      saved.sourceBackend !== move.sourceBackend || saved.destinationBackend !== move.destinationBackend ||
+      !sameRoute(route, saved.source.approval.route) ||
+      saved.source.approval.phase !== "frozen" || saved.source.approval.digest !== digest ||
+      saved.destination.approval.phase !== "active" ||
+      [saved.source, saved.destination].some(report => report.approval.attempt !== attempt || report.targetId !== targetId)) {
+    throw new Error("Could not verify this move on both machines.");
+  }
+  return saved;
+}
+
 export async function advanceMove(live: () => Connections, move: Move, step: Step, files: AlfredTransferAsset[] = []): Promise<Move> {
   check(live(), move);
   if (!availableSteps(move).includes(step)) throw new Error("Review the current transfer step first.");
@@ -354,8 +373,8 @@ export async function advanceMove(live: () => Connections, move: Move, step: Ste
       try {
         active = await call(move, "destination", { step, approval: target.approval, frozen: source.proof!, confirmProvider: true, confirmNewAccess: true });
       } catch (error) {
-        await retry();
-        throw error;
+        // Preserve the original refusal if the move did not commit.
+        return verifyActivation(live, move).catch(() => { throw error; });
       }
       if (move.selected && active.approval.phase === "active" && active.proof
           && active.approval.attempt === source.approval.attempt && active.targetId === source.targetId
@@ -363,7 +382,7 @@ export async function advanceMove(live: () => Connections, move: Move, step: Ste
         check(live(), move);
         await call(move, "source", { step: "acknowledgeActivation", approval: source.approval, active: active.proof }).catch(retry);
       }
-      break;
+      return verifyActivation(live, move);
     }
     case "release": {
       let acceptedReturn: string | undefined;
