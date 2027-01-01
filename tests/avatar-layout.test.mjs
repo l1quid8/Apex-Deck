@@ -40,7 +40,8 @@ const html = `<!doctype html><body><main style="display:flex;align-items:center;
   const face = { seed: 'wiseup', color: '#2dd4bf' };
   for (const host of document.querySelectorAll('[data-size]')) {
     const avatar = createRoot(host);
-    flushSync(() => avatar.render(React.createElement(Avatar, { ...face, size: host.dataset.size })));
+    // Working, so there are cells to measure. avatar-still.test.mjs holds the still drawing to them.
+    flushSync(() => avatar.render(React.createElement(Avatar, { ...face, size: host.dataset.size, working: true })));
   }
   const meter = document.getElementById('meter');
   const root = createRoot(meter);
@@ -120,7 +121,7 @@ const html = `<!doctype html><body><main style="display:flex;align-items:center;
     // explicitly should restore the same seed and bring back the shimmer.
     flushSync(() => root.render(React.createElement(Avatar, { ...face, assistant, image, avatarApi, working:true })));
     requests.shift().resolve(new Blob(['bad png'], {type:'image/png'}));
-    await until(() => host.querySelectorAll('i').length === 100);
+    await until(() => host.querySelector('.identicon-still'));
     const fallback = host.querySelector('.identicon').innerHTML;
     flushSync(() => root.render(React.createElement(Avatar, face)));
     const restored = host.querySelector('.identicon').innerHTML === fallback;

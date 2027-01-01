@@ -1362,7 +1362,7 @@
 :root[data-keyboard] .ph-offline-queue { display: none; }
 .ph-head:has(.ph-task-alfred) .ph-head-title { min-width: max-content; }
 .ph-app .ph-task-alfred { flex-shrink: 1; gap: 6px; max-width: 40cqw; color: var(--mint); font-size: 14px; }
-.ph-tabs .identicon { --cell: 2px; width: 26px; height: 26px; border-radius: 7px; }
+.ph-tabs .identicon { --cell-n: 2; width: 26px; height: 26px; border-radius: 7px; }
 .ph-tabs button:not(.on) .identicon { filter: grayscale(1) brightness(.75); }
 
 /* ApexAgent is a full-screen project view on the phone. */
@@ -1714,7 +1714,7 @@
 .ph-chat-dot.off { background: var(--muted); }
 .ph-srow small .ph-chat-dot { vertical-align: 1px; }
 .ph-chat-stack { display: inline-flex; flex: none; margin-right: 2px; }
-.ph-chat-stack .identicon { --cell: 1.2px; width: 16px; height: 16px; box-shadow: 0 0 0 1.5px var(--bg); border-radius: 5px; }
+.ph-chat-stack .identicon { --cell-n: 1.2; width: 16px; height: 16px; box-shadow: 0 0 0 1.5px var(--bg); border-radius: 5px; }
 .ph-chat-stack .identicon + .identicon { margin-left: -5px; }
 .ph-tl-l2 > .ph-chat-host { flex: none; }
 .ph-app .ph-inline { min-height: 0; padding: 0; display: inline; font-size: inherit; }
