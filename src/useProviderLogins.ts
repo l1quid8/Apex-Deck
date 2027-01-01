@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import type { Backend, ProviderLogin, ProviderLoginProgress } from "./backend";
 
 export const LOGINS_CAPABILITY = "provider_logins_v1";
@@ -49,6 +49,8 @@ export function useSignIn(backend: Backend, tool: LoginTool, store: ProviderLogi
   const [step, setStep] = useState<ProviderLoginProgress | null>(null);
   const [problem, setProblem] = useState("");
   const [round, setRound] = useState(0);
+  const current = useRef("");
+  current.current = step?.id ?? "";
   useEffect(() => {
     let live = true;
     let id = "";
@@ -81,9 +83,13 @@ export function useSignIn(backend: Backend, tool: LoginTool, store: ProviderLogi
   }, [backend, tool, store, round]);
   const submit = async (code: string) => {
     if (!step) return;
+    const { id } = step;
     setProblem("");
-    try { setStep(await backend.providerLoginSubmit!(step.id, code)); }
-    catch (error) { setProblem(error instanceof Error ? error.message : String(error)); }
+    try {
+      const next = await backend.providerLoginSubmit!(id, code);
+      // A late answer never replaces a newer sign-in's.
+      setStep((now) => (now?.id === id ? next : now));
+    } catch (error) { if (current.current === id) setProblem(error instanceof Error ? error.message : String(error)); }
   };
   return { step, problem: step?.stage === "failed" ? step.problem || "The sign-in failed." : problem, submit, again: () => setRound((n) => n + 1) };
 }

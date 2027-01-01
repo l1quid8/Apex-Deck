@@ -27,6 +27,8 @@ const CODE_WAIT: Duration = Duration::from_secs(5);
 /// How long the person has. The tools' own codes last about this long.
 const PERSON_WAIT: Duration = Duration::from_secs(15 * 60);
 const STATUS_WAIT: Duration = Duration::from_secs(15);
+/// How long a tool may take over a code. One that asks for another instead of ending is never given it.
+const CODE_ANSWER_WAIT: Duration = Duration::from_secs(if cfg!(test) { 2 } else { 90 });
 /// A sign-in prints a few lines. More than this is something else.
 const MAX_OUTPUT: usize = 64 * 1024;
 const MAX_CODE: usize = 2048;
@@ -378,11 +380,15 @@ fn run(recipe: Recipe, mut command: Command, check: impl std::future::Future<Out
             let _ = step_tx.send(LoginStep::Waiting { url: url.clone(), code: code.clone() });
             // Then the person, and the tool's own answer.
             let mut sent = false;
+            let answer_by = tokio::time::sleep(PERSON_WAIT);
+            tokio::pin!(answer_by);
             let status = loop {
                 tokio::select! {
+                    () = &mut answer_by, if sent => return Err(why(&recipe, &text(), Some(true))),
                     status = child.wait() => break status.map_err(|_| why(&recipe, &text(), Some(sent)))?,
                     Some(answer) = code_rx.recv(), if !sent => {
                         sent = true;
+                        answer_by.as_mut().reset(tokio::time::Instant::now() + CODE_ANSWER_WAIT);
                         let _ = step_tx.send(LoginStep::Checking { url: url.clone(), code: None });
                         if let Some(mut input) = stdin.take() {
                             let line = format!("{answer}\n");
@@ -537,6 +543,17 @@ mod tests {
         login.submit("wrong".into()).unwrap();
         let LoginStep::Failed(why) = login.finished().await else { panic!("it failed") };
         assert!(why.contains("didn't take that code") && !why.contains("TOKEN") && !why.contains("wrong"), "{why}");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_tool_that_asks_for_another_code_is_not_waited_for() {
+        // Signed in from before, which must not read as this code having worked.
+        let login = script(LoginKind::PasteCode, r#"while printf 'Open https://sign.example/a\nPaste > '; read code; do :; done"#, LoginState::SignedIn);
+        login.ready().await;
+        login.submit("wrong".into()).unwrap();
+        let end = tokio::time::timeout(Duration::from_secs(20), login.finished()).await.expect("it gave up");
+        assert!(matches!(end, LoginStep::Failed(why) if why.contains("didn't take that code")));
     }
 
     #[cfg(unix)]

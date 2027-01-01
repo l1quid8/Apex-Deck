@@ -682,14 +682,14 @@ function ProvidersSection({ settings, onChange, agents, profiles, backend, highl
   const providers=useProviders(backend);
   const [editing,setEditing]=useState<ProviderConnection | "new" | null>(null);
   const logins=useProviderLogins(backend);
-  const [signingIn,setSigningIn]=useState<{ tool: LoginTool; stores: ProviderLogin["store"][] } | null>(null);
+  const [signingIn,setSigningIn]=useState<{ on: Backend; tool: LoginTool; stores: ProviderLogin["store"][] } | null>(null);
   const signIn=(tool:LoginTool)=>{
     const login=loginSummary(logins.list, tool);
     if(!login) return null;
     // Signing in again switches the account, so it stays quiet beside one that works.
     return <>
       {login.state==="signed_in" && <span className="key-state found"><span className="dot" aria-hidden="true"/>Signed in</span>}
-      <button type="button" className={login.state==="signed_in" ? "ghost sm" : "sm"} onClick={()=>setSigningIn({ tool, stores: login.missing.length ? login.missing : login.stores })}>{login.state==="signed_in" ? "Switch account" : "Sign in"}</button>
+      <button type="button" className={login.state==="signed_in" ? "ghost sm" : "sm"} onClick={()=>setSigningIn({ on: backend, tool, stores: login.missing.length ? login.missing : login.stores })}>{login.state==="signed_in" ? "Switch account" : "Sign in"}</button>
     </>;
   };
   const shown=(key:string,label:string,note?:string,logo=key,extra?:React.ReactNode)=><div key={key} className="settings-row">
@@ -739,7 +739,7 @@ function ProvidersSection({ settings, onChange, agents, profiles, backend, highl
     <div className="settings-card" id="provider-others">
       {(providers.supported ? EXTRAS.filter(extra=>!API_EXTRAS.includes(extra.key)) : EXTRAS).map(extra=>shown(extra.key, extra.label))}
     </div>
-    {signingIn && <SignInDialog backend={backend} tool={signingIn.tool} stores={signingIn.stores} onDone={logins.reload} onClose={()=>setSigningIn(null)} />}
+    {signingIn && <SignInDialog backend={signingIn.on} tool={signingIn.tool} stores={signingIn.stores} onDone={logins.reload} onClose={()=>setSigningIn(null)} />}
     {editing && <ProviderDialog backend={backend} provider={editing==="new" ? undefined : editing} onClose={()=>{ setEditing(null); providers.reload(); refresh(); }} />}
   </>;
 }

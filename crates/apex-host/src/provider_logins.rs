@@ -15,6 +15,8 @@ use crate::Host;
 
 /// How long a finished sign-in can still be asked about.
 const KEPT: Duration = Duration::from_secs(5 * 60);
+/// How long closing down waits for the tools to stop.
+const END_WAIT: Duration = Duration::from_secs(5);
 
 /// A code on its way to the tool. Never printed, whoever logs a command.
 #[derive(schemars::JsonSchema, Clone, Deserialize)]
@@ -67,7 +69,7 @@ pub struct ProviderLoginProgress {
     pub problem: Option<String>,
 }
 
-struct Running {
+pub(crate) struct Running {
     tool: AgentTool,
     store: LoginStore,
     login: Login,
@@ -95,6 +97,20 @@ impl ProviderLogins {
             !same && !old.ended.lock().unwrap().is_some_and(|at| at.elapsed() > KEPT)
         });
         running.insert(id, new);
+    }
+
+    /// Stop every sign-in, so no tool is left waiting for one once the app is gone.
+    pub(crate) fn cancel_all(&self) -> Vec<Arc<Running>> {
+        let all: Vec<_> = std::mem::take(&mut *self.running.lock().unwrap()).into_values().collect();
+        for one in &all {
+            one.login.cancel();
+        }
+        all
+    }
+
+    pub(crate) async fn end_all(&self) {
+        let all = self.cancel_all();
+        let _ = tokio::time::timeout(END_WAIT, futures::future::join_all(all.iter().map(|one| one.login.finished()))).await;
     }
 }
 
@@ -146,9 +162,10 @@ impl Host {
         // Tell every client when it ends, whether or not the one that began it is still there.
         let (host, watched) = (Arc::downgrade(self), running.clone());
         tokio::spawn(async move {
-            let end = watched.login.finished().await;
+            watched.login.finished().await;
             *watched.ended.lock().unwrap() = Some(Instant::now());
-            if let (LoginStep::Done, Some(host)) = (end, host.upgrade()) {
+            // Also after a cancel, which can come just after the tool saved its login.
+            if let Some(host) = host.upgrade() {
                 host.emit(HostEvent::ProvidersChanged {});
             }
         });

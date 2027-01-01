@@ -9881,6 +9881,7 @@ impl Host {
         if let Some(clock) = self.monitor_clock.lock().unwrap().take() {
             clock.abort();
         }
+        self.logins.cancel_all();
         self.ptys.kill_all();
     }
 
@@ -9912,7 +9913,7 @@ impl Host {
                 tokio::time::sleep(std::time::Duration::from_millis(20)).await;
             }
         };
-        tokio::join!(chains, self.phone.close(limit));
+        tokio::join!(chains, self.phone.close(limit), self.logins.end_all());
         eprintln!(
             "DIAGNOSTIC winding down: closing the assistant browser chains={}",
             self.chains.load(Ordering::SeqCst)
