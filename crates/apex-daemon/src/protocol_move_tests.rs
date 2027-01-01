@@ -161,6 +161,11 @@ mod paired_moves {
             )
             .await;
             assert_eq!(active["approval"]["phase"], "active");
+            let compact = ask(&mut local, false, json!({
+                "step":"acknowledgeActivation", "approval":frozen["approval"], "active":active["proof"]
+            })).await;
+            assert_eq!(compact["approval"]["phase"], "frozen");
+            assert!(compact["proof"].is_null());
             let old = target.devices.revision(&desktop);
             // A restored registry can diverge from this daemon's memory.
             let stale = crate::devices::Devices::open(&target_data.0);
@@ -174,5 +179,42 @@ mod paired_moves {
                 .commit_move(&desktop, old, &mut || panic!("stale move saved"))
                 .is_err());
         }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn recovery_grant_expires_on_repair_and_only_authorizes_one_desktop() {
+        let (host, data, id) = computer("new", true);
+        crate::remote::key(&data.0).unwrap();
+        let desktop = iroh::SecretKey::generate().public().to_string();
+        host.devices.add(&desktop, "Desktop", false).unwrap();
+        let (mut client, _) = connect_device(&host, &desktop, 1 << 16);
+        client.hello().await;
+        let locations = json!({"step":"locations"});
+        let before = ask(&mut client, true, locations.clone()).await;
+        let recover = |grant: &Value| {
+            host.host.recover_agent_owner(|| {
+                serde_json::from_value(grant.clone()).map_err(|_| "invalid fixture".to_string())
+            })
+        };
+        assert_eq!(before["movable"], json!([]));
+        assert_eq!(before["recovery"][0]["assistantId"], id);
+        host.devices.revoke(&desktop).unwrap();
+        host.devices.add(&desktop, "New pairing", true).unwrap();
+        assert!(recover(&before["recovery"][0]).is_err());
+        let (mut current, _) = connect_device(&host, &desktop, 1 << 16);
+        current.hello().await;
+        let fresh = ask(&mut current, true, locations.clone()).await;
+        recover(&fresh["recovery"][0]).unwrap();
+        assert_eq!(
+            ask(&mut current, true, locations.clone()).await["movable"],
+            json!([id])
+        );
+        let other = add(&host, 2);
+        let (mut unbound, _) = connect_device(&host, &other, 1 << 16);
+        unbound.hello().await;
+        let denied = ask(&mut unbound, true, locations).await;
+        assert_eq!(denied["movable"], json!([]));
+        assert_eq!(denied["recovery"], json!([]));
     }
 }

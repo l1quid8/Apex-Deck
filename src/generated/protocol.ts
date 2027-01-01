@@ -81,6 +81,20 @@ export type AlfredBrief = {
   on: boolean;
 };
 
+/**
+ * A template may be displayed to a paired desktop. Only an administrator
+ * can supply the matching grant, via a protected file at daemon startup.
+ */
+export type AlfredOwnerRecovery = {
+  assistantId: string;
+  clientEndpointId: string;
+  createdAt: number;
+  endpointId: string;
+  hostId: string;
+  pairingRevision: number;
+  uid: number;
+};
+
 /** What a settings save may change. Everything is optional; lists replace. */
 export type AlfredPolicyPatch = {
   alwaysAsk?: Array<AlfredAsk> | null;
@@ -211,6 +225,10 @@ export type AlfredTransferRequest = {
   confirmProvider: boolean;
   frozen: AlfredTransferProof;
   step: "activate";
+} | {
+  active: AlfredTransferProof;
+  approval: AlfredTransferApproval;
+  step: "acknowledgeActivation";
 } | {
   approval: AlfredTransferApproval;
   files: Array<AlfredTransferAsset>;
@@ -1979,6 +1997,7 @@ export type AlfredTransferLocations = {
   movable: Array<string>;
   pending: Array<PendingMove>;
   providers: Array<MoveProvider>;
+  recovery: Array<AlfredOwnerRecovery>;
 };
 
 export type AlfredTransferReport = {

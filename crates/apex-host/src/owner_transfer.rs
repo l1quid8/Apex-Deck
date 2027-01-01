@@ -1,7 +1,7 @@
 mod locations;
 pub(crate) use locations::remember_creator;
 pub(crate) use locations::Mode;
-pub use locations::{Locations, Pairing};
+pub use locations::{Locations, OwnerRecovery, Pairing};
 mod files;
 mod pieces;
 mod schedules;
@@ -182,6 +182,10 @@ pub enum Request {
         confirm_provider: bool,
         confirm_new_access: bool,
     },
+    AcknowledgeActivation {
+        approval: Approval,
+        active: Proof,
+    },
     PrepareReturn {
         approval: Approval,
         files: Vec<Asset>,
@@ -305,6 +309,10 @@ struct Checkpoint {
     restored: Option<Restoration>,
     #[serde(default, skip_serializing_if = "fixed")]
     compacted: bool,
+    // A frozen source can be restored only from a full signed release once
+    // its duplicate history has been folded into the active destination.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    folded: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     returning: Option<ReturnAttempt>,
     plan: Plan,
@@ -342,6 +350,54 @@ impl Restoration {
 }
 
 impl Checkpoint {
+    fn active_receipt(&self, authority: &Authority) -> Result<Proof> {
+        let body = format!("activated:{}", digest(&self.plan)?);
+        Ok(Proof {
+            signature: authority.identity.sign(&signed(&body)),
+            body,
+            count: 0,
+            part: None,
+        })
+    }
+
+    fn fold_source(
+        &mut self,
+        authority: &Authority,
+        proof: Proof,
+        doc: &mut PersonalDocument,
+        host: &Host,
+    ) -> Result<(String, u64)> {
+        if self.folded.is_some()
+            || proof.count != 0
+            || proof.part.is_some()
+            || proof.body != format!("activated:{}", digest(&self.plan)?)
+            || !authority
+                .identity
+                .verify_peer(&signed(&proof.body), &proof.signature)
+        {
+            return Err(MISMATCH.into());
+        }
+        let id = &self.plan.route.source_assistant_id;
+        let a = doc
+            .assistants
+            .iter_mut()
+            .find(|a| a.id == *id)
+            .ok_or(CHANGED)?;
+        let copy = snapshot::Copy::capture(host, a, true)?;
+        if !a.paused
+            || a.archived_at.is_none()
+            || a.revision != self.revision
+            || digest(&copy)? != self.plan.digest
+        {
+            return Err(CHANGED.into());
+        }
+        copy.fold_history(a);
+        self.folded = Some(digest(&snapshot::Copy::capture(host, a, true)?)?);
+        a.revision = next(a.revision)?;
+        self.revision = a.revision;
+        Ok((id.clone(), a.revision))
+    }
+
     fn acknowledge(
         &mut self,
         authority: &Authority,
@@ -857,6 +913,7 @@ impl Host {
                     returning: None,
                     restored: None,
                     compacted: false,
+                    folded: None,
                     revision: a.revision,
                     digest: plan.digest.clone(),
                     plan,
@@ -905,6 +962,7 @@ impl Host {
                     returning: None,
                     restored: None,
                     compacted: false,
+                    folded: None,
                     revision: 0,
                     digest: plan.digest.clone(),
                     plan,
@@ -912,6 +970,14 @@ impl Host {
                     staged: Some(copy),
                     files: claim.files,
                 }
+            }
+            Request::AcknowledgeActivation { active, .. }
+                if paired && source && phase == Phase::Frozen =>
+            {
+                replacing_inbox = Some(pieces::framed_document_size(&doc)?);
+                let mut entry = records.remove(initial.ok_or(CHANGED)?);
+                changed = Some(entry.fold_source(authority, active, &mut doc, self)?);
+                entry
             }
             Request::AcknowledgeReturn { restored, .. }
                 if paired && !source && phase == Phase::Released =>
@@ -1034,13 +1100,18 @@ impl Host {
                 if a.archived_at.is_none()
                     || !a.paused
                     || a.revision != entry.revision
-                    || digest(&snapshot::Copy::capture(self, a, paired)?)? != entry.plan.digest
+                    || digest(&snapshot::Copy::capture(self, a, paired)?)?
+                        != *entry.folded.as_ref().unwrap_or(&entry.plan.digest)
                 {
                     return Err(INVALID.into());
                 }
                 match claim.copy {
-                    Some(copy) if claim.revision > 1 => copy.restore(a, paired)?,
-                    None if claim.revision == 0 && claim.digest == entry.plan.digest => {}
+                    Some(copy) if claim.revision > 1 => {
+                        copy.restore(a, paired, entry.folded.is_some())?
+                    }
+                    None if entry.folded.is_none()
+                        && claim.revision == 0
+                        && claim.digest == entry.plan.digest => {}
                     _ => return Err(INVALID.into()),
                 }
                 a.archived_at = None;
@@ -1057,6 +1128,7 @@ impl Host {
                 a.revision = next(a.revision)?;
                 changed = Some((a.id.clone(), a.revision));
                 doc.extra.remove(&authority.inbox);
+                entry.folded = None;
                 entry.phase = Phase::Restored;
                 entry.revision = a.revision;
                 entry
@@ -1100,6 +1172,7 @@ impl Host {
         }
         let mut report = self.report(&doc, authority, Some(&checkpoint), output)?;
         if !checkpoint.compacted
+            && checkpoint.folded.is_none()
             && report.proof.is_none()
             && matches!(
                 checkpoint.phase,
@@ -1112,11 +1185,15 @@ impl Host {
             authority
                 .require_acceptance(report.proof.as_ref().ok_or(INVALID)?, receipt.as_deref())?;
         }
+        // report() also runs during preflight. Do not sign an activation
+        // until the new writer and its attachments have committed.
+        let activated =
+            paired && !source && phase == Phase::Staged && checkpoint.phase == Phase::Active;
         let restored = checkpoint.restored.clone();
         records.push(checkpoint);
         doc.extra.insert(
             KEY.into(),
-            serde_json::to_value(records).map_err(|_| INVALID)?,
+            serde_json::to_value(&records).map_err(|_| INVALID)?,
         );
         pieces::check_commit(&doc, replacing_inbox)?;
         if output.preview {
@@ -1132,6 +1209,9 @@ impl Host {
             }
             self.store().save_personal(&doc)
         })?;
+        if activated {
+            report.proof = Some(records.last().ok_or(INVALID)?.active_receipt(authority)?);
+        }
         if let Some(restored) = restored {
             report.proof = Some(restored.proof(authority)?);
         }
@@ -1235,6 +1315,21 @@ impl Host {
                 }
                 Err(why) => report.blocker = Some(why),
             }
+        }
+        if let Some(checkpoint) = entry.filter(|e| e.folded.is_some()) {
+            if !source || phase != Phase::Frozen || !self.supports_agent_locations() {
+                return Err(INVALID.into());
+            }
+            let a = find(doc, &route.source_host_id, &route.source_assistant_id)?;
+            if !a.paused
+                || a.archived_at.is_none()
+                || a.revision != checkpoint.revision
+                || Some(digest(&snapshot::Copy::capture(self, a, true)?)?) != checkpoint.folded
+            {
+                return Err(INVALID.into());
+            }
+            // No new freeze proof. This copy can only receive a full return.
+            return Ok(report);
         }
         if entry.is_some_and(|e| e.compacted) {
             if phase != Phase::Released || source || !self.supports_agent_locations() {

@@ -1,5 +1,5 @@
 //! Local moves require the signed desktop. A paired controller can move
-//! only the agents it created or brought to this host. The signed route
+//! only agents it created, brought here or recovered with operator approval. The signed route
 //! pins which sides are reached over the paired transport.
 use super::*;
 use serde_json::Value;
@@ -10,6 +10,9 @@ pub(crate) enum Mode {
 }
 
 pub trait Pairing: Send + Sync {
+    fn recovery_uid(&self) -> Option<u32> {
+        None
+    }
     fn commit_creation(
         &self,
         client: &DevicePeer,
@@ -28,6 +31,7 @@ pub struct Locations {
     pending: Vec<PendingMove>,
     arrivals: Vec<PendingMove>,
     movable: Vec<String>,
+    recovery: Vec<OwnerRecovery>,
     providers: Vec<MoveProvider>,
 }
 
@@ -70,6 +74,7 @@ impl Request {
             | Self::Discard { approval }
             | Self::Freeze { approval, .. }
             | Self::Activate { approval, .. }
+            | Self::AcknowledgeActivation { approval, .. }
             | Self::PrepareReturn { approval, .. }
             | Self::CheckReturn { approval, .. }
             | Self::Release { approval, .. }
@@ -125,7 +130,81 @@ fn controlled(a: &PersonalAssistant, client: &str, records: &[Transition]) -> Re
     )
 }
 
+/// A template may be displayed to a paired desktop. Only an administrator
+/// can supply the matching grant, via a protected file at daemon startup.
+#[derive(Clone, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[schemars(rename = "AlfredOwnerRecovery")]
+pub struct OwnerRecovery {
+    uid: u32,
+    host_id: String,
+    endpoint_id: String,
+    assistant_id: String,
+    created_at: u64,
+    client_endpoint_id: String,
+    pairing_revision: u64,
+}
+
+fn unclaimed(a: &PersonalAssistant, records: &[Transition]) -> bool {
+    !a.extra.contains_key(CREATOR)
+        && a.created_at != 0
+        && !a.privacy.local_only
+        && a.privacy.allowed_endpoints.is_empty()
+        && a.archived_at.is_none()
+        && !crate::one_alfred::handoff::quiet(a)
+        && !crate::one_alfred::handoff::has_history(a)
+        && !records.iter().any(|entry| {
+            entry.plan.target_id() == a.id || entry.plan.route.source_assistant_id == a.id
+        })
+}
+
 impl Host {
+    /// Called only by the operator provisioning path. Never a wire request.
+    pub fn recover_agent_owner(
+        &self,
+        read_grant: impl Fn() -> Result<OwnerRecovery>,
+    ) -> Result<()> {
+        let Some(Mode::Paired(pairing, _)) = self.owner_transfer.get() else {
+            return Err(MISMATCH.into());
+        };
+        let grant = read_grant()?;
+        let peer = DevicePeer {
+            id: grant.client_endpoint_id.clone(),
+            revision: grant.pairing_revision,
+        };
+        let _guard = personal::authority_guard(self.store().folder());
+        if Some(grant.uid) != pairing.recovery_uid()
+            || self.local_host_id()? != grant.host_id
+            || peer.id.is_empty()
+            || peer.id == grant.endpoint_id
+            || pairing.endpoint(Some(&peer))? != grant.endpoint_id
+        {
+            return Err(MISMATCH.into());
+        }
+        let mut doc = self.store().personal()?.ok_or(CHANGED)?;
+        let a = find(&doc, &grant.host_id, &grant.assistant_id)?;
+        if a.created_at != grant.created_at || !unclaimed(a, &read::<Transition>(&doc)?) {
+            return Err(CHANGED.into());
+        }
+        let a = doc
+            .assistants
+            .iter_mut()
+            .find(|a| a.id == grant.assistant_id)
+            .ok_or(CHANGED)?;
+        remember_creator(a, &peer.id)?;
+        a.revision = next(a.revision)?;
+        let revision = a.revision;
+        pieces::document_size(&doc)?;
+        pairing.commit_creation(&peer, &mut || {
+            if read_grant()? != grant {
+                return Err(CHANGED.into());
+            }
+            self.store().save_personal(&doc)
+        })?;
+        self.emit_personal_changed(&grant.assistant_id, revision);
+        Ok(())
+    }
+
     pub fn enable_agent_locations(
         &self,
         pairing: Arc<dyn Pairing>,
@@ -187,7 +266,8 @@ impl Host {
         };
         if matches!(request, Request::Locations) {
             let endpoint = pairing.endpoint(peer.as_ref())?;
-            let locations = self.move_locations(host, endpoint, client.map(str::to_owned))?;
+            let locations =
+                self.move_locations(host, endpoint, peer.as_ref(), pairing.recovery_uid())?;
             return serde_json::to_value(locations).map_err(|_| INVALID.into());
         }
         let route = request.route()?;
@@ -209,7 +289,8 @@ impl Host {
         &self,
         host_id: String,
         endpoint_id: String,
-        client_endpoint_id: Option<String>,
+        peer: Option<&DevicePeer>,
+        recovery_uid: Option<u32>,
     ) -> Result<Locations> {
         let doc = self.store().personal()?.unwrap_or_default();
         let mut pending = Vec::new();
@@ -217,7 +298,8 @@ impl Host {
         let mut movable = Vec::new();
         let mut providers = Vec::new();
         let records = read::<Transition>(&doc)?;
-        let client = client_endpoint_id.as_deref();
+        let mut recovery = Vec::new();
+        let client = peer.map(|p| p.id.as_str());
         for entry in records.iter().filter(|e| e.plan.paired) {
             let route = &entry.plan.route;
             let target_id = entry.plan.target_id();
@@ -256,9 +338,19 @@ impl Host {
             .iter()
             .filter(|a| a.host_id == host_id && a.archived_at.is_none())
         {
-            if let Some(id) = client {
-                if controlled(a, id, &records)? {
+            if let Some(peer) = peer {
+                if controlled(a, &peer.id, &records)? {
                     movable.push(a.id.clone());
+                } else if let Some(uid) = recovery_uid.filter(|_| unclaimed(a, &records)) {
+                    recovery.push(OwnerRecovery {
+                        uid,
+                        host_id: host_id.clone(),
+                        endpoint_id: endpoint_id.clone(),
+                        assistant_id: a.id.clone(),
+                        created_at: a.created_at,
+                        client_endpoint_id: peer.id.clone(),
+                        pairing_revision: peer.revision,
+                    });
                 }
             }
             if let Ok(profile) = ready_provider(a) {
@@ -271,7 +363,8 @@ impl Host {
         Ok(Locations {
             host_id,
             endpoint_id,
-            client_endpoint_id,
+            client_endpoint_id: client.map(str::to_owned),
+            recovery,
             pending,
             arrivals,
             movable,

@@ -9,7 +9,7 @@ export type Move = {
   sourceName: string; destinationName: string;
   sourceBackend: Backend; destinationBackend: Backend; selected?: Route;
 };
-export type Step = Exclude<Request["step"], "acknowledgeReturn" | "cancelOffer" | "inspect" | "locations" | "inspectRoute" | "readPiece" | "acceptPiece" | "clearPieces" | "reviewSchedule" | "prepareReturn" | "checkReturn">;
+export type Step = Exclude<Request["step"], "acknowledgeReturn" | "acknowledgeActivation" | "cancelOffer" | "inspect" | "locations" | "inspectRoute" | "readPiece" | "acceptPiece" | "clearPieces" | "reviewSchedule" | "prepareReturn" | "checkReturn">;
 
 function owner(backend: Backend, paired = false): string {
   const status = backend.host?.connection.get().status;
@@ -226,7 +226,18 @@ export async function advanceMove(live: () => Connections, move: Move, step: Ste
     case "stage": await call(move, "destination", { step, approval: target.approval, offer: source.proof! }); break;
     case "discard": await call(move, "source", { step, approval: source.approval }); break;
     case "freeze": await call(move, "source", { step, approval: source.approval, staged: target.proof!, confirmReadOnly: true }); break;
-    case "activate": await call(move, "destination", { step, approval: target.approval, frozen: source.proof!, confirmProvider: true, confirmNewAccess: true }); break;
+    case "activate": {
+      const active = await call(move, "destination", { step, approval: target.approval, frozen: source.proof!, confirmProvider: true, confirmNewAccess: true });
+      if (move.selected && active.approval.phase === "active" && active.proof
+          && active.approval.attempt === source.approval.attempt && active.targetId === source.targetId
+          && sameRoute(source.approval.route, active.approval.route)) {
+        check(live(), move);
+        // The new writer is already durable. A lost receipt just leaves
+        // the full locked history in place on the machine we left.
+        await call(move, "source", { step: "acknowledgeActivation", approval: source.approval, active: active.proof }).catch(() => {});
+      }
+      break;
+    }
     case "release": {
       let acceptedReturn: string | undefined;
       if (target.approval.phase === "active") {

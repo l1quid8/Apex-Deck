@@ -16,6 +16,7 @@ const here: HostEntry = {id: "local", name: "This computer", remote: false};
 export function MovePicker(props: Props) {
   const live = useRef(props);
   live.current = props;
+  const [recovery, setRecovery] = useState<NonNullable<Locations["recovery"]>[number]>();
   const [source, setSource] = useState<Locations>();
   const [local, setLocal] = useState<Locations>();
   const [pending, setPending] = useState<Locations["pending"]>();
@@ -56,8 +57,13 @@ export function MovePicker(props: Props) {
       if (!active) return;
       const outgoing = owner.pending.find(p => p.route.sourceAssistantId === expected.assistantId);
       if (outgoing) return current().select(outgoing.route);
-      if (owner !== desktop && !owner.movable?.includes(expected.assistantId))
+      if (owner !== desktop && !owner.movable?.includes(expected.assistantId)) {
+        const grant = owner.recovery?.find(item => item.assistantId === expected.assistantId
+          && item.hostId === owner.hostId && item.endpointId === owner.endpointId
+          && item.clientEndpointId === owner.clientEndpointId);
+        if (grant) return setRecovery(grant);
         throw new Error("Use the desktop that created or moved this agent, or open Deck on its current machine.");
+      }
       setSource(owner);
     }
     void load().catch(error => { if (active) setProblem(explain(error)); });
@@ -93,13 +99,23 @@ export function MovePicker(props: Props) {
     && (returning || (target?.hostId === (current.remote ? current.daemonHostId : local?.hostId)
         && target?.providers.some(item => item.id === profile)));
   const reset = () => {
-    setSelected(undefined); setTarget(undefined); setSource(undefined); setLocal(undefined);
+    setRecovery(undefined); setSelected(undefined); setTarget(undefined); setSource(undefined); setLocal(undefined);
     setPending(undefined); setIncomplete(false); setProfile(""); setProblem(""); setRetry(retry + 1);
   };
   const name = (id: string, endpoint: string) => local?.hostId === id && local.endpointId === endpoint
     ? here.name : props.hosts.find(h => h.hostEndpointId === endpoint && h.daemonHostId === id)?.name || "Disconnected machine";
   return <section className="assistant-transfer">
-    {!source && !pending && !problem && <p role="status">Checking agent locations…</p>}
+    {!source && !pending && !problem && !recovery && <p role="status">Checking agent locations…</p>}
+    {recovery && <>
+      <h3>Authorize this desktop</h3>
+      <p>{name(recovery.hostId, recovery.endpointId)} has no desktop recorded for this agent. Its administrator can authorize this computer to move the agent.</p>
+      <details className="agent-move-summary">
+        <summary>VPS administrator instructions</summary>
+        <p>Verify the agent and both public device IDs independently. Save the details below as a root-owned file at <code>/etc/apex-deck/agent-owner.json</code> and restart the Deck daemon. Only root may edit the file and its parent folders.</p>
+        <pre>{JSON.stringify(recovery, null, 2)}</pre>
+        <p>Choose Check again, then remove the file after authorization. This grants ongoing access to move this agent while paired.</p>
+      </details>
+    </>}
     {pending && <>
       <h3>Resume a move</h3>
       {!pending.length && <p>No moves found on connected machines. Open an agent’s settings and choose Agent location to start a move.</p>}
@@ -145,7 +161,7 @@ export function MovePicker(props: Props) {
     {problem && <p role="alert">{problem}</p>}
     <div>
       <button type="button" onClick={props.manage}>Manage machines</button>
-      {(problem || source || pending) && <button type="button" className="agent-move-check" onClick={reset}>Check again</button>}
+      {(problem || source || pending || recovery) && <button type="button" className="agent-move-check" onClick={reset}>Check again</button>}
     </div>
   </section>;
 }

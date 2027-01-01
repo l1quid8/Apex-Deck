@@ -40,6 +40,14 @@ function fixture() {
         checks.push([role,step]);
         return {acceptedReturn:'verified'};
       }
+      if (step === 'acknowledgeActivation') {
+        assert.equal(role, 'source');
+        assert.equal(state.destination, 'active');
+        assert.equal(request.active.body, 'peer proof');
+        assert.equal(request.approval.phase, 'frozen');
+        calls.push([role,step]);
+        return;
+      }
       if (step === 'acknowledgeReturn') {
         assert.equal(role, 'destination');
         assert.equal(state.source, 'restored');
@@ -304,6 +312,7 @@ test('location selection binds a full paired computer and moves and returns unde
   const progress = [];
   const away = await performMove(f.live,move,'offer',[],step=>progress.push(step));
   assert.deepEqual(progress,['offer','stage','freeze','activate']);
+  assert.deepEqual(f.calls.at(-1), ['source','acknowledgeActivation']);
   assert.deepEqual(availableSteps(away),['release']);
   const home = await performMove(f.live,away,'release',[],step=>progress.push(step));
   assert.equal(home.source.approval.phase,'restored');
@@ -452,6 +461,10 @@ test('an imported agent switches from its current PC to a VPS or this desktop wi
         assert.deepEqual(request.route ?? request.approval.route,selected);
         if (request.step !== 'inspectRoute') {
           calls.push([host.id,request.step]);
+          if (request.step === 'acknowledgeActivation') {
+            assert.equal(request.active.body, 'signed');
+            throw new Error('lost activation receipt');
+          }
           state[role]={offer:'offered',stage:'staged',freeze:'frozen',activate:'active'}[request.step];
         }
         const phase=state[role];
@@ -473,7 +486,7 @@ test('an imported agent switches from its current PC to a VPS or this desktop wi
     current.hostEndpointId='pc-key';
     assert.deepEqual(calls,[]);
     const moved = await performMove(live,first,'offer',[],()=>{});
-    assert.deepEqual(calls, [['pc','offer'],[target.id,'stage'],['pc','freeze'],[target.id,'activate']]);
+    assert.deepEqual(calls, [['pc','offer'],[target.id,'stage'],['pc','freeze'],[target.id,'activate'],['pc','acknowledgeActivation']]);
     assert.deepEqual(availableSteps(moved),['release']);
   }
 });

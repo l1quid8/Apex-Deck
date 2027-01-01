@@ -107,7 +107,14 @@ pub(crate) fn configure(
     );
     if configured
         .and_then(|route| match route {
-            None => enable_pairs(host, data, devices),
+            None => {
+                enable_pairs(host, data, devices)?;
+                #[cfg(target_os = "linux")]
+                if recover_owner(host).is_err() {
+                    tracing::warn!("Agent owner recovery refused. Check the administrator grant and current pairing.");
+                }
+                Ok(())
+            },
             Some(route) => enable(host, data, host_id, route, devices),
         })
         .is_err()
@@ -231,7 +238,30 @@ impl Identity for PairedIdentity {
 
 const CHANGED: &str = "The paired computer changed. Reconnect and review the move again.";
 
+#[cfg(target_os = "linux")]
+fn recover_owner(host: &Host) -> Result<(), String> {
+    use std::os::unix::fs::MetadataExt;
+    let path = Path::new("/etc/apex-deck/agent-owner.json");
+    if matches!(path.symlink_metadata(), Err(e) if e.kind() == std::io::ErrorKind::NotFound) {
+        return Ok(());
+    }
+    host.recover_agent_owner(|| {
+        let file = path.symlink_metadata().map_err(|_| CHANGED)?;
+        if !file.is_file() || file.nlink() != 1 {
+            return Err(CHANGED.into());
+        }
+        let bytes = apex_provenance::io::root_file_limit(path, 4096)?;
+        serde_json::from_slice(&bytes).map_err(|_| CHANGED.into())
+    })
+}
+
 impl Pairing for DesktopPairs {
+    #[cfg(target_os = "linux")]
+    fn recovery_uid(&self) -> Option<u32> {
+        // SAFETY: geteuid reads the daemon process identity, with no arguments.
+        Some(unsafe { libc::geteuid() })
+    }
+
     fn commit_creation(
         &self,
         peer: &DevicePeer,

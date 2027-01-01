@@ -18,9 +18,17 @@ Open **Agent location** on the active agent or choose **Choose another location*
 
 Choose **Return to previous location** and **Review return** to restore the previous copy using the desktop that coordinated that move. Finish work on the current machine and select new files to return. Deck verifies the latest chat, memory and selected files before the current machine stops. The previous copy stays locked until it receives the signed release. Previously active command schedules stay paused for review.
 
+After the destination saves an active copy, it sends a signed receipt for that exact move. Only then can the frozen machine drop duplicate chat and memory text. It keeps the identity locked, with request IDs, local-only details, files, spending and memory changes needed for a verified return. If the receipt is lost the full frozen copy stays in place. Local records and transfer checkpoints still take space.
+
 Once the restore is saved, Deck sends a signed receipt. The machine you left can then drop identical chat and memory from that visit while keeping the old identity locked. Local files and history with local-only details stay there. A lost receipt leaves the restored agent usable. A later confirmed move on the same route can retry the receipt.
 
-A paired desktop can only move agents it created or brought to that host. Older agents created remotely without a saved creator identity must be moved from their current machine’s desktop. A headless host with no such record cannot confirm a remote owner.
+## Recover an older agent on a headless Linux VPS
+
+An agent created before Deck recorded its desktop may have no controller. A full pairing alone cannot claim it. For an eligible agent, **Agent location → Authorize this desktop → VPS administrator instructions** shows a separate JSON grant for this agent and desktop. Opening it makes no change.
+
+1. The VPS administrator must verify the daemon user ID, host ID, public server and desktop endpoint IDs, agent ID and creation time, and current pairing revision independently against the installation and pairing records. Never put private keys or invitations in this file.
+2. Install the verified JSON as `/etc/apex-deck/agent-owner.json`, readable by the daemon. The file and all parent directories must be owned by root, without symlinks or group or other write access. Use a regular file with one link and at most 4096 bytes. Restart the daemon. A managed route cannot use recovery.
+3. Reconnect and choose **Check again**. After the destination picker appears, remove the grant file. The desktop stays recorded as controller for this agent. To revoke access, remove its pairing. A new grant cannot replace a saved creator, claim a transferred agent, or override sharing and privacy restrictions.
 
 ## Recover an interrupted move
 

@@ -234,5 +234,6 @@
 .assistant-transfer .agent-move-check{justify-self:center;border:0;background:none;color:var(--muted)}
 .assistant-transfer .agent-move-summary{border:1px solid var(--line);border-radius:8px;padding:10px 12px;background:var(--panel-2)}
 .assistant-transfer .agent-move-summary summary{cursor:pointer}
+.assistant-transfer .agent-move-summary :is(pre,code){white-space:pre-wrap;overflow-wrap:anywhere;user-select:text}
 .assistant-transfer .agent-move-summary ul{margin-top:8px;padding-left:18px}
 .assistant-transfer [role=alert]{color:var(--danger)}

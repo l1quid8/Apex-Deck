@@ -603,7 +603,31 @@ impl Copy {
         Ok(a)
     }
 
-    pub(super) fn restore(&self, a: &mut PersonalAssistant, paired: bool) -> Result<()> {
+    // The destination committed this exact portable snapshot. Keep enriched
+    // local rows, event/request receipts, fact links and deletion markers.
+    pub(super) fn fold_history(&self, a: &mut PersonalAssistant) {
+        let mut portable = self.messages.iter();
+        a.messages.retain(|m| portable.next() != Some(m));
+        for (event, saved) in a.events.iter_mut().zip(&self.events) {
+            if event == saved {
+                if let EventSource::Human { text, .. } = &mut event.source {
+                    text.clear();
+                }
+            }
+        }
+        for (fact, saved) in a.facts.iter_mut().zip(&self.facts) {
+            if fact.text == saved.text {
+                fact.text.clear();
+            }
+        }
+    }
+
+    pub(super) fn restore(
+        &self,
+        a: &mut PersonalAssistant,
+        paired: bool,
+        folded: bool,
+    ) -> Result<()> {
         self.verify()?;
         if self.charges.is_some() != paired {
             return Err(super::INVALID.into());
@@ -679,6 +703,8 @@ impl Copy {
         }
         super::save_receipts(&mut merged, &self.receipts)?;
         for event in &a.events {
+            let receipt_only = folded
+                && matches!(&event.source, EventSource::Human { text, view_context: None } if text.is_empty());
             if let Some(other) = merged
                 .events
                 .iter_mut()
@@ -687,9 +713,19 @@ impl Copy {
                 if other.id != event.id || other.request_id != event.request_id {
                     return Err("The machines disagree about a saved message receipt.".into());
                 }
-                *other = event.clone();
+                if !receipt_only {
+                    *other = event.clone();
+                }
             } else {
-                merged.events.push(event.clone());
+                let mut retained = event.clone();
+                if receipt_only {
+                    // A settled event can age out while away. Keep its request
+                    // identity without recreating an empty human prompt.
+                    retained.source = EventSource::Internal {
+                        what: "completed on previous machine".into(),
+                    };
+                }
+                merged.events.push(retained);
             }
         }
         for message in &mut merged.messages {

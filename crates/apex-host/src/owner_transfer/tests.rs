@@ -1457,11 +1457,18 @@ struct TrialPair {
 }
 
 impl Pairing for TrialPair {
+    fn recovery_uid(&self) -> Option<u32> {
+        Some(1000)
+    }
+
     fn commit_creation(&self, _: &DevicePeer, save: &mut dyn FnMut() -> Result<()>) -> Result<()> {
         save()
     }
 
-    fn endpoint(&self, _: Option<&DevicePeer>) -> Result<String> {
+    fn endpoint(&self, peer: Option<&DevicePeer>) -> Result<String> {
+        if peer.is_some_and(|p| p.revision != 1) {
+            return Err("Pairing changed".into());
+        }
         Ok(format!("{}-key", self.name))
     }
 
@@ -1978,6 +1985,13 @@ async fn losing_the_grant_at_activation_never_publishes_attachments() {
         )
         .unwrap_err();
     assert_eq!(error, "Pairing changed at commit");
+    assert!(!pair
+        .destination
+        .issued
+        .lock()
+        .unwrap()
+        .iter()
+        .any(|packet| packet.starts_with(&signed("activated:"))));
     assert!(!remote.data_dir().join("attachments").join(&target).exists());
     assert!(remote.personal_get(&target).is_err());
     assert_eq!(
@@ -2047,6 +2061,13 @@ async fn active_pc_forwards_to_vps_without_the_first_host_and_only_the_last_writ
         first.stage();
         first.freeze();
         let active = first.activate();
+        first.run(
+            Role::Source,
+            Request::AcknowledgeActivation {
+                approval: first.inspect(Role::Source).approval,
+                active: active.proof.unwrap(),
+            },
+        );
         let middle = active.target_id.clone().unwrap();
         let pc = first.remote();
         chat(&pc, &middle, "second", "from PC");
@@ -2112,7 +2133,15 @@ async fn active_pc_forwards_to_vps_without_the_first_host_and_only_the_last_writ
         assert_eq!(locked.approval.phase, Phase::Frozen);
         assert!(return_early().is_err());
         assert!(pc.personal_send(&middle, "late", "not delivered").is_err());
-        let target = second.activate().target_id.unwrap();
+        let activated = second.activate();
+        second.run(
+            Role::Source,
+            Request::AcknowledgeActivation {
+                approval: locked.approval,
+                active: activated.proof.unwrap(),
+            },
+        );
+        let target = activated.target_id.unwrap();
         let moved = third.personal_get(&target).unwrap();
         assert_eq!(moved.spent_today(personal::now()), 90);
         assert_eq!(moved.messages.last().unwrap().text, "Reply to from PC");
@@ -2141,6 +2170,12 @@ async fn active_pc_forwards_to_vps_without_the_first_host_and_only_the_last_writ
         first.restore();
         let returned = first.local().personal_get(ID).unwrap();
         assert_eq!(returned.facts.last().unwrap().text, "remember third");
+        assert!(returned.messages.iter().any(|m| m.text == "from laptop"));
+        assert!(returned
+            .messages
+            .iter()
+            .any(|m| m.text == "Reply to from PC"));
+        assert!(returned.events.iter().any(|e| matches!(&e.source, personal::EventSource::Human { text, .. } if text == "from laptop")));
         assert_eq!(returned.spent_today(personal::now()), 150);
         let file = returned
             .messages
@@ -2252,4 +2287,189 @@ async fn only_creator_can_export_a_remote_agent_and_large_offers_fit_local_recei
         .unwrap()
         .archived_at
         .is_none());
+}
+
+#[tokio::test]
+async fn three_host_loops_fold_only_after_exact_activation_and_keep_old_ids_locked() {
+    let mut pair = Pair::new();
+    pair.paired = true;
+    let hosts = ["laptop", "server", "vps"];
+    let keys = [
+        pair.source.clone(),
+        pair.destination.clone(),
+        Arc::new(TestSigner::default()),
+    ];
+    for (i, signer) in keys.iter().enumerate() {
+        signer.serial.store(100 * (i + 1), Ordering::SeqCst);
+    }
+    let body = "a".repeat(12000);
+    chat(&pair.local(), ID, "large", &body);
+    pair.local().personal_memory_add(ID, "remember me").unwrap();
+    let profile = pair.local().personal_get(ID).unwrap().profile;
+    let mut previous = None;
+    for i in 0..9 {
+        let from = i % 3;
+        let to = (i + 1) % 3;
+        pair.source = keys[from].clone();
+        pair.destination = keys[to].clone();
+        pair.route.source_host_id = hosts[from].into();
+        pair.route.destination_host_id = hosts[to].into();
+        pair.route.source_endpoint_id = format!("{}-key", hosts[from]);
+        pair.route.destination_endpoint_id = format!("{}-key", hosts[to]);
+        let remote = pair.remote();
+        // On the third hop the original assistant is frozen. Select a
+        // configured provider from the actual destination picker each time.
+        if i < 3 {
+            remote
+                .store()
+                .save_session(&json!({"profiles":[profile]}))
+                .unwrap();
+        }
+        let choices = remote
+            .transfer_command(
+                Request::Locations,
+                Some(hosts[to].into()),
+                Some(device("paired-client")),
+            )
+            .unwrap();
+        pair.route.profile_assistant_id = choices["providers"][0]["id"].as_str().unwrap().into();
+        pair.offer();
+        pair.stage();
+        let frozen = pair.freeze();
+        let active = pair.activate();
+        let proof = active.proof.unwrap();
+        let ack = |active| Request::AcknowledgeActivation {
+            approval: frozen.approval.clone(),
+            active,
+        };
+        let local = pair.local();
+        let id = &pair.route.source_assistant_id;
+        let mut forged = proof.clone();
+        forged.body.push(' ');
+        for wrong in previous.take().into_iter().chain([forged]) {
+            assert!(local.transfer_command(ack(wrong), None, None).is_err());
+        }
+        assert!(!local.personal_get(id).unwrap().messages.is_empty());
+        pair.run(Role::Source, ack(proof.clone()));
+        assert!(local
+            .transfer_command(ack(proof.clone()), None, None)
+            .is_err());
+        assert!(pair.inspect(Role::Source).proof.is_none());
+        assert!(local.personal_send(id, "late", "stale").is_err());
+        let saved = local.store().personal().unwrap().unwrap();
+        assert!(!serde_json::to_string(&saved).unwrap().contains(&body));
+        let target = active.target_id.unwrap();
+        let writer = remote.personal_get(&target).unwrap();
+        assert!(writer.messages.iter().any(|m| m.text == body));
+        assert_eq!(writer.facts[0].text, "remember me");
+        previous = Some(proof);
+        pair.route.source_assistant_id = target;
+    }
+}
+
+#[tokio::test]
+async fn operator_recovery_requires_exact_unclaimed_agent_and_current_pairing() {
+    let mut pair = Pair::new();
+    pair.paired = true;
+    pair.route.controller = Some(Controller::Destination);
+    pair.route.source_endpoint_id = "laptop-key".into();
+    let host = pair.local();
+    let locations = |client| {
+        host.transfer_command(
+            Request::Locations,
+            Some("laptop".into()),
+            Some(device(client)),
+        )
+        .unwrap()
+    };
+    let original = locations("paired-client");
+    assert_eq!(original["movable"], json!([]));
+    let template = original["recovery"][0].clone();
+    let grant = |v| serde_json::from_value(v).map_err(|_| INVALID.to_owned());
+    let other = locations("other")["recovery"][0].clone();
+    for (key, value) in [
+        ("uid", json!(1001)),
+        ("hostId", json!("elsewhere")),
+        ("endpointId", json!("wrong")),
+        ("createdAt", json!(42)),
+        ("assistantId", json!("unknown")),
+        ("pairingRevision", json!(2)),
+        ("unexpected", json!(true)),
+    ] {
+        let mut wrong = template.clone();
+        wrong[key] = value;
+        assert!(host.recover_agent_owner(|| grant(wrong.clone())).is_err());
+    }
+    let first = std::cell::Cell::new(true);
+    assert!(host
+        .recover_agent_owner(|| grant(if first.replace(false) {
+            template.clone()
+        } else {
+            other.clone()
+        }))
+        .is_err());
+    assert_eq!(locations("paired-client")["movable"], json!([]));
+    host.recover_agent_owner(|| grant(template.clone()))
+        .unwrap();
+    assert_eq!(locations("paired-client")["movable"], json!([ID]));
+    assert_eq!(locations("other")["recovery"], json!([]));
+    assert!(host.recover_agent_owner(|| grant(other.clone())).is_err());
+    assert_eq!(locations("other")["movable"], json!([]));
+    pair.offer();
+    pair.stage();
+    pair.freeze();
+    let target = pair.activate().target_id.unwrap();
+    assert!(pair
+        .remote()
+        .personal_get(&target)
+        .unwrap()
+        .archived_at
+        .is_none());
+}
+
+#[tokio::test]
+async fn compacted_return_preserves_local_links_and_rotated_request_identity() {
+    let mut pair = Pair::new();
+    pair.paired = true;
+    let local = pair.local();
+    chat(&local, ID, "pruned", "older");
+    chat(&local, ID, "kept", "newer");
+    let path = local.save_attachment(ID, "keep.txt", b"private").unwrap();
+    let line = format!("Attached file: {path}");
+    chat(&local, ID, "local", &line);
+    local.personal_memory_add(ID, "memory").unwrap();
+    pair.offer();
+    pair.stage();
+    let approval = pair.freeze().approval;
+    let active = pair.activate();
+    let target = active.target_id.unwrap();
+    pair.run(
+        Role::Source,
+        Request::AcknowledgeActivation {
+            approval,
+            active: active.proof.unwrap(),
+        },
+    );
+    let locked = local.personal_get(ID).unwrap();
+    assert!(locked.messages.iter().any(|m| m.text == line));
+    assert!(locked.facts[0].text.is_empty());
+    pair.remote()
+        .change_assistant(&target, |a| {
+            let event = a.events.remove(0);
+            a.messages
+                .retain(|m| m.event_id.as_ref() != Some(&event.id));
+            Ok(())
+        })
+        .unwrap();
+    pair.release();
+    pair.restore();
+    let returned = local.personal_get(ID).unwrap();
+    assert!(returned.events.iter().any(|e| e.request_id == "pruned"));
+    assert!(returned
+        .events
+        .iter()
+        .any(|e| matches!(&e.source, personal::EventSource::Human {text, ..} if text == "newer")));
+    assert!(returned.messages.iter().any(|m| m.text == line));
+    assert_eq!(returned.facts[0].text, "memory");
+    assert_eq!(std::fs::read(path).unwrap(), b"private");
 }
