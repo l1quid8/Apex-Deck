@@ -16,8 +16,8 @@ jobs:
   # request. It cannot use an `on.pull_request.paths` filter for that: a workflow
   # that never runs creates no check run, and the required check then waits
   # forever, blocking every pull request that touches nothing phone-related.
-  # Decide here instead and let `iphone` report a skipped status, which satisfies
-  # a required check ("successful, skipped, or neutral").
+  # Skip both Mac jobs for unrelated PRs. The required check below verifies
+  # that the filter succeeded and both jobs reported the expected result.
   changes:
     runs-on: ubuntu-latest
     timeout-minutes: 5
@@ -39,7 +39,29 @@ jobs:
           HEAD: ${{ github.event.pull_request.head.sha }}
         run: node scripts/ci-changes.mjs --workflow iphone --github-output "$GITHUB_OUTPUT"
 
-  # Wiseup2Riseup's Mac when its runner is online, GitHub's macos-latest otherwise.
+  # The self-hosted runner is a LaunchDaemon with no desktop session. Electron
+  # needs WindowServer even for a hidden BrowserWindow.
+  electron:
+    name: Phone Electron test
+    needs: changes
+    if: needs.changes.outputs.phone == 'true'
+    runs-on: macos-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - run: npm ci
+      - name: Test phone Unified Computer Use against macOS fixture daemons
+        run: |
+          cargo build --locked -p apex-daemon --features test-support --bin apex-daemon-fixture
+          node --experimental-strip-types --test tests/phone-computer-use.test.mjs
+
+  # The Swift checks and unsigned builds can use the headless Mac when idle.
   pick-runner:
     needs: changes
     if: needs.changes.outputs.phone == 'true'
@@ -48,7 +70,8 @@ jobs:
       hosted: macos-latest
     secrets: inherit
 
-  iphone:
+  build:
+    name: Build iPhone apps
     needs: [changes, pick-runner]
     if: needs.changes.outputs.phone == 'true'
     runs-on: ${{ fromJSON(needs.pick-runner.outputs.runner) }}
@@ -92,10 +115,6 @@ jobs:
         with:
           workspaces: crates/iroh-mobile
       - run: npm ci
-      - name: Test phone Unified Computer Use against macOS fixture daemons
-        run: |
-          cargo build --locked -p apex-daemon --features test-support --bin apex-daemon-fixture
-          node --experimental-strip-types --test tests/phone-computer-use.test.mjs
       # Its Swift checks need a Mac, so the Linux and Windows jobs skip them.
       - name: Test the share inbox
         run: node --experimental-strip-types --test tests/phone-share-inbox.test.mjs
@@ -127,3 +146,27 @@ jobs:
           CODE_SIGNING_ALLOWED=NO
       - name: Mark Xcode build data as complete
         run: rm -f "$RUNNER_TOOL_CACHE/iphone-derived-data.in-progress"
+
+  # Keep the branch protection check named `iphone` even if a dependency fails.
+  iphone:
+    needs: [changes, pick-runner, electron, build]
+    if: always()
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Verify iPhone jobs
+        env:
+          CHANGES: ${{ needs.changes.result }}
+          PHONE: ${{ needs.changes.outputs.phone }}
+          PICKER: ${{ needs.pick-runner.result }}
+          ELECTRON: ${{ needs.electron.result }}
+          BUILD: ${{ needs.build.result }}
+        run: |
+          echo "changes=$CHANGES phone=$PHONE picker=$PICKER electron=$ELECTRON build=$BUILD"
+          case "$PHONE" in
+            true) expected=success ;;
+            false) expected=skipped ;;
+            *) exit 1 ;;
+          esac
+          [[ "$CHANGES" == success && "$PICKER" == "$expected" &&
+             "$ELECTRON" == "$expected" && "$BUILD" == "$expected" ]]
