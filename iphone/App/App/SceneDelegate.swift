@@ -2,6 +2,9 @@ import UIKit
 import WebKit
 import Capacitor
 import ApexRemote
+import CryptoKit
+import DeviceCheck
+import Security
 
 #if DEBUG
 enum DevServerConfig {
@@ -248,8 +251,390 @@ public class ApexAppInfoPlugin: CAPPlugin, CAPBridgedPlugin {
     }
 }
 
+/// Persists the hardware-backed App Attest key ID and gateway-signed key certificate
+/// in the device-only Keychain (never synced via iCloud, since Secure Enclave keys are
+/// non-exportable and bound to this physical iPhone).
+private struct ApexAppAttestCredential: Codable {
+    let keyId: String
+    let attestCert: String
+}
+
+private enum ApexAppAttestKeychain {
+    private static let service = "ai.apexdeck.push.appattest.v1"
+
+    private static func baseQuery(account: String) -> [String: Any] {
+        [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: service,
+            kSecAttrAccount as String: account,
+        ]
+    }
+
+    static func load(account: String) -> ApexAppAttestCredential? {
+        var query = baseQuery(account: account)
+        query[kSecReturnData as String] = true
+        query[kSecMatchLimit as String] = kSecMatchLimitOne
+        var item: CFTypeRef?
+        let status = SecItemCopyMatching(query as CFDictionary, &item)
+        guard status == errSecSuccess, let data = item as? Data else {
+            return nil
+        }
+        return try? JSONDecoder().decode(ApexAppAttestCredential.self, from: data)
+    }
+
+    static func save(_ credential: ApexAppAttestCredential, account: String) {
+        guard let data = try? JSONEncoder().encode(credential) else { return }
+        let query = baseQuery(account: account)
+        let updateAttrs: [String: Any] = [
+            kSecValueData as String: data,
+            kSecAttrAccessible as String: kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly,
+        ]
+        let status = SecItemUpdate(query as CFDictionary, updateAttrs as CFDictionary)
+        if status == errSecItemNotFound {
+            var addQuery = query
+            addQuery[kSecValueData as String] = data
+            addQuery[kSecAttrAccessible as String] = kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly
+            _ = SecItemAdd(addQuery as CFDictionary, nil)
+        }
+    }
+
+    static func clear(account: String) {
+        _ = SecItemDelete(baseQuery(account: account) as CFDictionary)
+    }
+}
+
+private struct ApexAppAttestChallenge {
+    let challenge: String
+    let challengeToken: String
+}
+
+private struct ApexPushGatewayResponse {
+    let statusCode: Int
+    let receipt: String?
+    let expiresAt: Int64?
+    let topic: String?
+    let attestCert: String?
+    let appAttestVerified: Bool?
+    let errorCode: String?
+}
+
+private struct ApexPushGatewayGrant: Sendable {
+    let receipt: String
+    let expiresAt: Int64
+    let topic: String
+    let appAttestVerified: Bool?
+
+    func toPluginResult() -> [String: Any] {
+        var out: [String: Any] = [
+            "receipt": receipt,
+            "expiresAt": expiresAt,
+            "topic": topic,
+        ]
+        if let appAttestVerified {
+            out["appAttestVerified"] = appAttestVerified
+        }
+        return out
+    }
+}
+
+private enum ApexPushGatewayError: LocalizedError {
+    case message(String)
+    case challengeUnavailable
+
+    var errorDescription: String? {
+        switch self {
+        case .message(let text): return text
+        case .challengeUnavailable: return "Push gateway challenge endpoint is unavailable."
+        }
+    }
+}
+
+/// Serializes App Attest key generation, initial attestation, Keychain updates, and
+/// follow-up assertions so concurrent host registrations share one attested device key.
+private actor ApexAppAttestCoordinator {
+    static let shared = ApexAppAttestCoordinator()
+
+    private static let challengeURL = URL(string: "https://push.apexdeck.ai/v1/attest/challenge")!
+    private static let registerURL = URL(string: "https://push.apexdeck.ai/v1/register")!
+    private static let supportedPushTopics: Set<String> = [
+        "dev.apexdeck.phone",
+        "dev.apexdeck.phone.nightly",
+    ]
+    private static let session: URLSession = {
+        let config = URLSessionConfiguration.ephemeral
+        config.timeoutIntervalForRequest = 15
+        config.timeoutIntervalForResource = 25
+        config.httpCookieAcceptPolicy = .never
+        config.httpShouldSetCookies = false
+        config.urlCache = nil
+        return URLSession(configuration: config)
+    }()
+
+    func register(
+        hostKey: String,
+        deviceToken: String,
+        bundleId: String,
+        gatewayBase: String
+    ) async throws -> ApexPushGatewayGrant {
+        let attestService = DCAppAttestService.shared
+        guard attestService.isSupported else {
+            return try await sendUnattestedRegister(
+                hostKey: hostKey,
+                deviceToken: deviceToken,
+                bundleId: bundleId
+            )
+        }
+
+        let challenge: ApexAppAttestChallenge
+        do {
+            challenge = try await fetchChallenge()
+        } catch ApexPushGatewayError.challengeUnavailable {
+            // Rollout compatibility: if the gateway has not deployed /v1/attest/challenge yet,
+            // fall back cleanly to unattested registration.
+            return try await sendUnattestedRegister(
+                hostKey: hostKey,
+                deviceToken: deviceToken,
+                bundleId: bundleId
+            )
+        }
+
+        let keychainAccount = "\(bundleId)|\(gatewayBase)"
+        var activeChallenge = challenge
+
+        if let existing = ApexAppAttestKeychain.load(account: keychainAccount) {
+            let clientDataHash = Self.registerClientDataHash(
+                challenge: activeChallenge.challenge,
+                hostKey: hostKey,
+                deviceToken: deviceToken,
+                topic: bundleId
+            )
+            do {
+                let assertion = try await attestService.generateAssertion(
+                    existing.keyId,
+                    clientDataHash: clientDataHash
+                )
+                let response = try await sendRegister(
+                    hostKey: hostKey,
+                    deviceToken: deviceToken,
+                    bundleId: bundleId,
+                    appAttest: [
+                        "mode": "assertion",
+                        "keyId": existing.keyId,
+                        "attestCert": existing.attestCert,
+                        "challengeToken": activeChallenge.challengeToken,
+                        "assertion": assertion.base64EncodedString(),
+                    ]
+                )
+                if let resolved = Self.resolveSuccess(response, fallbackTopic: bundleId) {
+                    return resolved
+                }
+                if response.statusCode == 403 && response.errorCode == "APP_ATTEST_REATTEST_REQUIRED" {
+                    ApexAppAttestKeychain.clear(account: keychainAccount)
+                    activeChallenge = try await fetchChallenge()
+                } else {
+                    throw ApexPushGatewayError.message("Push gateway answered \(response.statusCode).")
+                }
+            } catch let dcError as DCError where dcError.code == .invalidKey || dcError.code == .invalidInput {
+                // Reinstall or development -> TestFlight environment change invalidated the cached key.
+                ApexAppAttestKeychain.clear(account: keychainAccount)
+            } catch let dcError as DCError where dcError.code == .featureUnsupported {
+                return try await sendUnattestedRegister(
+                    hostKey: hostKey,
+                    deviceToken: deviceToken,
+                    bundleId: bundleId
+                )
+            }
+        }
+
+        // Initial attestation (or single self-healing retry after clearing stale key/cert).
+        let keyId: String
+        let attestationObject: Data
+        do {
+            keyId = try await attestService.generateKey()
+            let clientDataHash = Self.registerClientDataHash(
+                challenge: activeChallenge.challenge,
+                hostKey: hostKey,
+                deviceToken: deviceToken,
+                topic: bundleId
+            )
+            attestationObject = try await attestService.attestKey(keyId, clientDataHash: clientDataHash)
+        } catch let dcError as DCError where dcError.code == .featureUnsupported {
+            return try await sendUnattestedRegister(
+                hostKey: hostKey,
+                deviceToken: deviceToken,
+                bundleId: bundleId
+            )
+        } catch {
+            throw ApexPushGatewayError.message("App Attest failed.")
+        }
+
+        let response = try await sendRegister(
+            hostKey: hostKey,
+            deviceToken: deviceToken,
+            bundleId: bundleId,
+            appAttest: [
+                "mode": "attest",
+                "keyId": keyId,
+                "challengeToken": activeChallenge.challengeToken,
+                "attestationObject": attestationObject.base64EncodedString(),
+            ]
+        )
+        guard let resolved = Self.resolveSuccess(response, fallbackTopic: bundleId) else {
+            throw ApexPushGatewayError.message("Push gateway answered \(response.statusCode).")
+        }
+        if let attestCert = response.attestCert, !attestCert.isEmpty {
+            ApexAppAttestKeychain.save(
+                ApexAppAttestCredential(keyId: keyId, attestCert: attestCert),
+                account: keychainAccount
+            )
+        }
+        return resolved
+    }
+
+    private static func registerClientDataHash(
+        challenge: String,
+        hostKey: String,
+        deviceToken: String,
+        topic: String
+    ) -> Data {
+        let canonical = "apex-push-register-v1\n\(challenge)\n\(hostKey)\n\(deviceToken)\n\(topic)\n0"
+        return Data(SHA256.hash(data: Data(canonical.utf8)))
+    }
+
+    private func fetchChallenge() async throws -> ApexAppAttestChallenge {
+        var request = URLRequest(url: Self.challengeURL)
+        request.httpMethod = "POST"
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        request.httpBody = Data("{}".utf8)
+
+        let (data, response): (Data, URLResponse)
+        do {
+            (data, response) = try await Self.session.data(for: request)
+        } catch {
+            throw ApexPushGatewayError.message("Could not reach push gateway.")
+        }
+        guard let http = response as? HTTPURLResponse else {
+            throw ApexPushGatewayError.message("Invalid push gateway response.")
+        }
+        if http.statusCode == 404 {
+            throw ApexPushGatewayError.challengeUnavailable
+        }
+        guard http.statusCode == 200,
+              let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              (json["ok"] as? Bool) == true,
+              let challenge = json["challenge"] as? String, !challenge.isEmpty,
+              let challengeToken = json["challengeToken"] as? String, !challengeToken.isEmpty else {
+            throw ApexPushGatewayError.message("Push gateway challenge answered \(http.statusCode).")
+        }
+        return ApexAppAttestChallenge(challenge: challenge, challengeToken: challengeToken)
+    }
+
+    private func sendUnattestedRegister(
+        hostKey: String,
+        deviceToken: String,
+        bundleId: String
+    ) async throws -> ApexPushGatewayGrant {
+        let response = try await sendRegister(
+            hostKey: hostKey,
+            deviceToken: deviceToken,
+            bundleId: bundleId,
+            appAttest: nil
+        )
+        guard let resolved = Self.resolveSuccess(response, fallbackTopic: bundleId) else {
+            throw ApexPushGatewayError.message("Push gateway answered \(response.statusCode).")
+        }
+        return resolved
+    }
+
+    private func sendRegister(
+        hostKey: String,
+        deviceToken: String,
+        bundleId: String,
+        appAttest: [String: Any]?
+    ) async throws -> ApexPushGatewayResponse {
+        var payload: [String: Any] = [
+            "hostKey": hostKey,
+            "deviceToken": deviceToken,
+            "topic": bundleId,
+            "sandbox": false,
+        ]
+        if let appAttest {
+            payload["appAttest"] = appAttest
+        }
+        guard let body = try? JSONSerialization.data(withJSONObject: payload) else {
+            throw ApexPushGatewayError.message("Could not encode push gateway request.")
+        }
+
+        var request = URLRequest(url: Self.registerURL)
+        request.httpMethod = "POST"
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        request.httpBody = body
+
+        let (data, response): (Data, URLResponse)
+        do {
+            (data, response) = try await Self.session.data(for: request)
+        } catch {
+            throw ApexPushGatewayError.message("Could not reach push gateway.")
+        }
+        guard let http = response as? HTTPURLResponse else {
+            throw ApexPushGatewayError.message("Invalid push gateway response.")
+        }
+
+        let json = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any]
+        let ok = (json?["ok"] as? Bool) == true
+        let receipt = ok ? (json?["receipt"] as? String) : nil
+        let rawExpiresAt = ok ? (json?["expiresAt"] as? NSNumber) : nil
+        let expiresAt: Int64? = {
+            guard let rawExpiresAt, CFGetTypeID(rawExpiresAt) != CFBooleanGetTypeID(),
+                  let value = Int64(exactly: rawExpiresAt), value > 0 else {
+                return nil
+            }
+            return value
+        }()
+        let topic = (json?["topic"] as? String).flatMap { Self.supportedPushTopics.contains($0) ? $0 : nil }
+        let attestCert = ok ? (json?["attestCert"] as? String) : nil
+        let appAttestVerified: Bool? = {
+            guard ok,
+                  let raw = json?["appAttestVerified"] as? NSNumber,
+                  CFGetTypeID(raw) == CFBooleanGetTypeID() else {
+                return nil
+            }
+            return raw.boolValue
+        }()
+        let errorCode = json?["code"] as? String
+
+        return ApexPushGatewayResponse(
+            statusCode: http.statusCode,
+            receipt: receipt,
+            expiresAt: expiresAt,
+            topic: topic,
+            attestCert: attestCert,
+            appAttestVerified: appAttestVerified,
+            errorCode: errorCode
+        )
+    }
+
+    private static func resolveSuccess(
+        _ response: ApexPushGatewayResponse,
+        fallbackTopic: String
+    ) -> ApexPushGatewayGrant? {
+        guard response.statusCode == 200,
+              let receipt = response.receipt, !receipt.isEmpty,
+              let expiresAt = response.expiresAt else {
+            return nil
+        }
+        return ApexPushGatewayGrant(
+            receipt: receipt,
+            expiresAt: expiresAt,
+            topic: response.topic ?? fallbackTopic,
+            appAttestVerified: response.appAttestVerified
+        )
+    }
+}
+
 /// Handles direct native HTTPS registration with the stateless APNs push gateway,
-/// pinning the sealed iOS bundle topic and bypassing WKWebView CORS.
+/// pinning the sealed iOS bundle topic, attaching Apple App Attest proofs on physical
+/// devices, and bypassing WKWebView CORS.
 @objc(ApexPushGatewayPlugin)
 public class ApexPushGatewayPlugin: CAPPlugin, CAPBridgedPlugin {
     public let identifier = "ApexPushGatewayPlugin"
@@ -259,20 +644,10 @@ public class ApexPushGatewayPlugin: CAPPlugin, CAPBridgedPlugin {
     ]
 
     private static let pushGatewayBase = "https://push.apexdeck.ai"
-    private static let pushGatewayRegisterURL = URL(string: "https://push.apexdeck.ai/v1/register")!
     private static let supportedPushTopics: Set<String> = [
         "dev.apexdeck.phone",
         "dev.apexdeck.phone.nightly",
     ]
-    private static let pushGatewaySession: URLSession = {
-        let config = URLSessionConfiguration.ephemeral
-        config.timeoutIntervalForRequest = 10
-        config.timeoutIntervalForResource = 15
-        config.httpCookieAcceptPolicy = .never
-        config.httpShouldSetCookies = false
-        config.urlCache = nil
-        return URLSession(configuration: config)
-    }()
 
     private static func isLowerHex(_ value: String) -> Bool {
         !value.isEmpty && value.unicodeScalars.allSatisfy { scalar in
@@ -309,49 +684,19 @@ public class ApexPushGatewayPlugin: CAPPlugin, CAPBridgedPlugin {
             }
         }
 
-        let payload: [String: Any] = [
-            "hostKey": hostKey,
-            "deviceToken": deviceToken,
-            "topic": bundleId,
-            "sandbox": false,
-        ]
-        guard let body = try? JSONSerialization.data(withJSONObject: payload) else {
-            call.reject("Could not encode push gateway request.")
-            return
+        Task {
+            do {
+                let grant = try await ApexAppAttestCoordinator.shared.register(
+                    hostKey: hostKey,
+                    deviceToken: deviceToken,
+                    bundleId: bundleId,
+                    gatewayBase: Self.pushGatewayBase
+                )
+                call.resolve(grant.toPluginResult())
+            } catch {
+                call.reject(error.localizedDescription)
+            }
         }
-
-        var request = URLRequest(url: Self.pushGatewayRegisterURL)
-        request.httpMethod = "POST"
-        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        request.httpBody = body
-
-        Self.pushGatewaySession.dataTask(with: request) { data, response, error in
-            if error != nil {
-                call.reject("Could not reach push gateway.")
-                return
-            }
-            guard let http = response as? HTTPURLResponse else {
-                call.reject("Invalid push gateway response.")
-                return
-            }
-            guard http.statusCode == 200,
-                  let data,
-                  let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-                  (json["ok"] as? Bool) == true,
-                  let receipt = json["receipt"] as? String, !receipt.isEmpty,
-                  let rawExpiresAt = json["expiresAt"] as? NSNumber,
-                  CFGetTypeID(rawExpiresAt) != CFBooleanGetTypeID(),
-                  let expiresAt = Int64(exactly: rawExpiresAt), expiresAt > 0 else {
-                call.reject("Push gateway answered \(http.statusCode).")
-                return
-            }
-            let topic = (json["topic"] as? String).flatMap { Self.supportedPushTopics.contains($0) ? $0 : nil } ?? bundleId
-            call.resolve([
-                "receipt": receipt,
-                "expiresAt": expiresAt,
-                "topic": topic,
-            ])
-        }.resume()
     }
 }
 
