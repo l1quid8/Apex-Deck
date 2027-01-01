@@ -1495,3 +1495,43 @@ async fn code_mode_aggregate_never_rounds_overflowed_json_integers_into_a_result
     }
     std::fs::remove_dir_all(dir).unwrap();
 }
+
+#[tokio::test]
+async fn code_mode_aggregate_keeps_decimal_cancellation_and_never_rounds_a_group_across_a_threshold() {
+    let dir = scratch("aggregate-precision");
+    let tools = toolbox(&dir);
+    let answers = approver(Decision::Reject);
+    let mut turn = Turn::new(&tools, Access::Read, false, Access::Read, &answers, &|_| {});
+    for (values, expected) in [
+        ("1.2 -0.2", json!(1)),
+        ("3.2 -0.2", json!(3)),
+        ("0.1 0.2 -0.3", json!(0)),
+        ("-5 0.875 0.25", json!(-3.875)),
+        ("1 -0.25", json!(0.75)),
+        ("2.5 -4.75", json!(-2.25)),
+        ("1e-7 2e-7", json!(3e-7)),
+        ("9007199254740993e0 -9007199254740992", Value::Null),
+        ("2251799813685248 0.75", Value::Null),
+        ("2251799813685248 0.625", Value::Null),
+        ("2251799813685248 0.5", json!(2251799813685248.5)),
+    ] {
+        let rows = values.split_whitespace()
+            .map(|v| format!(r#"{{"key":"one","n":{v}}}"#))
+            .collect::<Vec<_>>().join("\n");
+        std::fs::write(dir.join("data"), rows).unwrap();
+        for grouped in [false, true] {
+            let mut query = json!({"files":["data"],"prefix":"","sum":"n"});
+            if grouped {
+                query["groupBy"] = json!("key");
+                query["having"] = json!({"lt":2251799813685249u64});
+            }
+            let result = turn.run(&call("deck_code_mode", json!({"aggregate":query}))).await;
+            let report: Value = serde_json::from_str(&result.text).expect(&result.text);
+            let count = if grouped { 1 } else { values.split_whitespace().count() };
+            let output = if expected.is_null() { Value::Null } else { json!({"count":count,"total":expected}) };
+            assert_eq!(report["output"], output, "{values}, grouped={grouped}: {}", result.text);
+            assert_eq!(report["status"] == "partial", expected.is_null());
+        }
+    }
+    std::fs::remove_dir_all(dir).unwrap();
+}

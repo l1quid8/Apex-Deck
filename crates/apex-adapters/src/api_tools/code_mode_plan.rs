@@ -537,50 +537,75 @@ fn compare_numbers(left: &Number, right: &Number) -> Ordering {
     }
 }
 
-// serde_json falls back to f64 for integers outside i64/u64. In that
-// range a rounded value can silently change a sum, key or ordering.
+// At 2^53 a floating input can already be a rounded adjacent integer,
+// e.g. 9007199254740993e0. Plain JSON integers retain their full range.
 fn check_number(value: &Number) -> Result<(), String> {
-    if value.is_f64() && value.as_f64().unwrap().abs() > (1u64 << 53) as f64 {
+    if value.is_f64() && value.as_f64().unwrap().abs() >= (1u64 << 53) as f64 {
         return Err("number outside the supported exact range; use i64 or u64 integers".into());
     }
     Ok(())
 }
 
-// Keep integer contributions separate even when fractional rows occur.
-// The bounded input cannot overflow an i128 subtotal of i64/u64 values.
+// Add the canonical decimals of parsed JSON numbers with a checked i128
+// coefficient. Keep integer-only rows allocation-free. Rounding a group
+// subtotal before applying a threshold could change which groups qualify.
 #[derive(Default)]
 struct NumericTotal {
-    whole: i128,
-    fraction: f64,
+    coefficient: i128,
+    places: u32,
 }
 
 impl NumericTotal {
+    const RANGE: &'static str = "sum exceeds supported precision. Narrow the range or use integer units";
+
     fn add(&mut self, value: &Number) -> Result<(), String> {
-        if let Some(n) = value.as_i128() {
-            self.whole += n;
+        let (coefficient, places) = if let Some(n) = value.as_i128() {
+            (n, 0)
         } else {
             check_number(value)?;
-            let n = value.as_f64().expect("JSON numbers are finite");
-            self.whole += n.trunc() as i128;
-            self.fraction += n.fract();
+            // f64 Display uses decimal notation even for very small numbers.
+            let text = value.as_f64().unwrap().to_string();
+            let places = text.split_once('.').map_or(0, |(_, tail)| tail.len() as u32);
+            (text.replace('.', "").parse::<i128>().map_err(|_| Self::RANGE)?, places)
+        };
+        if coefficient == 0 {
+            return Ok(());
+        }
+        let scale = self.places.max(places);
+        let align = |n: i128, from: u32| {
+            if n == 0 || from == scale {
+                return Ok(n);
+            }
+            let factor = 10_i128.checked_pow(scale - from).ok_or(Self::RANGE)?;
+            n.checked_mul(factor).ok_or(Self::RANGE)
+        };
+        self.coefficient = align(self.coefficient, self.places)?
+            .checked_add(align(coefficient, places)?)
+            .ok_or(Self::RANGE)?;
+        self.places = if self.coefficient == 0 { 0 } else { scale };
+        while self.places > 0 && self.coefficient % 10 == 0 {
+            self.coefficient /= 10;
+            self.places -= 1;
         }
         Ok(())
     }
 
     fn finish(self) -> Result<Number, String> {
-        let whole = self.whole + self.fraction.trunc() as i128;
-        let fraction = self.fraction.fract();
-        if fraction == 0.0 {
-            return Number::from_i128(whole)
+        if self.places == 0 {
+            return Number::from_i128(self.coefficient)
                 .ok_or_else(|| "the total is outside the supported JSON numeric range".into());
         }
-        // A small fraction can disappear below the adjacent float spacing
-        // even when the whole number itself is exactly representable.
-        let total = whole as f64 + fraction;
-        if whole.abs() >= 1i128 << 52 || total == whole as f64 {
-            return Err("mixed total is too large to preserve fractional precision".into());
+        let places = self.places as usize;
+        let mut exact = format!("{:0width$}", self.coefficient.unsigned_abs(), width = places + 1);
+        exact.insert(exact.len() - places, '.');
+        if self.coefficient < 0 {
+            exact.insert(0, '-');
         }
-        serde_json::from_str(&total.to_string()).map_err(|_| "the total overflowed".into())
+        let result = exact.parse::<f64>().map_err(|_| Self::RANGE)?;
+        if result.to_string() != exact {
+            return Err(Self::RANGE.into());
+        }
+        Number::from_f64(result).ok_or_else(|| Self::RANGE.into())
     }
 }
 
@@ -871,6 +896,17 @@ mod aggregation_tests {
     use super::*;
 
     #[test]
+    fn decimal_alignment_is_checked_and_cancellation_releases_the_scale() {
+        let sum = |rows: Value| filter(&rows, &json!({"op":"sum"}));
+        assert_eq!(sum(json!([1e-100, -1e-100, 2])).unwrap(), 2);
+        assert_eq!(sum(json!([2, -2, 1e-100])).unwrap(), json!(1e-100));
+        assert_eq!(sum(json!([0.03, -0.25, -0.1])).unwrap(), json!(-0.32));
+        for rows in [json!([1, 1e-100]), json!([1e-100, 1]), json!([u64::MAX, 1e-20])] {
+            assert!(sum(rows).unwrap_err().contains("precision"));
+        }
+    }
+
+    #[test]
     fn summing_qualifying_groups_preserves_large_integers() {
         let rows = json!([{"k":"a","n":9_007_199_254_740_993_u64},{"k":"b","n":4}]);
         let ops = json!([
@@ -891,8 +927,13 @@ mod aggregation_tests {
         for (cmp, threshold, expected) in [
             (
                 "gt",
-                json!(edge as f64),
+                json!(edge),
                 json!([{"x":edge + 1},{"x":u64::MAX}]),
+            ),
+            (
+                "gt",
+                json!((edge - 1) as f64),
+                json!([{"x":edge + 1},{"x":edge},{"x":u64::MAX}]),
             ),
             (
                 "gte",
@@ -907,12 +948,15 @@ mod aggregation_tests {
             validate_pipe(Some(&json!([op]))).unwrap();
             assert_eq!(filter(&rows, &op).unwrap(), expected);
         }
+        let ambiguous = json!({"op":"fieldCompare","cmp":"gt","field":"x","value":edge as f64});
+        assert!(filter(&rows, &ambiguous).is_err());
         let op = json!({"op":"fieldCompare","cmp":"gt","field":"x","value":edge});
         assert!(filter(&json!([{}, "PRIVATE"]), &op)
             .unwrap_err()
             .contains("row 1"));
         let order =
             |a: Value, b: Value| compare_numbers(a.as_number().unwrap(), b.as_number().unwrap());
+        assert_eq!(order(json!(edge + 1), json!(edge as f64)), Ordering::Greater);
         assert_eq!(
             order(json!(i64::MIN), json!(-2f64.powi(63))),
             Ordering::Equal
