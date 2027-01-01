@@ -55,8 +55,13 @@ export const CreditCard = icon(<><rect width="20" height="14" x="2" y="5" rx="2"
 export const Eye = icon(<><path d="M2 12s3.6-7 10-7 10 7 10 7-3.6 7-10 7S2 12 2 12Z" /><circle cx="12" cy="12" r="3" /></>);
 export const EyeOff = icon(<><path d="M9.88 9.88a3 3 0 1 0 4.24 4.24" /><path d="M10.73 5.08A10.43 10.43 0 0 1 12 5c6.4 0 10 7 10 7a13.16 13.16 0 0 1-1.67 2.68" /><path d="M6.61 6.61A13.52 13.52 0 0 0 2 12s3.6 7 10 7a9.74 9.74 0 0 0 5.39-1.61" /><line x1="2" x2="22" y1="2" y2="22" /></>);
 
-const hemisphere = <path d="M12 5a3 3 0 0 0-6 0 4 4 0 0 0-2.5 5.5 4 4 0 0 0 .5 6.7A4 4 0 0 0 12 18ZM6 5q0 1.5 1 2m-3.5 3.5q1.1-.8 2.5-.6M4 17.2q-.1-1.6 1-2.7M12 10q-3 0-3.5 3M12 18q0-2-2-2.5" />;
-export const Brain = icon(<>{hemisphere}<g transform="translate(24 0) scale(-1 1)">{hemisphere}</g></>);
+export const Brain = icon(
+  <g transform="translate(24 0) scale(-1 1)" strokeWidth={1.85}>
+    <path d="M5.5 15.1C1 14.8 0 9.2 3.7 7.5Q4 4.3 8.2 4C10 1.9 13.2 1.9 15 3.8Q19.3 3.5 20.2 7.8C23.6 9.8 22.6 15.1 18.6 15.1h-4.2c-2.1 0-2.9 2.2-5.5 2.2q-2.5 0-3.4-2.2Z" />
+    <path d="M8.2 4q-1.3 3.2 2 4M15 3.8q-1.3.5-1.5 2.4M20.2 7.8q-2.3-.7-3.4 1.8M14.3 10.3q-3.7-.8-4.3 2.7M5.5 15.1q-1-2.7 1.4-3.9" />
+    <path d="m13 15.4 2.8 6M14.5 18.6q5.6 2.4 6-4" />
+  </g>
+);
 export const Lightning = icon(<path d="m13 2-9 12h7l-1 8 10-12h-7l1-8Z" />);
 export const AskAccess = icon(<><circle cx="12" cy="12" r="10" /><path d="M9 9a3 3 0 1 1 4 3c-1 .5-1 1-1 2m0 3h.01" /></>);
 export const EditAccess = icon(<><path d="m15 5 4 4M4 20l5-1 12-12-4-4L5 15z" /></>);
