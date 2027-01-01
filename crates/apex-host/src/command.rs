@@ -3329,7 +3329,7 @@ impl Host {
             EnvPresent { names } => reply(self.env_present(names)),
             // The Keychain can be slow to answer, so keep it off the async threads.
             ApiKeyStatus { names } => {
-                reply(blocking(move || Ok(apex_adapters::keys::status(&names))).await?)
+                reply(blocking(move || apex_adapters::keys::try_status(&names)).await?)
             }
             ApiKeySave { name, key } => {
                 reply(blocking(move || apex_adapters::keys::save(&name, &key)).await?)
