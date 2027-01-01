@@ -2,6 +2,8 @@
 use super::*;
 use std::sync::atomic::{AtomicBool, Ordering};
 
+#[path = "code_mode_aggregate.rs"]
+mod aggregate;
 #[path = "code_mode_plan.rs"]
 mod expressions;
 
@@ -18,17 +20,55 @@ const REPORT_MAX: usize = 28_000;
 /// Most missing output parts a report spells out; the rest are counted.
 const UNAVAILABLE_MAX: usize = 16;
 
+/// Check the actual expanded plan for callers such as the read-only
+/// benchmark approver. Every child still goes through its own access check.
+pub fn is_read_only_code_mode_plan(input: &Value) -> bool {
+    let Ok(value) = aggregate::normalize(input) else { return false };
+    expressions::validate(&value).is_ok_and(|plan| {
+        plan.stages.iter().flatten().all(|call| {
+            matches!(call.tool, "read_file" | "glob" | "grep" | "list_dir")
+        })
+    })
+}
+
 pub(super) fn definition() -> Value {
     tool(
         "deck_code_mode",
-        concat!("Use an ordinary tool when one search or one file answers the question. Batch dependent operations or reduce large intermediate results here. For repeated reads use one call with forEach. The list may come from an earlier stage: after [{\"id\":\"found\",\"tool\":\"glob\",\"args\":{\"pattern\":\"*.txt\"}}], use \"forEach\":{\"$ref\":\"found\",\"pipe\":[{\"op\":\"lines\"}]}. Independent reads run up to four at a time and every child call gets its normal permission check. Writes go one per stage, in order, and cannot use forEach. No shell, MCP, computer, nested batches or JavaScript. A failed child or filter gives status partial; nothing is rolled back. Each part of an output object or list stands alone: a part that needs a refused, failed or blocked call comes back null and is listed under unavailable with the reason, and the other parts are still returned. A step the person or the access level refused has status refused; do not retry it. read_file results have their line-number prefixes removed; normal truncation limits apply. Intermediates are kept for this batch only. Example: count paid invoices and sum their cents across two ledgers. ",
-            r#"{"stages":[[{"id":"ledgers","tool":"read_file","forEach":["jan.txt","feb.txt"],"args":{"path":{"$item":true}}}]],"output":{"paid":{"$ref":"ledgers","pipe":[{"op":"jsonLines","prefix":"INVOICE "},{"op":"fieldEquals","field":"state","value":"paid"},{"op":"length"}]},"cents":{"$ref":"ledgers","pipe":[{"op":"jsonLines","prefix":"INVOICE "},{"op":"fieldEquals","field":"state","value":"paid"},{"op":"sum","field":"cents"}]}}}"#),
+        concat!(
+            "For multi-file JSON summaries send aggregate alone, e.g. ",
+            r#"{"aggregate":{"glob":"meters/**/*.log","prefix":"USE ","where":{"day":true},"sum":"watts"}}. "#,
+            "Choose glob, files (paths) or manifest {path,prefix,where?,field} (field names the path key). ",
+            "Literal prefix before JSON, empty for JSONL. latestBy {field,order} keeps each key's highest numeric order before where (AND, exact scalars). ",
+            "Returns count and optional total. groupBy returns groups. Add sum and having {gt:number} (or gte,lt,lte) to count qualifying groups and total their sums. ",
+            "Up to 128 keys and 128 calls including discovery. Missing files, unmatched prefix or unknown where keys give partial. ",
+            "Partial means dependent results unavailable, no rollback. Never retry refused calls. No code or shell. ",
+            "Alternatively use stages + output. Four concurrent reads. Writes need separate stages without forEach. ",
+            r#"{"stages":[[{"id":"r","tool":"read_file","forEach":["jan.txt","feb.txt"],"args":{"path":{"$item":true}}}]],"output":{"$ref":"r","pipe":[{"op":"jsonLines","prefix":"INVOICE "},{"op":"fieldEquals","field":"state","value":"paid"},{"op":"stats","field":"cents"}]}}"#
+        ),
         object(
             json!({
-                "stages": {"type":"array", "minItems":1, "maxItems":128, "description":"ARRAY OF ARRAYS: stages=[[call,...],[...]]. Each stage is an array, never an object. A call is {id,tool,args}, or {id,tool,forEach,args} to run once per list item. Tools: read_file,list_dir,glob,grep,write_file,edit_file, with their ordinary args. At most 128 child calls counting every forEach item, and a 64KiB plan. A write must be alone in its stage.", "items":{"type":"array","minItems":1,"maxItems":128,"items":object(json!({"id":{"type":"string","pattern":"^[a-z0-9_-]{1,40}$"},"tool":{"type":"string","enum":TOOLS},"forEach":{"description":"Optional, read tools only. A list, or a $ref/$collect expression from an earlier stage that yields one. The call runs once per item, {\"$item\":true} in args standing for the item, and its result is the list of per-item results in order."},"args":{"type":"object"}}), &["id","tool","args"]) }},
-                "output": {"description":"JSON expression built from literals, arrays, objects, {$ref:id,path?:[keys],pipe?:[filters]} and {$collect:[expressions],pipe?:[filters]}. A plain call's result is its text; a forEach call's result is a list of texts. Filters run left to right: {op:lines} gives the non-empty lines; {op:jsonLines,prefix:string} gives the JSON that follows the prefix on each matching line, as rows; on a list of texts both give ONE flat list across all items. {op:fieldEquals,field:name,value:scalar} keeps rows with that exact JSON value and skips missing fields; apply it before length or sum for conditional aggregates. {op:pick,fields:[names]} keeps those fields of each row; {op:sum,field?:name} adds numbers, or one field of each row; {op:length} counts a list or text. Refs in args may only name earlier stages; output may use any call. Max output 16KiB."}
+                "aggregate": object(json!({
+                    "glob":{"type":"string"}, "files":{"type":"array","items":{"type":"string"}},
+                    "manifest":{"type":"object"}, "prefix":{"type":"string"}, "where":{"type":"object"},
+                    "latestBy":{"type":"object"}, "groupBy":{"type":"string"}, "sum":{"type":"string"},
+                    "having":{"type":"object"}
+                }), &["prefix"]),
+                "stages": {
+                    "type":"array","minItems":1,"maxItems":128,
+                    "description":"[[call,...],...] in dependency order. forEach takes a list, e.g. {\"$ref\":\"paths\",\"pipe\":[{\"op\":\"lines\"}]} for glob. In args use {$item:true,path?:[keys]}.",
+                    "items":{"type":"array","minItems":1,"maxItems":128,"items":object(json!({
+                        "id":{"type":"string","pattern":"^[a-z0-9_-]{1,40}$"},
+                        "tool":{"type":"string","enum":TOOLS},"forEach":{},"args":{"type":"object"}
+                    }), &["id","tool","args"])}
+                },
+                "output":{"description":concat!(
+                    "JSON with {$ref:id,path?:[keys],pipe?:[filters]} or {$collect:[expressions],pipe?:[filters]}. ",
+                    "Reads yield plain text, forEach a list. Up to 8 filters: {op:lines} for paths, {op:jsonLines,prefix} flattens texts, ",
+                    "{op:fieldEquals,field,value}, {op:fieldCompare,field,cmp:gt|gte|lt|lte,value}, {op:groupBy,field,sum?} yields {key,count,sum?}, ",
+                    "{op:latestBy,field,order}, {op:pick,fields:[names]}, {op:stats,field?} for count and optional total, {op:sum,field?}, {op:length}. 16KiB output, 64KiB plan."
+                )}
             }),
-            &["stages", "output"],
+            &[],
         ),
     )
 }
@@ -93,19 +133,12 @@ impl Turn<'_> {
         parent: &ToolCall,
         value: &Value,
     ) -> Result<Done, String> {
-        // A plan wrapped the way the API wraps a call is still that plan.
-        let value = match value.as_object() {
-            Some(only) if only.len() == 1 && only.get("arguments").is_some_and(Value::is_object) => {
-                &only["arguments"]
-            }
-            _ => value,
+        let invalid = |why: String| {
+            format!("Invalid Code Mode plan: {why}. No children executed; correct the plan and retry.")
         };
-        // Validate every stage AND expression before permitting any effect.
-        let plan = expressions::validate(value).map_err(|why| {
-            format!(
-                "Invalid Code Mode plan: {why}. No children executed; correct the plan and retry."
-            )
-        })?;
+        // Preflight the same lowered stages and expressions for both forms.
+        let normalized = aggregate::normalize(value).map_err(invalid)?;
+        let plan = expressions::validate(&normalized).map_err(invalid)?;
         let started = Instant::now();
         let mut results = expressions::Results::new();
         let mut steps = Vec::new();
@@ -120,6 +153,7 @@ impl Turn<'_> {
             let mut slots: Vec<Vec<Option<String>>> = Vec::new();
             // Per call, the children a person or the access level refused.
             let mut denied: Vec<Vec<usize>> = Vec::new();
+            let mut clipped_children = vec![0; stage.len()];
             let mut jobs = Vec::new();
             for (position, call) in stage.iter().enumerate() {
                 let mut trace = json!({"id":call.id,"tool":call.tool,"status":"blocked"});
@@ -127,7 +161,7 @@ impl Turn<'_> {
                     None => Ok(vec![None]),
                     Some(list) => match expressions::resolve(list, &results, None) {
                         Ok(Value::Array(items)) => Ok(items.into_iter().map(Some).collect()),
-                        Ok(_) => Err("forEach did not yield a list".to_string()),
+                        Ok(_) => Err("forEach requires a list. For newline-separated paths from a prior read or glob, add {\"op\":\"lines\"} to the reference pipe.".to_string()),
                         Err(why) => Err(format!("forEach: {why}")),
                     },
                 };
@@ -162,6 +196,14 @@ impl Turn<'_> {
                 for (slot, item) in items.iter().enumerate() {
                     index += 1;
                     match expressions::resolve(call.args, &results, item.as_ref()) {
+                        // Roots trims input before resolution. Reject paths which would
+                        // silently change files instead of aggregating the wrong input.
+                        Ok(args) if call.tool == "read_file"
+                            && args["path"].as_str().is_none_or(|s| {
+                                s.trim().is_empty() || (call.for_each.is_some() && s.trim() != s)
+                            }) => {
+                            trace["error"] = json!("read_file needs a nonempty path without surrounding whitespace");
+                        }
                         Ok(args) if args.is_object() => children.push((
                             position,
                             slot,
@@ -222,7 +264,7 @@ impl Turn<'_> {
                     ))
                     .await
                 };
-                for ((position, slot, _), (reply, ok, refused, ms)) in group.iter().zip(replies) {
+                for ((position, slot, _), (mut reply, ok, refused, ms)) in group.iter().zip(replies) {
                     let trace = &mut traces[*position];
                     // A forEach call reports the time its children took together.
                     let total = trace["ms"].as_f64().unwrap_or(0.0) + ms;
@@ -234,6 +276,15 @@ impl Turn<'_> {
                             denied[*position].push(*slot);
                         }
                         continue;
+                    }
+                    // A display excerpt can omit entire matching records. It cannot
+                    // be used as a complete input to a later stage or aggregate.
+                    if reply.text_cut && !matches!(stage[*position].tool, "write_file" | "edit_file") {
+                        clipped_children[*position] += 1;
+                        continue;
+                    }
+                    if let Some(end) = reply.data_end {
+                        reply.text.truncate(end);
                     }
                     let text = if stage[*position].tool == "read_file" {
                         unnumber(&reply.text)
@@ -247,7 +298,7 @@ impl Turn<'_> {
             }
             // A call has a result only when every one of its children does.
             // Otherwise it records why, so whatever needed it can say so.
-            for (((call, mut trace), slot), denied) in stage.iter().zip(traces).zip(slots).zip(denied) {
+            for (position, (((call, mut trace), slot), denied)) in stage.iter().zip(traces).zip(slots).zip(denied).enumerate() {
                 let outcome = if trace.get("error").is_some() {
                     Err(expressions::BLOCKED)
                 } else {
@@ -265,8 +316,13 @@ impl Turn<'_> {
                                 trace["refused"] = json!(denied.iter().take(16).collect::<Vec<_>>());
                             }
                         }
+                        if clipped_children[position] > 0 {
+                            trace["outputCut"] = json!(true);
+                        }
                         if failed.iter().all(|i| denied.contains(i)) {
                             Err(expressions::REFUSED)
+                        } else if clipped_children[position] == failed.len() {
+                            Err("included a shortened tool result; request smaller read ranges or narrower searches")
                         } else {
                             Err(expressions::FAILED)
                         }

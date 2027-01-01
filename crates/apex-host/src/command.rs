@@ -199,6 +199,8 @@ pub enum Command {
         event_id: String,
     },
     PersonalCreate {
+        #[serde(skip)]
+        creator: Option<crate::owner_transfer::DevicePeer>,
         #[serde(default)]
         expected_host_id: Option<String>,
         #[serde(flatten)]
@@ -272,6 +274,8 @@ pub enum Command {
         #[serde(default)]
         expected_host_id: Option<String>,
         request: crate::owner_transfer::Request,
+        #[serde(skip)]
+        endpoint: Option<crate::owner_transfer::DevicePeer>,
     },
     PersonalArchive {
         assistant_id: String,
@@ -1630,6 +1634,10 @@ pub enum Command {
         id: String,
     },
     RoomRunnersList {},
+    /// Every thread's active `task run` background commands, keyed by room id.
+    RoomBackgroundCommandsList {},
+    /// Every thread's pending approvals (IDs only), keyed by room id.
+    RoomApprovalsList {},
     QuitHeard {
         request: u64,
     },
@@ -1685,12 +1693,15 @@ impl Policy {
 }
 
 impl Command {
-    fn from_device_json(intent: Value, peer: &str) -> Result<Self, String> {
+    fn from_device_json(intent: Value, peer: &str, revision: u64) -> Result<Self, String> {
         let mut command = Self::from_json(intent)?;
         if let Self::PersonalMachineService { endpoint, .. } | Self::PersonalMachineCopy { endpoint, .. }
             | Self::PersonalProjectBridge { endpoint, .. } | Self::PersonalProjectRequest { endpoint, .. }
             | Self::DeckViewerPhone { endpoint, .. } = &mut command {
             *endpoint = Some(peer.to_owned());
+        }
+        if let Self::PersonalTransfer { endpoint, .. } | Self::PersonalCreate { creator: endpoint, .. } = &mut command {
+            *endpoint = Some(crate::owner_transfer::DevicePeer { id: peer.to_owned(), revision });
         }
         Ok(command)
     }
@@ -1888,6 +1899,8 @@ impl Command {
             | RoomPlanReset { .. }
             | RoomRunnerState { .. }
             | RoomRunnersList {}
+            | RoomBackgroundCommandsList {}
+            | RoomApprovalsList {}
             | RoomDismissAgentCopy { .. }
             | UsageSnapshot { .. }
             | UsagePlanReset { .. }
@@ -2319,8 +2332,8 @@ impl Host {
 
     /// Called only with the peer ID from the daemon's authenticated iroh
     /// session. Ordinary local/CLI calls retain the public receipt gate above.
-    pub async fn call_from_device(self: &Arc<Self>, intent: Value, endpoint: String, session: String, request_id: u64, capability: apex_core::GeneratedUiCapability) -> Result<Value, String> {
-        let command = Command::from_device_json(intent.clone(), &endpoint)?;
+    pub async fn call_from_device(self: &Arc<Self>, intent: Value, endpoint: String, revision: u64, session: String, request_id: u64, capability: apex_core::GeneratedUiCapability) -> Result<Value, String> {
+        let command = Command::from_device_json(intent.clone(), &endpoint, revision)?;
         if matches!(command, Command::PrintGrantCreate { .. } | Command::PrintGrantRevoke { .. } | Command::PrintGrantList {}) {
             return Err("Print grant management requires the local installed app or signed terminal.".into());
         }
@@ -2367,10 +2380,10 @@ impl Host {
     /// supplied by the daemon, never deserialized from the command, and reads
     /// the current grant, trust epoch and confinement state again at mutation.
     pub async fn call_from_confined_device(
-        self: &Arc<Self>, intent: Value, caller: Caller, endpoint: String,
+        self: &Arc<Self>, intent: Value, caller: Caller, endpoint: String, revision: u64,
         check: Arc<dyn Fn() -> Result<(), String> + Send + Sync>,
     ) -> Result<Value, String> {
-        let command = Command::from_device_json(intent, &endpoint)?;
+        let command = Command::from_device_json(intent, &endpoint, revision)?;
         if matches!(command, Command::PrintGrantCreate { .. } | Command::PrintGrantRevoke { .. } | Command::PrintGrantList {}) {
             return Err("Print grant management requires the local installed app or signed terminal.".into());
         }
@@ -2598,7 +2611,8 @@ impl Host {
                 let host = Arc::clone(self);
                 reply(blocking(move || host.personal_steps(&assistant_id, &event_id)).await?)
             }
-            PersonalCreate { mut input, expected_host_id } => {
+            PersonalCreate { mut input, expected_host_id, creator } => {
+                let creator = creator.filter(|_| expected_host_id.is_some() && self.supports_agent_locations());
                 if let Some(expected) = expected_host_id {
                     if self.local_host_id()? != expected { return Err("The paired machine changed. Reopen setup.".into()); }
                     if input.workspace_version != Some(4) { return Err("Use workspace setup to create on a paired machine.".into()); }
@@ -2616,7 +2630,7 @@ impl Host {
                         .await?;
                 }
                 let host = Arc::clone(self);
-                let created = blocking(move || host.personal_create(input)).await?;
+                let created = blocking(move || host.personal_create_for(input, creator)).await?;
                 reply(crate::personal::PersonalAssistantView::from(&created))
             }
             PersonalProjectDelegate { input } => {
@@ -2697,11 +2711,9 @@ impl Host {
                 &params_hash,
                 approve,
             )?),
-            PersonalTransfer { request, expected_host_id } => {
-                if let Some(expected) = expected_host_id {
-                    if self.local_host_id()? != expected { return Err("The paired machine changed. Reopen setup.".into()); }
-                }
-                reply(self.personal_transfer(request)?)
+            PersonalTransfer { request, expected_host_id, endpoint } => {
+                let host = Arc::clone(self);
+                blocking(move || host.transfer_command(request, expected_host_id, endpoint)).await
             }
             PersonalArchive {
                 assistant_id,
@@ -3949,6 +3961,8 @@ impl Host {
             RoomRunnerAction { input } => reply(self.room_runner_action(input).await?),
             RoomRunnerState { id } => reply(self.room_runner_state(id)?),
             RoomRunnersList {} => reply(self.room_runners_list()?),
+            RoomBackgroundCommandsList {} => reply(self.room_background_commands_list()),
+            RoomApprovalsList {} => reply(self.room_approvals_list()),
             QuitHeard { request } => {
                 self.quit_heard(request);
                 reply(())
@@ -4676,7 +4690,7 @@ mod tests {
     #[test]
     fn names_lists_every_command() {
         let names = names();
-        assert_eq!(names.len(), 345);
+        assert_eq!(names.len(), 347);
         for name in [
             "personal_push_info",
             "alfred_selection",
@@ -4813,6 +4827,8 @@ mod tests {
         }
         assert!(names.contains(&"room_plan_reset".to_string()));
         assert!(names.contains(&"room_runners_list".to_string()));
+        assert!(names.contains(&"room_background_commands_list".to_string()));
+        assert!(names.contains(&"room_approvals_list".to_string()));
         assert!(names.contains(&"voice_capabilities".to_string()));
         assert!(names.contains(&"post_capabilities".to_string()));
         assert!(names.contains(&"room_stop_request".to_string()));

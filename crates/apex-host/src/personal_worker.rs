@@ -587,7 +587,10 @@ fn dollars(micros: u64) -> String {
 /// Whether what this model costs is unknown until the bill comes.
 fn cost_unknown(assistant: &PersonalAssistant, profile: &ParticipantConfig) -> bool {
     let host = endpoint(profile);
-    match assistant.costs.iter().rev().find(|c| c.endpoint == host) {
+    // Imports omit endpoint names. Keep an unknown charge on hold until
+    // this provider has a newer local result or the user accepts unknown costs.
+    match assistant.costs.iter().rev().find(|c| c.endpoint == host ||
+        (c.endpoint == crate::owner_transfer::PREVIOUS_MACHINE && c.source == CostSource::Unknown)) {
         Some(last) => last.source == CostSource::Unknown,
         // No history yet: an API profile may not report cost.
         None => matches!(profile.backend, apex_core::Backend::OpenAiCompatible { .. }),
@@ -700,6 +703,8 @@ impl Host {
         let wake = self.personal_wake.clone();
         *self.personal_health.lock().unwrap() = health::Monitor::default();
         *worker = Some(self.runtime().spawn(async move {
+            // Release advertised lines on cancellation or panic, even if the daemon survives.
+            let _listeners = Host::sendblue_listener_guard(owner.clone());
             let mut jobs = tokio::task::JoinSet::new();
             // Keys held by each running job, so a panicked job still frees them.
             let mut held: HashMap<tokio::task::Id, Vec<String>> = HashMap::new();
@@ -1526,7 +1531,8 @@ impl Host {
         let wants_work=!reply.delegations.is_empty()||reply.handoff_draft.is_some()||reply.bad_delegations>0;
         // Several clean jobs at once keep the per-job path below; one job (or
         // any job after outside text) goes through the human's own words.
-        let several=reply.delegations.len()>1 && !seen.any() && Self::unquoted_handoff_request(asked);
+        let batch = reply.delegations.len() > 1;
+        let several = batch && !seen.any() && self.named_handoff_batch(&initial, asked)?;
         let mut resolved=None;
         let mut handoff_failed=false;
         let amendment = reply.handoff_update.take().is_some();
@@ -1544,8 +1550,20 @@ impl Host {
         } else if wants_work && (human_turn || seen.any()) && !several {
             #[cfg(test)]
             tests::reply_boundary(self, assistant_id, event_id, "before-handoff-draft");
-            let proposal=reply.delegations.first().map(|d|crate::personal_handoff::resolve_proposal(Some(d.destination.clone()),d.brief.clone(),d.mode))
-                .or_else(||reply.handoff_draft.as_ref().map(|d|crate::personal_handoff::resolve_proposal(d.destination.clone(),d.brief.clone(),d.mode)));
+            // An unnamed batch is one unfinished request. Keep the person's
+            // entire brief and ask, without picking the first proposed job.
+            let proposal = if batch {
+                use crate::assistant_tasks::TaskMode;
+                let mode = if reply.delegations.iter().any(|d| d.mode == TaskMode::ReadOnly) {
+                    TaskMode::ReadOnly
+                } else {
+                    TaskMode::Isolated
+                };
+                Some(crate::personal_handoff::resolve_proposal(None, asked.to_owned(), mode))
+            } else {
+                reply.delegations.first().map(|d|crate::personal_handoff::resolve_proposal(Some(d.destination.clone()),d.brief.clone(),d.mode))
+                    .or_else(||reply.handoff_draft.as_ref().map(|d|crate::personal_handoff::resolve_proposal(d.destination.clone(),d.brief.clone(),d.mode)))
+            };
             let resolution=self.resolve_personal_handoff(&initial,event_id,proposal,seen.any());
             next_steps.clear();
             reply.delegations.clear();reply.handoff_draft=None;reply.bad_delegations=0;

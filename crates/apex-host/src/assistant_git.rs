@@ -1637,6 +1637,14 @@ mod tests {
             "{:?}",
             plan.changed_paths
         );
+        // Git tracks executability, but checkout applies the process umask.
+        // The applied file must retain exactly the execute bits under review.
+        let reviewed_execute_bits = std::fs::metadata(plan.scratch_path.join("renamed.bin"))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o111;
+        assert_ne!(reviewed_execute_bits & 0o100, 0);
         apply_integration(&data, &plan, &data.join("task-types-apply.json")).unwrap();
         assert!(!root.join("old name.bin").exists());
         assert!(!root.join("remove.txt").exists());
@@ -1650,7 +1658,7 @@ mod tests {
                 .permissions()
                 .mode()
                 & 0o111,
-            0o111
+            reviewed_execute_bits
         );
         assert_eq!(
             std::fs::read_link(root.join("link.bin")).unwrap(),

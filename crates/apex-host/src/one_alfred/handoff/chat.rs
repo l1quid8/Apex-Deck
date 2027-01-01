@@ -146,6 +146,10 @@ struct Entry {
     ticket: Option<Key>,
     // A home reset is a local boundary, independent of the sender's clock.
     in_context: bool,
+    // Written atomically with the charge or a known unsent outcome.
+    // An Unknown synthesized from a restored claim is insufficient.
+    #[serde(default)]
+    accounted: bool,
     reply: Reply,
 }
 
@@ -391,6 +395,7 @@ impl Handoff {
                 note: proof,
                 ticket: None,
                 in_context: true,
+                accounted: false,
                 reply: Reply::Waiting,
             });
             store(a, CHAT, &rows)
@@ -519,6 +524,7 @@ pub(crate) fn recover(a: &mut PersonalAssistant) -> Result<(), String> {
                     bytes,
                     cost,
                 } => {
+                    row.accounted = cost.is_some();
                     a.add_cost(
                         cost.clone()
                             .unwrap_or_else(|| unknown(endpoint.clone(), *bytes)),

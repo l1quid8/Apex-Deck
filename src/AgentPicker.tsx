@@ -13,16 +13,26 @@ export interface ProviderOption {
   hint: string;
   installed: boolean;
   enabled: boolean;
+  /** The logo to show, when it isn't the key's own. */
+  logo?: string;
+  /** Something is missing before it can be used. */
+  warn?: boolean;
 }
 
-export function ProviderGrid({ options, value, onPick }: {
+const SCRIPTS = new Set(["command", "scripted"]);
+
+export function ProviderGrid({ options, others = [], value, onPick, onAdd }: {
   options: ProviderOption[];
+  /** The machine's API providers, listed after the tools and ahead of a command or script. */
+  others?: ProviderOption[];
+  /** Adds an API provider without leaving the form. */
+  onAdd?: () => void;
   value: string;
   onPick: (key: string) => void;
 }) {
   return (
-    <div role="radiogroup" aria-label="Connect through" className="agent-providers">
-      {options.map((p) => {
+    <div role="radiogroup" aria-label="Provider" className="agent-providers">
+      {[...options.filter((p) => !SCRIPTS.has(p.key)), ...others, ...options.filter((p) => SCRIPTS.has(p.key))].map((p) => {
         const on = value === p.key;
         const off = !p.installed || !p.enabled;
         return (
@@ -36,14 +46,15 @@ export function ProviderGrid({ options, value, onPick }: {
             onClick={() => onPick(p.key)}
             className={on ? "agent-provider on" : "agent-provider"}
           >
-            <ProviderLogo preset={p.key} label={`${p.label} logo`} />
+            <ProviderLogo preset={p.logo ?? p.key} label={`${p.label} logo`} />
             <span className="agent-provider-text">
               <strong>{p.label}</strong>
-              <small className={p.installed ? undefined : "missing"}>{p.installed ? p.hint : "Not installed"}</small>
+              <small className={p.installed && !p.warn ? undefined : "missing"}>{p.installed ? p.hint : "Not installed"}</small>
             </span>
           </button>
         );
       })}
+      {onAdd && <button type="button" className="agent-provider agent-provider-add" onClick={onAdd}><span aria-hidden="true">+</span>Add provider</button>}
     </div>
   );
 }
@@ -58,7 +69,8 @@ export function ModelSearchList({ groups, value, onChange, emptyLabel, modelNote
   groups: PickerGroup[];
   value: string;
   onChange: (value: string) => void;
-  emptyLabel: string;
+  /** The row for no model at all. Left out where a model has to be picked. */
+  emptyLabel?: string;
   modelNote?: string;
 }) {
   const [query, setQuery] = useState("");
@@ -91,7 +103,7 @@ export function ModelSearchList({ groups, value, onChange, emptyLabel, modelNote
         className="model-search"
       />
       <div role="listbox" aria-label="Model" className="model-list">
-        <button
+        {emptyLabel !== undefined && <button
           type="button"
           role="option"
           aria-selected={value === ""}
@@ -99,7 +111,7 @@ export function ModelSearchList({ groups, value, onChange, emptyLabel, modelNote
           onClick={() => { setTyping(false); onChange(""); }}
         >
           <span className="model-name">{emptyLabel}</span>
-        </button>
+        </button>}
         {filtered.map((g) => (
           <div key={g.label || "ungrouped"} className="model-group">
             {g.label && <div className="model-group-label">{g.label}</div>}

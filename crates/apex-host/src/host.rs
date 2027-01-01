@@ -224,6 +224,7 @@ pub(crate) mod participant_holds;
 
 mod command_wake_runtime;
 mod merged_task_folders_runtime;
+mod pending_approvals;
 mod pr_watch_runtime;
 mod thread_pulls_runtime;
 
@@ -290,6 +291,10 @@ pub struct Host {
     pub(crate) tool_inventory: crate::tool_inventory::ToolInventoryStore,
     ptys: PtyManager,
     pub(crate) rooms: Mutex<HashMap<String, RoomHandle>>,
+    /// Each thread's event counter, kept in memory across a close. Opened
+    /// again, it must not count from zero: a client would take its new events
+    /// for ones it already has.
+    room_recovery: Mutex<HashMap<String, Arc<Mutex<u64>>>>,
     /// Turn chains running now, counted until they have saved.
     chains: AtomicUsize,
     /// Set by a shell whose command line isn't a list of folders (the daemon).
@@ -322,7 +327,7 @@ pub struct Host {
     pub(crate) project_memory: crate::project_memory::ProjectMemory,
     pub(crate) monitor_wake: Arc<tokio::sync::Notify>,
     pub(crate) monitor_clock: Mutex<Option<tokio::task::JoinHandle<()>>>,
-    pub(crate) owner_transfer: std::sync::OnceLock<crate::owner_transfer::Authority>,
+    pub(crate) owner_transfer: std::sync::OnceLock<crate::owner_transfer::Mode>,
     pub(crate) personal_wake: Arc<tokio::sync::Notify>,
     pub(crate) responsibility_clock: Mutex<crate::personal_responsibilities::ResponsibilityClock>,
     pub(crate) personal_worker: Mutex<Option<tokio::task::JoinHandle<()>>>,
@@ -649,6 +654,7 @@ impl Host {
             tool_inventory,
             ptys: PtyManager::default(),
             rooms: Mutex::default(),
+            room_recovery: Mutex::default(),
             chains: AtomicUsize::new(0),
             startup: Mutex::new(None),
             assistant_tasks,
@@ -1984,12 +1990,12 @@ impl Host {
     /// This machine's saved bot profiles, or its detected agents on a
     /// headless box with none saved. Unredacted: never send these to a phone.
     pub fn chat_saved_profiles(&self) -> Result<Vec<ParticipantConfig>, String> {
-        self.chat_saved_profiles_from(&agents::detect())
+        self.chat_saved_profiles_from(None)
     }
 
     fn chat_saved_profiles_from(
         &self,
-        detected: &[agents::AgentInfo],
+        detected: Option<&[agents::AgentInfo]>,
     ) -> Result<Vec<ParticipantConfig>, String> {
         let mut raw_profiles: Vec<ParticipantConfig> = self
             .session()?
@@ -1999,6 +2005,13 @@ impl Host {
             .filter_map(|v| serde_json::from_value(v).ok())
             .collect();
         if raw_profiles.is_empty() {
+            // A transfer rechecks the selected profile for every part. Avoid
+            // running a login shell when saved profiles already suffice.
+            let fallback;
+            let detected = match detected {
+                Some(detected) => detected,
+                None => { fallback = agents::detect(); &fallback }
+            };
             for info in detected {
                 if !info.found {
                     continue;
@@ -2028,7 +2041,7 @@ impl Host {
         let path = agents::login_path();
         let detected = agents::detect();
         let profiles: Vec<serde_json::Value> = self
-            .chat_saved_profiles_from(&detected)?
+            .chat_saved_profiles_from(Some(&detected))?
             .into_iter()
             .map(|p| {
                 let check = apex_adapters::chat_profile_ok(&p, path.as_deref());
@@ -2577,14 +2590,16 @@ impl Host {
                 if let Ok(ch) = self.handle(child_id) {
                     ch.context.retire_sessions(None);
                 }
-                self.command_wake.cancel(child_id, None);
+                if self.command_wake.cancel(child_id, None) > 0 {
+                    self.background_commands_changed(child_id);
+                }
             }
         }
         drop(child_action_guards);
         drop(child_handles);
         if trashed { if let Some(handle) = &handle { handle.context.retire_sessions(None); } }
-        if trashed {
-            self.command_wake.cancel(&id, None);
+        if trashed && self.command_wake.cancel(&id, None) > 0 {
+            self.background_commands_changed(&id);
         }
         self.emit(HostEvent::ThreadCatalogChanged {});
         Ok(meta)
@@ -2699,9 +2714,13 @@ impl Host {
         )?;
         if archived == Some(true) {
             for child_id in &applied_children {
-                self.command_wake.cancel(child_id, None);
+                if self.command_wake.cancel(child_id, None) > 0 {
+                    self.background_commands_changed(child_id);
+                }
             }
-            self.command_wake.cancel(&id, None);
+            if self.command_wake.cancel(&id, None) > 0 {
+                self.background_commands_changed(&id);
+            }
         }
         self.emit(HostEvent::ThreadCatalogChanged {});
         Ok(meta)
@@ -3014,11 +3033,12 @@ impl Host {
             }
         }
         self.tool_inventory.clear_room(&id);
+        let recovery = Arc::clone(self.room_recovery.lock().unwrap().entry(id.clone()).or_default());
         self.rooms.lock().unwrap().insert(
             id.clone(),
             RoomHandle {
                 checkout_action: Arc::default(),
-                recovery: Arc::default(),
+                recovery,
                 live: Arc::default(),
                 observation_revision: Arc::default(),
                 room: runtime.room(),
@@ -3102,8 +3122,9 @@ impl Host {
             }
         };
         progress.extend(self.steps.snapshot(&id));
+        let background_commands = self.command_wake.views_for_room(&id);
         Ok(
-            serde_json::json!({"untagged_responders":snapshot.untagged_responders,"snapshot":snapshot,"cwd":saved.cwd,"mounts":saved.mounts,"legacy":handle.legacy,"active":live.view.active,"approvals":live.view.approvals,"questions":live.view.questions,"next_steps":live.view.next_steps,"streams":live.view.streams,"activity":live.view.activity,"progress":progress,"plan":handle.plan.load(Ordering::SeqCst),"recovery_seq":*seq,"assistantTaskId":execution.map(|e|e.task_id),"assistantOwner":assistant_owner,"runId":handle.task_run_id.lock().unwrap().clone(),"runner": runner,"roomRevision":handle.observation_revision.load(Ordering::SeqCst),"hostNow":runner_runtime::now()}),
+            serde_json::json!({"untagged_responders":snapshot.untagged_responders,"snapshot":snapshot,"cwd":saved.cwd,"mounts":saved.mounts,"legacy":handle.legacy,"active":live.view.active,"approvals":live.view.approvals,"questions":live.view.questions,"next_steps":live.view.next_steps,"streams":live.view.streams,"activity":live.view.activity,"progress":progress,"plan":handle.plan.load(Ordering::SeqCst),"recovery_seq":*seq,"assistantTaskId":execution.map(|e|e.task_id),"assistantOwner":assistant_owner,"runId":handle.task_run_id.lock().unwrap().clone(),"runner": runner,"backgroundCommands": background_commands,"roomRevision":handle.observation_revision.load(Ordering::SeqCst),"hostNow":runner_runtime::now()}),
         )
     }
 
@@ -5793,8 +5814,13 @@ impl Host {
     /// End the turns running in a thread, or one agent's, and what they were
     /// waiting on. What that means for a job is the caller's to say.
     pub(crate) fn stop_turns(&self, id: &str, participant: Option<&ParticipantId>) {
-        self.command_wake
-            .cancel(id, participant.map(ParticipantId::as_str));
+        if self
+            .command_wake
+            .cancel(id, participant.map(ParticipantId::as_str))
+            > 0
+        {
+            self.background_commands_changed(id);
+        }
         self.computer
             .revoke(Some(id), participant.map(ParticipantId::as_str));
         if let Ok(handle) = self.handle(id) {
@@ -8102,7 +8128,9 @@ impl Host {
     /// The rest of a thread's runtime. Call with `room_lifecycle` held, once
     /// nothing can refuse any more.
     fn retire_room_live_locked(&self, id: &str, handle: Option<&RoomHandle>) {
-        self.command_wake.forget_room(id);
+        if self.command_wake.forget_room(id) > 0 {
+            self.background_commands_changed(id);
+        }
         if let Some(handle) = handle { handle.context.retire_sessions(None); handle.runtime.stop(None); handle.stop.store(true, Ordering::SeqCst); handle.approvals.reject_all(); }
         self.rooms.lock().unwrap().remove(id);
         for copy in crate::bot_copies::load_copies(&self.paths.data) {
@@ -8997,7 +9025,23 @@ impl Host {
         match self.thread_git.get(&id) {
             Ok(workflow) => {
                 state.workflow = workflow
-                    .filter(|w| w.root == state.root && state.branch.as_ref() == Some(&w.branch))
+                    .filter(|w| w.root == state.root && state.branch.as_ref() == Some(&w.branch));
+                if let Some(w) = state.workflow.as_ref() {
+                    if !w.pending()
+                        && !w.close_pending
+                        && !matches!(
+                            w.phase,
+                            crate::thread_git::Phase::Merged | crate::thread_git::Phase::Blocked
+                        )
+                        && w.pr.is_some()
+                        && self.merges_from_task_folder(&id, w)
+                        && self.refuse_moved_chat(&id).is_ok()
+                        && self.refuse_archived_task_thread(&id).is_ok()
+                        && !self.active_runner(&id).unwrap_or(false)
+                    {
+                        state.pr_watch = self.pr_watch.summary(&id, w);
+                    }
+                }
             }
             Err(why) => state.workflow_error = Some(format!("Merge workflow unavailable: {why}")),
         }
@@ -9184,15 +9228,7 @@ impl Host {
                         // slow GitHub need not hold up agents in this checkout.
                         drop(_lease);
                         drop(_action);
-                        let out = open_pr::open_pull_request(
-                            data,
-                            &root,
-                            &w.repo,
-                            &w.branch,
-                            "main",
-                            &w.head,
-                        )
-                        .await?;
+                        let out = open_pr::open_pull_request(data, &w).await?;
                         // Refresh readiness in place so the card updates cleanly.
                         let ready = crate::thread_git::readiness(data, &w).await;
                         if let Some(pr) = ready.pr.or_else(|| open_pr::output_pull(&out).map(|(_, number)| number)) {
@@ -17756,6 +17792,63 @@ done
             notes[0]
         );
         assert!(replies_from(&t, "a").is_empty());
+        t.finish();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn background_commands_are_reported_in_room_state_list_and_events() {
+        let t = ship_thread(
+            "command-wake-visibility",
+            &[],
+            &[("a", Access::Full, &["Done."])],
+        );
+        let mut events = t.host.events.subscribe();
+        run_in_background(&t, "sleep 30");
+        t.until(|| t.host.command_wake.running_for("r", "a").is_some());
+
+        let state = t.host.room_state("r".into()).unwrap();
+        let in_state = state["backgroundCommands"].as_array().unwrap();
+        assert_eq!(in_state.len(), 1);
+        assert_eq!(in_state[0]["bot"], "a");
+        assert_eq!(in_state[0]["status"], "running");
+        assert!(in_state[0]["command"].as_str().unwrap().contains("sleep 30"));
+
+        let listed = t.host.room_background_commands_list();
+        assert_eq!(listed["commands"]["r"].as_array().unwrap().len(), 1);
+        assert!(listed["hostNow"].as_u64().unwrap() > 0);
+
+        // Stop clears room_state, list, and emits an empty RoomBackgroundCommandsChanged.
+        t.host.room_stop("r".into(), Some(ParticipantId::new("a")));
+        assert!(t.host.room_state("r".into()).unwrap()["backgroundCommands"]
+            .as_array()
+            .unwrap()
+            .is_empty());
+        assert!(t.host.room_background_commands_list()["commands"]
+            .as_object()
+            .unwrap()
+            .is_empty());
+
+        let mut seen_running = false;
+        let mut seen_cleared = false;
+        while let Ok(env) = events.try_recv() {
+            if let HostEvent::RoomBackgroundCommandsChanged { room, commands, .. } = env.event {
+                if room == "r" {
+                    if commands.len() == 1
+                        && commands[0].bot == "a"
+                        && commands[0].status == crate::command_wake::BackgroundCommandStatus::Running
+                    {
+                        seen_running = true;
+                    }
+                    if commands.is_empty() && seen_running {
+                        seen_cleared = true;
+                    }
+                }
+            }
+        }
+        assert!(seen_running, "expected running RoomBackgroundCommandsChanged event");
+        assert!(seen_cleared, "expected cleared RoomBackgroundCommandsChanged event after stop");
+        t.until(|| t.host.command_wake.pending().is_empty());
         t.finish();
     }
 

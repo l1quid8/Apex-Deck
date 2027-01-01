@@ -1,6 +1,6 @@
 // Who can write a new agent's persona, and how the answer fills the form.
 import type { AgentTool, ParticipantConfig, PersonaDraftResult } from "./types";
-import { providerEnabled, providerForConfig } from "./providers.ts";
+import { providerEnabled, providerForConfig, savedAgentOn } from "./providers.ts";
 
 export interface WriterPreset { key: string; label: string; tool: AgentTool; installed: boolean }
 export interface PersonaWriter { key: string; label: string; logo: string; config: ParticipantConfig }
@@ -11,7 +11,7 @@ function asWriter(config: ParticipantConfig): ParticipantConfig {
 }
 
 /** Installed, enabled coding agents on their default model, then saved chat agents whose provider is enabled. */
-export function personaWriters(presets: WriterPreset[], profiles: ParticipantConfig[], disabled: readonly string[]): PersonaWriter[] {
+export function personaWriters(presets: WriterPreset[], profiles: ParticipantConfig[], disabled: readonly string[], keepsApis = false): PersonaWriter[] {
   const agents = presets
     .filter((p) => p.installed && providerEnabled(p.key, disabled))
     .map((p) => ({
@@ -21,7 +21,7 @@ export function personaWriters(presets: WriterPreset[], profiles: ParticipantCon
       config: asWriter({ id: `writer-${p.tool}`, display_name: p.label, backend: { kind: "agent", tool: p.tool, model: null }, persona: "", access: "read", effort: null }),
     }));
   const savedAgents = profiles
-    .filter((p) => (p.backend.kind === "agent" || p.backend.kind === "open_ai_compatible") && !p.media && providerEnabled(providerForConfig(p), disabled))
+    .filter((p) => (p.backend.kind === "agent" || p.backend.kind === "open_ai_compatible") && !p.media && savedAgentOn(p, disabled, keepsApis))
     .map((p) => ({ key: `saved:${p.id}`, label: `${p.display_name} (saved)`, logo: providerForConfig(p), config: asWriter(p) }));
   return [...agents, ...savedAgents];
 }

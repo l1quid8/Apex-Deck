@@ -6,7 +6,7 @@
 export const PROTOCOL = 1 as const;
 
 /** What a daemon may list in its welcome; clients gate features on these. */
-export const CAPABILITIES = ["monitor", "monitor_profile_update", "monitor_watch_v1", "assistant_delegation", "plan_run_v1", "assistant_isolation", "assistant_workspace_v3", "assistant_workspace_v4", "assistant_task_lifecycle_v1", "assistant_task_purge_v1", "assistant_archive_v1", "assistant_task_revise_startup_v1", "assistant_voice_v1", "assistant_live_context_v1", "design_context_v1", "design_files_v1", "assistant_permissions_v1", "alfred_home_v1", "alfred_delivery_v1", "alfred_reply_stop_v1", "alfred_worker_health_v1", "assistant_approval_grants_v1", "room_trash_v1", "sub_threads_v1", "sub_threads_anchor_v1", "project_lifecycle_v1", "assistant_provider_conversations_v1", "assistant_all_providers_v1", "assistant_project_folder_grant_v1", "assistant_avatar_generation_v1", "assistant_project_memory_v1", "assistant_legacy_import_v1", "personal_assistant", "assistant_conversation_handoff_v1", "voice_turn_correlation_v1", "model_metrics_v1", "chat_rooms", "work_profile_ids_v1", "chat_delivery_v1", "participant_holds_v1", "room_runner_v1", "attachment_chunks_v1", "search_v1", "reply_suggestions_v1", "telemetry_layer_v1", "git_settings_v1", "auto_compact_v1", "assistant_ship_v1", "tool_inventory_v1", "usage_v1", "auto_resets_v1", "finance_v1", "skills_v1", "alfred_machine_v2", "alfred_selection_v1", "alfred_task_controls_v1", "alfred_chat_work_v1", "alfred_remote_projects_v1", "alfred_worker_threads_v1", "push_gateway_v1", "provider_connections_v1", "voice_server_v1", "maintenance_v1", "phone_thread_git_v1", "alfred_owner_transfer_v1", "alfred_return_preview_v1", "alfred_paired_setup_v1", "deck_viewer_v1"] as const;
+export const CAPABILITIES = ["monitor", "monitor_profile_update", "monitor_watch_v1", "assistant_delegation", "plan_run_v1", "assistant_isolation", "assistant_workspace_v3", "assistant_workspace_v4", "assistant_task_lifecycle_v1", "assistant_task_purge_v1", "assistant_archive_v1", "assistant_task_revise_startup_v1", "assistant_voice_v1", "assistant_live_context_v1", "design_context_v1", "design_files_v1", "assistant_permissions_v1", "alfred_home_v1", "alfred_delivery_v1", "alfred_reply_stop_v1", "alfred_worker_health_v1", "assistant_approval_grants_v1", "room_trash_v1", "sub_threads_v1", "sub_threads_anchor_v1", "project_lifecycle_v1", "assistant_provider_conversations_v1", "assistant_all_providers_v1", "assistant_project_folder_grant_v1", "assistant_avatar_generation_v1", "assistant_project_memory_v1", "assistant_legacy_import_v1", "personal_assistant", "assistant_conversation_handoff_v1", "voice_turn_correlation_v1", "model_metrics_v1", "chat_rooms", "work_profile_ids_v1", "chat_delivery_v1", "participant_holds_v1", "room_runner_v1", "attachment_chunks_v1", "search_v1", "reply_suggestions_v1", "telemetry_layer_v1", "git_settings_v1", "auto_compact_v1", "assistant_ship_v1", "tool_inventory_v1", "usage_v1", "auto_resets_v1", "finance_v1", "skills_v1", "alfred_machine_v2", "alfred_selection_v1", "alfred_task_controls_v1", "alfred_chat_work_v1", "alfred_remote_projects_v1", "alfred_worker_threads_v1", "push_gateway_v1", "provider_connections_v1", "room_approvals_v1", "voice_server_v1", "maintenance_v1", "phone_thread_git_v1", "alfred_owner_transfer_v1", "alfred_return_preview_v1", "alfred_agent_location_v1", "alfred_return_receipt_v1", "alfred_paired_setup_v1", "deck_viewer_v1"] as const;
 export type Capability = (typeof CAPABILITIES)[number];
 
 /** What a participant is allowed to do to the workspace it runs in. */
@@ -81,6 +81,20 @@ export type AlfredBrief = {
   on: boolean;
 };
 
+/**
+ * A template may be displayed to a paired desktop. Only an administrator
+ * can supply the matching grant, via a protected file at daemon startup.
+ */
+export type AlfredOwnerRecovery = {
+  assistantId: string;
+  clientEndpointId: string;
+  createdAt: number;
+  endpointId: string;
+  hostId: string;
+  pairingRevision: number;
+  uid: number;
+};
+
 /** What a settings save may change. Everything is optional; lists replace. */
 export type AlfredPolicyPatch = {
   alwaysAsk?: Array<AlfredAsk> | null;
@@ -146,6 +160,8 @@ export type AlfredTransferAsset = {
   sha256: string;
 };
 
+export type AlfredTransferController = "destination" | "paired";
+
 export type AlfredTransferPhase = "ready" | "offered" | "staged" | "frozen" | "active" | "released" | "restored" | "discarded";
 
 export type AlfredTransferProof = {
@@ -157,6 +173,15 @@ export type AlfredTransferProof = {
 
 export type AlfredTransferRequest = {
   step: "inspect";
+} | {
+  step: "locations";
+} | {
+  route: AlfredTransferRoute;
+  step: "inspectRoute";
+} | {
+  route: AlfredTransferRoute;
+  step: "cancelOffer";
+  targetId: string;
 } | {
   approval: AlfredTransferApproval;
   index: number;
@@ -202,6 +227,13 @@ export type AlfredTransferRequest = {
   step: "activate";
 } | {
   approval: AlfredTransferApproval;
+  step: "activationReceipt";
+} | {
+  active: AlfredTransferProof;
+  approval: AlfredTransferApproval;
+  step: "acknowledgeActivation";
+} | {
+  approval: AlfredTransferApproval;
   files: Array<AlfredTransferAsset>;
   index?: number | null;
   step: "prepareReturn";
@@ -216,6 +248,14 @@ export type AlfredTransferRequest = {
   files?: Array<AlfredTransferAsset>;
   step: "release";
 } | {
+  route: AlfredTransferRoute;
+  step: "returnReceipt";
+  targetId: string;
+} | {
+  approval: AlfredTransferApproval;
+  restored: AlfredTransferProof;
+  step: "acknowledgeReturn";
+} | {
   approval: AlfredTransferApproval;
   confirmRestore: boolean;
   released: AlfredTransferProof;
@@ -226,6 +266,7 @@ export type AlfredTransferRole = "source" | "destination";
 
 export type AlfredTransferRoute = {
   clientEndpointId: string;
+  controller?: AlfredTransferController | null;
   destinationEndpointId: string;
   destinationHostId: string;
   profileAssistantId: string;
@@ -319,6 +360,16 @@ export type Backend = {
 } | {
   kind: "scripted";
   lines?: Array<string>;
+};
+
+export type BackgroundCommandStatus = "running" | "delivering";
+
+export type BackgroundCommandView = {
+  bot: string;
+  command: string;
+  id: string;
+  startedMs: number;
+  status: BackgroundCommandStatus;
 };
 
 export type BotRequest = {
@@ -966,6 +1017,11 @@ export type MessageOrigin = {
 
 export type Mode = "decision_card" | "next_steps" | "off";
 
+export type MoveProvider = {
+  id: string;
+  name: string;
+};
+
 /** One suggestion: a short label for the button and the prompt it sends. */
 export type NextStep = {
   label: string;
@@ -1048,6 +1104,21 @@ export type ParticipantHolds = {
  */
 export type ParticipantId = string;
 
+export type PendingMove = {
+  canCancel: boolean;
+  name: string;
+  needsReceipt?: boolean;
+  route: AlfredTransferRoute;
+  targetId: string;
+};
+
+export type PendingReturnReceipt = {
+  digest: string;
+  revision: number;
+  route: AlfredTransferRoute;
+  targetId: string;
+};
+
 export type PersonalBlock = "workerUnavailable" | "workerStarting" | "workerStale" | "paused" | "archived" | "providerMissing" | "providerPolicyBlocked" | "providerFailed";
 
 export type PersonalCapability = "conversationRead" | "fileRead" | "statusRead" | "threadCreate" | "threadOrganize" | "threadArchive" | "threadTrash" | "threadDelete" | "participantAdd" | "participantRemove" | "agentAssign" | "agentMessage" | "workPause" | "workResume" | "fileEdit" | "commandRun" | "browserUse" | "computerUse" | "spend" | "publish" | "approvalDelegate";
@@ -1122,6 +1193,16 @@ export type PlanWindow = {
   used_percent: number;
   /** How long the window is, when reported. */
   window_minutes?: number | null;
+};
+
+export type PrWatchState = "watching" | "passed" | "failed" | "conflict" | "gave_up";
+
+export type PrWatchSummary = {
+  detail?: string | null;
+  maxWakes: number;
+  pr: number;
+  state: PrWatchState;
+  wakesUsed: number;
 };
 
 /**
@@ -1626,6 +1707,7 @@ export type State = {
   files: Array<File>;
   head: string;
   originRepo?: string | null;
+  prWatch?: PrWatchSummary | null;
   root: string;
   target?: string | null;
   targetHead?: string | null;
@@ -1920,6 +2002,18 @@ export type WorkflowKey = {
   head: string;
   repo: string;
   root: string;
+};
+
+export type AlfredTransferLocations = {
+  arrivals: Array<PendingMove>;
+  clientEndpointId?: string | null;
+  endpointId: string;
+  hostId: string;
+  movable: Array<string>;
+  pending: Array<PendingMove>;
+  providers: Array<MoveProvider>;
+  recovery: Array<AlfredOwnerRecovery>;
+  returnReceipts?: Array<PendingReturnReceipt>;
 };
 
 export type AlfredTransferReport = {
@@ -4259,6 +4353,12 @@ export type Command = {
   args: Record<string, never>;
   cmd: "room_runners_list";
 } | {
+  args: Record<string, never>;
+  cmd: "room_background_commands_list";
+} | {
+  args: Record<string, never>;
+  cmd: "room_approvals_list";
+} | {
   args: {
     request: number;
   };
@@ -4397,6 +4497,13 @@ export type HostEvent = {
   payload: {
     room: string;
     snapshot?: RunnerSnapshot | null;
+  };
+} | {
+  name: "room-background-commands-changed";
+  payload: {
+    commands: Array<BackgroundCommandView>;
+    hostNow: number;
+    room: string;
   };
 } | {
   name: "room-event";
@@ -6104,6 +6211,8 @@ export interface Commands {
     id: string;
     participant: ParticipantId;
   };
+  room_approvals_list: Record<string, never>;
+  room_background_commands_list: Record<string, never>;
   room_bot_balance: {
     participant: ParticipantId;
     room: string;
@@ -6585,6 +6694,11 @@ export interface HostEvents {
     name: string;
   };
   "quit-requested": number;
+  "room-background-commands-changed": {
+    commands: Array<BackgroundCommandView>;
+    hostNow: number;
+    room: string;
+  };
   "room-event": {
     event: RoomEvent;
     recovery_seq?: number | null;

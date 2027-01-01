@@ -1,6 +1,6 @@
 // The iMessage page: text the assistant from your phone through Sendblue.
 import { useEffect, useRef, useState, type FormEvent, type KeyboardEvent, type ReactNode } from "react";
-import type { SendblueInput, SendblueStatus } from "../../personalAssistant.ts";
+import { sendblueLineNote, type SendblueInput, type SendblueStatus } from "../../personalAssistant.ts";
 import { Button, Confirm, Field, Group, Note, Row, Segments, Status, Switch } from "../kit.tsx";
 import { useAlfred } from "../useAlfred.tsx";
 import "./IMessage.css";
@@ -132,12 +132,13 @@ export default function IMessage() {
   const problems = [
     failed && !offline && "Couldn't check iMessage. This may be out of date.",
     !status.connected && "No Sendblue keys are saved.",
-    status.lineHealthNote, status.lastError, status.deliveryFailure,
+    status.lineWarning, status.lineHealthNote, status.lastError, status.deliveryFailure,
     status.undelivered === 1 ? "A reply may not have arrived. Sendblue didn't confirm it, so it isn't sent again." : status.undelivered > 1 && `${status.undelivered} replies may not have arrived. Sendblue didn't confirm them, so they aren't sent again.`,
   ].filter((text): text is string => !!text);
   const state = offline ? "off" : problems.length ? "problem" : status.enabled && !why ? "on" : "off";
   const word = offline ? "Offline" : problems.length ? "Needs attention" : !status.enabled ? "Off" : why ? "Paused" : "Connected";
   const live = status.enabled && !why && !offline && !failed;
+  const lineNote = live && sendblueLineNote(status);
   const ago = status.lastPollAt ? Math.max(0, Math.round((Date.now() - status.lastPollAt) / 1000)) : null;
   const detail = [
     offline && `${machineName} can't be checked right now.`,
@@ -189,7 +190,7 @@ export default function IMessage() {
 
   return wrap(<>
     {paused}
-    <Group>
+    <Group note={lineNote ? `${lineNote} Keep texting on in only one copy.` : undefined}>
       <Row label={`Text with ${name}`} note={<><Status state={state}>{word}</Status>{detail && <span className="al-imessage-detail">{detail}</span>}</>}>
         <Switch on={status.enabled} label={`Text with ${name}`} onChange={(enabled) => void configure({ enabled }, enabled ? "Texting is on" : "Texting is off")} />
       </Row>

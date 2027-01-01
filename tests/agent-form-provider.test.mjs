@@ -16,7 +16,7 @@ test('the agent form keeps a key with its provider, and picture settings with a 
     const root=createRoot(document.getElementById('test-root'));
     const painter={id:'painter',display_name:'Painter',persona:'',access:'read',effort:null,media:{aspect_ratio:'16:9'},backend:{kind:'open_ai_compatible',base_url:'https://api.venice.ai/api/v1',model:'flux',api_key_env:'VENICE_API_KEY'}};
     const f=window.fixture={asked:[],saved:null,profiles:[painter],reset(){f.asked=[];f.saved=null;f.profiles=[painter];render();}};
-    const backend={...await getBackend(),demo:false,
+    const backend={...await getBackend(),demo:false,providerList:undefined,
       apiKeyStatus:async names=>names.map(name=>name==='VENICE_API_KEY'?'saved':'missing'),
       apiKeySave:async()=>{},
       apiModels:async(url,key)=>{f.asked.push([url,key]);return url.includes('venice')?[{id:'flux',kind:'image'},{id:'flux-2',kind:'image'},{id:'qwen'}]:[{id:'other'}];},

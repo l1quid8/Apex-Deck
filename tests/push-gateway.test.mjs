@@ -505,3 +505,53 @@ test('PersonalAssistantsCollection refreshes receipts inside the 7-day window an
     delete globalThis.Capacitor;
   }
 });
+
+test('requestPushGatewayReceipt preserves optional appAttestVerified boolean from native plugin and HTTP responses', async () => {
+  const hostKey = '3'.repeat(64);
+  const deviceToken = 'c'.repeat(64);
+
+  const nativeGrant = await requestPushGatewayReceipt({
+    hostKey,
+    deviceToken,
+    topic: 'dev.apexdeck.phone',
+    gatewayUrl: DEFAULT_PUSH_GATEWAY_URL,
+    nativePlugin: {
+      registerPushGateway: async () => ({
+        receipt: 'v1.attested.sig',
+        expiresAt: 1_900_000_000,
+        topic: 'dev.apexdeck.phone',
+        appAttestVerified: true,
+      }),
+    },
+  });
+  assert.deepEqual(nativeGrant, {
+    receipt: 'v1.attested.sig',
+    expiresAt: 1_900_000_000,
+    topic: 'dev.apexdeck.phone',
+    appAttestVerified: true,
+  });
+
+  const httpGrant = await requestPushGatewayReceipt({
+    hostKey,
+    deviceToken,
+    topic: 'dev.apexdeck.phone',
+    gatewayUrl: 'http://127.0.0.1:8787',
+    fetchImpl: async () =>
+      new Response(
+        JSON.stringify({
+          ok: true,
+          receipt: 'v1.http.sig',
+          expiresAt: 1_900_000_123,
+          topic: 'dev.apexdeck.phone',
+          appAttestVerified: false,
+        }),
+        { status: 200, headers: { 'content-type': 'application/json' } },
+      ),
+  });
+  assert.deepEqual(httpGrant, {
+    receipt: 'v1.http.sig',
+    expiresAt: 1_900_000_123,
+    topic: 'dev.apexdeck.phone',
+    appAttestVerified: false,
+  });
+});

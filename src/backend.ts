@@ -62,7 +62,7 @@ function demoProviders(): Pick<Backend, "providerList" | "providerSave" | "provi
     providerRemove: async (id) => { list = list.filter((item) => item.id !== id); heard.forEach((cb) => cb()); },
     providerKeySet: async (id) => change(id, { key: "saved" }),
     providerKeyRemove: async (id) => change(id, { key: "missing" }),
-    providerModels: async () => [],
+    providerModels: async () => [{ id: "demo-model" }, { id: "demo-model-mini" }],
     onProvidersChanged: async (cb) => { heard.add(cb); return () => { heard.delete(cb); }; },
   };
 }
@@ -274,6 +274,13 @@ export interface Backend extends ArtifactUpdateStore {
   /** Every room's runner, by room id, for the sidebar's Scheduled list. Hosts that
    *  predate the command answer with an empty map instead of failing. */
   roomRunnersList?(): Promise<Record<string, import("./runner/types.ts").RunnerSnapshot>>;
+  onRoomBackgroundCommandsChanged?(cb: (room: string, commands: import("./types").BackgroundCommand[], hostNow: number) => void): Promise<Unlisten>;
+  /** Every room's active `task run` background commands, keyed by room id. Older
+   *  hosts answer with an empty map instead of failing. */
+  roomBackgroundCommandsList?(): Promise<{ commands: Record<string, import("./types").BackgroundCommand[]>; hostNow: number }>;
+  /** Pending approvals by room id, IDs only. Rejects when it can't be read;
+   *  ask only a host that advertises `room_approvals_v1`. */
+  roomApprovalsList?(): Promise<{ rooms: Record<string, { recovery_seq: number; approvals: { id: string; request: string }[] }> }>;
   roomRunnerStart?(id: string, runnerId: string, revision: number, requestId: string, payload: import("./runner/types.ts").RunnerStart): Promise<any>;
   roomRunnerAction?(roomId: string, runnerId: string, revision: number, requestId: string, action: any): Promise<any>;
   /** What going back to message `at` would put back. `bot` is set for a Retry on that bot's reply. */

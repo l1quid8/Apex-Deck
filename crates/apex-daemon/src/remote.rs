@@ -57,12 +57,15 @@ pub mod close {
 
 /// Load the endpoint's key from `<data>/iroh-key`, making one the first time.
 pub fn key(data: &Path) -> Result<SecretKey, String> {
+    // The first local move and turning on remote access may race to create this identity.
+    static KEY_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _guard = KEY_LOCK.lock().map_err(|_| "Endpoint identity unavailable.")?;
     let path = data.join(KEY_FILE);
     match std::fs::read_to_string(&path) {
         Ok(text) => {
             let text = text.trim();
             let mut bytes = [0u8; 32];
-            if text.len() != 64 {
+            if text.len() != 64 || !text.is_ascii() {
                 return Err(format!("{} must hold 64 hex characters", path.display()));
             }
             for (i, byte) in bytes.iter_mut().enumerate() {
@@ -139,6 +142,7 @@ pub async fn serve(daemon: Arc<Daemon>, connection: Connection) {
     let id = connection.remote_id().to_string();
     // Hear of revokes before the check, so one in between isn't missed.
     let mut revokes = daemon.devices.subscribe();
+    let revision = daemon.devices.revision(&id);
     // Linux admission uses the same fail-closed policy as every protocol
     // command/frame; Mac and Windows do not need a Linux trust record.
     if daemon.uses_linux_device_policy() {
@@ -175,7 +179,7 @@ pub async fn serve(daemon: Arc<Daemon>, connection: Connection) {
         return;
     };
     let (input, output) = protocol::lines_up_to(recv, send, DEVICE_MAX_FRAME);
-    let ended = protocol::serve(daemon, Trust::Device(id), input, output).await;
+    let ended = protocol::serve(daemon, Trust::Device(id, revision), input, output).await;
     let (code, reason): (u32, &[u8]) = match ended {
         Ended::Closed => (close::BYE, b"bye"),
         Ended::Refused => (close::NOT_PAIRED, b"refused"),

@@ -34,6 +34,7 @@ export type PushReceiptGrant = {
   receipt: string;
   expiresAt: number;
   topic: string;
+  appAttestVerified?: boolean;
 };
 
 export type NativePushGatewayPlugin = {
@@ -41,7 +42,12 @@ export type NativePushGatewayPlugin = {
     hostKey: string;
     deviceToken: string;
     gatewayUrl?: string;
-  }) => Promise<{ receipt?: string; expiresAt?: number; topic?: string }>;
+  }) => Promise<{
+    receipt?: string;
+    expiresAt?: number;
+    topic?: string;
+    appAttestVerified?: boolean;
+  }>;
 };
 
 let registeredGatewayPlugin: NativePushGatewayPlugin | null = null;
@@ -187,7 +193,14 @@ export async function requestPushGatewayReceipt(params: {
     if (!receipt || !Number.isInteger(expiresAt) || expiresAt <= 0) {
       throw new Error("Push gateway returned an invalid receipt.");
     }
-    return { receipt, expiresAt, topic };
+    return {
+      receipt,
+      expiresAt,
+      topic,
+      ...(typeof result?.appAttestVerified === "boolean"
+        ? { appAttestVerified: result.appAttestVerified }
+        : {}),
+    };
   }
 
   const doFetch = params.fetchImpl ?? globalThis.fetch;
@@ -212,6 +225,7 @@ export async function requestPushGatewayReceipt(params: {
     receipt?: unknown;
     expiresAt?: unknown;
     topic?: unknown;
+    appAttestVerified?: unknown;
   };
   const receipt = typeof data?.receipt === "string" ? data.receipt.trim() : "";
   const expiresAt = typeof data?.expiresAt === "number" ? data.expiresAt : NaN;
@@ -222,5 +236,12 @@ export async function requestPushGatewayReceipt(params: {
   if (data?.ok !== true || !receipt || !Number.isInteger(expiresAt) || expiresAt <= 0) {
     throw new Error("Push gateway returned an invalid receipt.");
   }
-  return { receipt, expiresAt, topic };
+  return {
+    receipt,
+    expiresAt,
+    topic,
+    ...(typeof data?.appAttestVerified === "boolean"
+      ? { appAttestVerified: data.appAttestVerified }
+      : {}),
+  };
 }

@@ -87,7 +87,7 @@ test('quick add passes batch names to the persona writer and applies its edits',
   const scope = {
     React, PersonaDraft: Symbol('PersonaDraft'), personaWriters,
     PRESETS: [{ key: 'codex', label: 'Codex', agent: { tool: 'codex' } }],
-    installed: () => true, profiles, disabledProviders: [],
+    installed: () => true, profiles, disabledProviders: [], byProvider: false,
     participants: [{ display_name: 'Present' }], queuedBots: [{ name: 'Queued' }],
     savedToAdd: profiles, draft, quickPersonaId: 1, nameTouched,
     setDraft: update => { draft = update(draft); },
@@ -110,7 +110,7 @@ test('quick add passes batch names to the persona writer and applies its edits',
 });
 
 test('the key lookup also runs for the quick add menu', () => {
-  assert.match(source, /const keyName = \(adding \|\| quickAdd\) && takesKey\(draft\.preset\)/);
+  assert.match(source, /const keyName = \(adding \|\| quickAdd\) && !byProvider && takesKey\(draft\.preset\)/);
 });
 
 test('saved agents in the quick add menu are toggles, not instant adds', () => {

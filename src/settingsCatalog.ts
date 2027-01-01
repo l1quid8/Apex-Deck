@@ -137,7 +137,8 @@ export const CATALOG_ENTRIES: CatalogEntry[] = [
   { id: 'scrollback', section: 'code', label: 'Scrollback lines', keywords: ['scrollback','terminal','lines'], scope: 'all', scopeLabel: SCOPE_LABEL.all, anchorId: 'scrollback' },
 
   // Providers
-  { id: 'provider-list', section: 'providers', label: 'Shown when adding agents', keywords: ['providers','api','models','claude','codex','deepseek','ollama','configured','installed','hidden','visibility','show','hide','tools'], scope: 'host', scopeLabel: SCOPE_LABEL.host, anchorId: 'provider-list' },
+  { id: 'provider-list', section: 'providers', label: 'Subscriptions', keywords: ['providers','api','models','claude','codex','deepseek','ollama','configured','installed','hidden','visibility','show','hide','tools'], scope: 'host', scopeLabel: SCOPE_LABEL.host, anchorId: 'provider-list' },
+  { id: 'api-providers', section: 'providers', label: 'API providers', keywords: ['provider','endpoint','base url','address','api','key','openai','openrouter','deepseek','xai','venice','groq','gemini','ollama','add'], scope: 'host', scopeLabel: SCOPE_LABEL.host, anchorId: 'api-providers' },
   { id: 'api-key', section: 'providers', label: 'API keys', keywords: ['api','keys','models','status','credentials','keychain','openai','deepseek','xai','venice','image','usage'], scope: 'host', scopeLabel: SCOPE_LABEL.host, anchorId: 'api-key' },
   { id: 'plaid-keys', section: 'providers', label: 'Finance (Plaid)', keywords: ['plaid','finance','keys','api','bank','cards','trial','byok','keychain'], scope: 'host', scopeLabel: SCOPE_LABEL.host, anchorId: 'plaid-keys' },
 

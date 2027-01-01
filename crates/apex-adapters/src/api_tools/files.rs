@@ -4,6 +4,7 @@
 //! symbolic links included, before the access check, so a link inside the
 //! project that points outside it counts as outside.
 
+use std::borrow::Cow;
 use std::io::{BufRead, BufReader, Read};
 use std::path::{Component, Path, PathBuf};
 use std::time::SystemTime;
@@ -22,6 +23,21 @@ const GLOB_MAX: usize = 500;
 const MATCH_LINE_MAX: usize = 300;
 /// Largest diff kept for an approval card or the list of changes.
 const DIFF_MAX: usize = 64 * 1024;
+
+/// Which bytes a batch may treat as data. Ordinary tools show the entire
+/// display text, including empty-result notices and pagination instructions.
+#[derive(Clone, Copy, Debug, Default)]
+pub(super) enum Extent {
+    #[default]
+    Complete,
+    DataTo(usize),
+    Shortened,
+}
+
+pub(super) struct Output {
+    pub text: String,
+    pub extent: Extent,
+}
 
 /// The folders a bot works in: the project, and others it may read freely
 /// (the thread's attachments and temp folders).
@@ -141,50 +157,58 @@ fn looks_binary(path: &Path) -> bool {
         .unwrap_or(false)
 }
 
-fn cut_line(line: &str) -> String {
-    if line.chars().count() <= LINE_MAX {
-        line.to_string()
-    } else {
-        format!("{}… [line cut]", line.chars().take(LINE_MAX).collect::<String>())
-    }
-}
-
 /// Lines `offset` (from 1) onward, at most `limit`, numbered.
-pub(crate) fn read(path: &Path, offset: Option<u64>, limit: Option<u64>) -> Result<String, String> {
+pub(super) fn read(path: &Path, offset: Option<u64>, limit: Option<u64>) -> Result<Output, String> {
     let meta = std::fs::metadata(path).map_err(|e| format!("Couldn't open {}: {e}", path.display()))?;
     if meta.is_dir() {
         return Err(format!("{} is a folder. Use list_dir to see what's in it.", path.display()));
     }
     if looks_binary(path) {
-        return Ok(format!("{} is a binary file ({} bytes) and can't be shown as text.", path.display(), meta.len()));
+        return Ok(Output { text: format!("{} is a binary file ({} bytes) and can't be shown as text.", path.display(), meta.len()), extent: Extent::Shortened });
     }
     let start = offset.unwrap_or(1).max(1) as usize;
+    let requested_limit = limit;
     let limit = limit.map(|l| l.clamp(1, 20_000) as usize).unwrap_or(READ_LINES);
     let file = std::fs::File::open(path).map_err(|e| format!("Couldn't open {}: {e}", path.display()))?;
     let mut out = String::new();
     let mut total = 0usize;
     let mut shown = 0usize;
+    let mut incomplete = false;
     for line in BufReader::new(file).split(b'\n') {
         let line = line.map_err(|e| format!("Couldn't read {}: {e}", path.display()))?;
         total += 1;
         if total >= start && shown < limit {
             let text = String::from_utf8_lossy(&line);
+            incomplete |= matches!(text, Cow::Owned(_));
             let text = text.strip_suffix('\r').unwrap_or(&text);
-            out.push_str(&format!("{total:>6}\t{}\n", cut_line(text)));
+            if let Some((end, _)) = text.char_indices().nth(LINE_MAX) {
+                out.push_str(&format!("{total:>6}\t{}… [line cut]\n", &text[..end]));
+                incomplete = true;
+            } else {
+                out.push_str(&format!("{total:>6}\t{text}\n"));
+            }
             shown += 1;
         }
     }
     if total == 0 {
-        return Ok("(empty file)".into());
+        return Ok(Output { text: "(empty file)".into(), extent: Extent::DataTo(0) });
     }
     if start > total {
-        return Ok(format!("The file has {total} lines; line {start} is past the end."));
+        return Ok(Output { text: format!("The file has {total} lines; line {start} is past the end."), extent: Extent::DataTo(0) });
     }
     let last = start + shown - 1;
+    let data_end = out.len();
     if last < total {
         out.push_str(&format!("(lines {start} to {last} of {total}; read again with offset {} for more)\n", last + 1));
     }
-    Ok(out)
+    let extent = if incomplete || (last < total && requested_limit.is_none_or(|n| n > 20_000)) {
+        Extent::Shortened
+    } else if last < total {
+        Extent::DataTo(data_end)
+    } else {
+        Extent::Complete
+    };
+    Ok(Output { text: out, extent })
 }
 
 /// The file's current text, or None when it doesn't exist yet.
@@ -265,18 +289,33 @@ pub(crate) fn diff(old: &str, new: &str) -> String {
     out
 }
 
+// The display is line-oriented and may normalize path separators. A later
+// batch stage must never treat a changed name as a different input file.
+fn ambiguous_path(original: &Path, shown: &str) -> bool {
+    original.to_str().is_none_or(|s| cfg!(unix) && s.contains('\\'))
+        || shown.contains(['\r', '\n'])
+        || shown.trim() != shown
+        || shown == "~"
+        || shown.starts_with("~/")
+}
+
 /// What is in a folder: folders first, then files with their sizes.
-pub(crate) fn list(path: &Path) -> Result<String, String> {
+pub(super) fn list(path: &Path) -> Result<Output, String> {
     let entries = std::fs::read_dir(path).map_err(|e| format!("Couldn't open {}: {e}", path.display()))?;
     let mut folders = Vec::new();
     let mut files = Vec::new();
-    for entry in entries.flatten() {
-        let name = entry.file_name().to_string_lossy().into_owned();
+    let mut incomplete = false;
+    for entry in entries {
+        let Ok(entry) = entry else { incomplete = true; continue };
+        let filename = entry.file_name();
+        let name = filename.to_string_lossy();
+        incomplete |= ambiguous_path(Path::new(&filename), &name);
         match entry.file_type() {
             Ok(kind) if kind.is_dir() => folders.push(format!("{name}/")),
             Ok(kind) if kind.is_symlink() => files.push(format!("{name} (link)")),
-            _ => {
-                let size = entry.metadata().map(|m| m.len()).unwrap_or(0);
+            kind => {
+                incomplete |= kind.is_err();
+                let size = entry.metadata().map(|m| m.len()).unwrap_or_else(|_| { incomplete = true; 0 });
                 files.push(format!("{name} ({})", size_text(size)));
             }
         }
@@ -285,13 +324,13 @@ pub(crate) fn list(path: &Path) -> Result<String, String> {
     files.sort();
     let total = folders.len() + files.len();
     if total == 0 {
-        return Ok("(empty folder)".into());
+        return Ok(Output { text: "(empty folder)".into(), extent: if incomplete { Extent::Shortened } else { Extent::DataTo(0) } });
     }
     let mut out: Vec<String> = folders.into_iter().chain(files).take(LIST_MAX).collect();
     if total > LIST_MAX {
         out.push(format!("… and {} more", total - LIST_MAX));
     }
-    Ok(out.join("\n"))
+    Ok(Output { text: out.join("\n"), extent: if incomplete || total > LIST_MAX { Extent::Shortened } else { Extent::Complete } })
 }
 
 fn size_text(bytes: u64) -> String {
@@ -309,6 +348,16 @@ fn walker(root: &Path) -> ignore::Walk {
         .hidden(false)
         .filter_entry(|entry| entry.file_name() != ".git")
         .build()
+}
+
+/// Omitted entries invalidate an aggregate even when the walker can keep
+/// producing ordinary search results from accessible sibling directories.
+fn walked_files<'a>(root: &Path, incomplete: &'a mut bool) -> impl Iterator<Item = ignore::DirEntry> + 'a {
+    walker(root).filter_map(move |entry| {
+        let Ok(entry) = entry else { *incomplete = true; return None };
+        *incomplete |= entry.error().is_some() || entry.file_type().is_none();
+        entry.file_type().is_some_and(|kind| kind.is_file()).then_some(entry)
+    })
 }
 
 /// A pattern for paths. One with no `/` matches a file's name at any depth.
@@ -330,21 +379,23 @@ fn matches(matcher: &(globset::GlobMatcher, bool), rel: &Path) -> bool {
 }
 
 /// Files under `root` whose paths match `pattern`, newest first.
-pub(crate) fn glob(root: &Path, pattern: &str) -> Result<String, String> {
+pub(super) fn glob(root: &Path, pattern: &str) -> Result<Output, String> {
     let matcher = matcher(pattern)?;
     let mut found: Vec<(SystemTime, String)> = Vec::new();
-    for entry in walker(root).flatten() {
-        if !entry.file_type().is_some_and(|t| t.is_file()) {
-            continue;
-        }
+    let mut lossy = false;
+    let mut incomplete = false;
+    for entry in walked_files(root, &mut incomplete) {
         let Ok(rel) = entry.path().strip_prefix(root) else { continue };
         if matches(&matcher, rel) {
+            let name = rel.to_string_lossy().replace('\\', "/");
+            lossy |= ambiguous_path(rel, &name);
             let modified = entry.metadata().ok().and_then(|m| m.modified().ok()).unwrap_or(SystemTime::UNIX_EPOCH);
-            found.push((modified, rel.to_string_lossy().replace('\\', "/")));
+            found.push((modified, name));
         }
     }
+    incomplete |= lossy;
     if found.is_empty() {
-        return Ok("No files match.".into());
+        return Ok(Output { text: "No files match.".into(), extent: if incomplete { Extent::Shortened } else { Extent::DataTo(0) } });
     }
     found.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
     let total = found.len();
@@ -352,7 +403,7 @@ pub(crate) fn glob(root: &Path, pattern: &str) -> Result<String, String> {
     if total > GLOB_MAX {
         out.push(format!("… and {} more; narrow the pattern", total - GLOB_MAX));
     }
-    Ok(out.join("\n"))
+    Ok(Output { text: out.join("\n"), extent: if incomplete || total > GLOB_MAX { Extent::Shortened } else { Extent::Complete } })
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -378,19 +429,18 @@ pub(crate) struct Grep<'a> {
 
 /// Search the files under `root` (or `root` itself, a file) for lines
 /// matching a regular expression.
-pub(crate) fn grep(root: &Path, shown_root: &str, args: &Grep<'_>) -> Result<String, String> {
+pub(super) fn grep(root: &Path, shown_root: &str, args: &Grep<'_>) -> Result<Output, String> {
     let regex = regex::RegexBuilder::new(args.pattern)
         .case_insensitive(args.ignore_case)
         .size_limit(10 * 1024 * 1024)
         .build()
         .map_err(|e| format!("That regular expression isn't valid: {e}"))?;
     let filter = args.glob.map(matcher).transpose()?;
+    let mut skipped = false;
     let files: Vec<PathBuf> = if root.is_file() {
         vec![root.to_path_buf()]
     } else {
-        walker(root)
-            .flatten()
-            .filter(|e| e.file_type().is_some_and(|t| t.is_file()))
+        walked_files(root, &mut skipped)
             .map(|e| e.into_path())
             .filter(|p| match (&filter, p.strip_prefix(root)) {
                 (Some(filter), Ok(rel)) => matches(filter, rel),
@@ -410,19 +460,26 @@ pub(crate) fn grep(root: &Path, shown_root: &str, args: &Grep<'_>) -> Result<Str
         }
     };
     let mut out: Vec<String> = Vec::new();
-    let mut more = false;
+    let mut line_cut = false;
     'files: for path in files {
-        if std::fs::metadata(&path).map(|m| m.len() > FILE_MAX).unwrap_or(true) || looks_binary(&path) {
+        if looks_binary(&path) {
             continue;
         }
-        let Ok(bytes) = std::fs::read(&path) else { continue };
+        if std::fs::metadata(&path).map(|m| m.len() > FILE_MAX).unwrap_or(true) {
+            skipped = true;
+            continue;
+        }
+        let Ok(bytes) = std::fs::read(&path) else { skipped = true; continue };
         let text = String::from_utf8_lossy(&bytes);
+        // Replacement characters can both create and hide a match.
+        skipped |= matches!(text, Cow::Owned(_));
         let lines: Vec<&str> = text.lines().collect();
         let hits: Vec<usize> = lines.iter().enumerate().filter(|(_, l)| regex.is_match(l)).map(|(i, _)| i).collect();
         if hits.is_empty() {
             continue;
         }
         let name = label(&path);
+        skipped |= ambiguous_path(&path, &name);
         match args.mode {
             GrepMode::Files => out.push(name),
             GrepMode::Count => out.push(format!("{name}: {}", hits.len())),
@@ -440,6 +497,7 @@ pub(crate) fn grep(root: &Path, shown_root: &str, args: &Grep<'_>) -> Result<Str
                     for (i, line) in lines.iter().copied().enumerate().take(to + 1).skip(start) {
                         let mark = if i == hit || hits.binary_search(&i).is_ok() { ':' } else { '-' };
                         let line = if line.chars().count() > MATCH_LINE_MAX {
+                            line_cut = true;
                             format!("{}…", line.chars().take(MATCH_LINE_MAX).collect::<String>())
                         } else {
                             line.to_string()
@@ -447,26 +505,29 @@ pub(crate) fn grep(root: &Path, shown_root: &str, args: &Grep<'_>) -> Result<Str
                         out.push(format!("{name}{mark}{}{mark}{line}", i + 1));
                         last_shown = Some(i);
                     }
-                    if out.len() >= args.max {
-                        more = true;
+                    if out.len() > args.max {
                         break 'files;
                     }
                 }
             }
         }
-        if out.len() >= args.max {
-            more = true;
+        if out.len() > args.max {
             break;
         }
     }
     if out.is_empty() {
-        return Ok("No matches.".into());
+        return Ok(Output { text: "No matches.".into(), extent: if skipped { Extent::Shortened } else { Extent::DataTo(0) } });
     }
+    let at_limit = out.len() >= args.max;
+    let omitted = out.len() > args.max || line_cut || skipped;
     out.truncate(args.max);
-    if more {
-        out.push(format!("(stopped at {} results; narrow the search or raise max_results)", args.max));
+    let mut text = out.join("\n");
+    let data_end = text.len();
+    if at_limit {
+        text.push_str(&format!("\n(stopped at {} results; narrow the search or raise max_results)", args.max));
     }
-    Ok(out.join("\n"))
+    let extent = if omitted { Extent::Shortened } else if at_limit { Extent::DataTo(data_end) } else { Extent::Complete };
+    Ok(Output { text, extent })
 }
 
 #[cfg(test)]
@@ -486,11 +547,11 @@ mod tests {
         let message: apex_core::Message = serde_json::from_value(serde_json::json!({"seq":0,"speaker":{"kind":"human"},"text":format!("{}BLUEHERON{}", "x".repeat(3995), "z".repeat(1000))})).unwrap();
         let path = dir.join("chat.md");
         std::fs::write(&path, apex_core::journal_text(&[message], &[])).unwrap();
-        let text = read(&path, None, None).unwrap();
+        let text = read(&path, None, None).unwrap().text;
         assert!(text.contains("BLUEHERON"));
         assert!(!text.contains("line cut"));
         let args = Grep { pattern: "BLUEHERON", glob: None, ignore_case: false, mode: GrepMode::Content, context: 0, max: 50 };
-        assert!(grep(&path, "chat.md", &args).unwrap().contains("BLUEHERON"));
+        assert!(grep(&path, "chat.md", &args).unwrap().text.contains("BLUEHERON"));
         std::fs::remove_dir_all(dir).unwrap();
     }
 
@@ -544,12 +605,12 @@ mod tests {
         let dir = scratch("read");
         let file = dir.join("a.txt");
         std::fs::write(&file, "one\ntwo\nthree\nfour\n").unwrap();
-        assert_eq!(read(&file, None, None).unwrap(), "     1\tone\n     2\ttwo\n     3\tthree\n     4\tfour\n");
-        let part = read(&file, Some(2), Some(2)).unwrap();
+        assert_eq!(read(&file, None, None).unwrap().text, "     1\tone\n     2\ttwo\n     3\tthree\n     4\tfour\n");
+        let part = read(&file, Some(2), Some(2)).unwrap().text;
         assert!(part.starts_with("     2\ttwo\n     3\tthree\n"), "{part}");
         assert!(part.contains("offset 4"), "{part}");
         std::fs::write(&file, b"\x00\x01").unwrap();
-        assert!(read(&file, None, None).unwrap().contains("binary"));
+        assert!(read(&file, None, None).unwrap().text.contains("binary"));
         let _ = std::fs::remove_dir_all(dir);
     }
 
@@ -580,18 +641,78 @@ mod tests {
         std::fs::write(dir.join("target/out.rs"), "fn hello() {}\n").unwrap();
         // The walker honours .gitignore only inside a git repository.
         std::fs::create_dir_all(dir.join(".git")).unwrap();
-        let mut found: Vec<String> = glob(&dir, "*.rs").unwrap().lines().map(str::to_string).collect();
+        let mut found: Vec<String> = glob(&dir, "*.rs").unwrap().text.lines().map(str::to_string).collect();
         found.sort();
         assert_eq!(found, ["src/deep/lib.rs", "src/main.rs"]);
-        assert_eq!(glob(&dir, "src/*.rs").unwrap(), "src/main.rs");
+        assert_eq!(glob(&dir, "src/*.rs").unwrap().text, "src/main.rs");
         let args = Grep { pattern: "hello", glob: None, ignore_case: false, mode: GrepMode::Content, context: 0, max: 50 };
-        let mut lines: Vec<String> = grep(&dir, ".", &args).unwrap().lines().map(str::to_string).collect();
+        let mut lines: Vec<String> = grep(&dir, ".", &args).unwrap().text.lines().map(str::to_string).collect();
         lines.sort();
         assert_eq!(lines, ["src/deep/lib.rs:1:pub fn hello() {}", "src/main.rs:2:    hello();"]);
         let files = Grep { mode: GrepMode::Files, glob: Some("main.rs"), ..args.clone() };
-        assert_eq!(grep(&dir, ".", &files).unwrap(), "src/main.rs");
-        assert_eq!(grep(&dir, ".", &Grep { pattern: "nothing", ..args }).unwrap(), "No matches.");
+        assert_eq!(grep(&dir, ".", &files).unwrap().text, "src/main.rs");
+        assert_eq!(grep(&dir, ".", &Grep { pattern: "nothing", ..args }).unwrap().text, "No matches.");
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn traversal_errors_never_establish_an_empty_search() {
+        let dir = scratch("walk-error");
+        let missing = dir.join("vanished");
+        let args = Grep { pattern: "hit", glob: None, ignore_case: false, mode: GrepMode::Files, context: 0, max: 10 };
+        assert!(matches!(glob(&missing, "*").unwrap().extent, Extent::Shortened));
+        assert!(matches!(grep(&missing, ".", &args).unwrap().extent, Extent::Shortened));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn lossy_display_text_is_not_batch_input_even_for_an_empty_search() {
+        let dir = scratch("lossy-text");
+        let path = dir.join("data");
+        let args = Grep { pattern: "absent", glob: None, ignore_case: false, mode: GrepMode::Files, context: 0, max: 10 };
+        std::fs::write(&path, b"{\"k\":\"\xff\"}\n").unwrap();
+        let shown = read(&path, None, None).unwrap();
+        assert!(shown.text.contains('\u{fffd}'));
+        assert!(matches!(shown.extent, Extent::Shortened));
+        assert!(matches!(grep(&dir, ".", &args).unwrap().extent, Extent::Shortened));
+        std::fs::write(&path, "{\"k\":\"\u{fffd}\"}\n").unwrap();
+        assert!(matches!(read(&path, None, None).unwrap().extent, Extent::Complete));
+        assert!(matches!(grep(&dir, ".", &args).unwrap().extent, Extent::DataTo(0)));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn grep_distinguishes_an_exact_page_from_omitted_rows_or_files() {
+        let dir = scratch("grep-completeness");
+        let path = dir.join("log");
+        std::fs::write(&path, "hit\nhit\n").unwrap();
+        let args = Grep { pattern: "hit", glob: None, ignore_case: false, mode: GrepMode::Content, context: 0, max: 2 };
+        let page = grep(&path, "log", &args).unwrap();
+        let Extent::DataTo(end) = page.extent else { panic!("both matches should be usable") };
+        assert_eq!(&page.text[..end], "log:1:hit\nlog:2:hit");
+        assert!(page.text[end..].contains("stopped at 2"));
+        let large = dir.join("oversize");
+        std::fs::File::create(&large).unwrap().set_len(FILE_MAX + 1).unwrap();
+        // A large binary file is outside a text search. An omitted text file is not.
+        assert!(matches!(grep(&dir, ".", &args).unwrap().extent, Extent::DataTo(_)));
+        std::fs::write(&large, [b'x'; 8192]).unwrap();
+        std::fs::OpenOptions::new().write(true).open(&large).unwrap().set_len(FILE_MAX + 1).unwrap();
+        assert!(matches!(grep(&dir, ".", &args).unwrap().extent, Extent::Shortened));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn list_and_glob_mark_only_their_capped_results_incomplete() {
+        let dir = scratch("directory-caps");
+        for i in 0..LIST_MAX {
+            std::fs::File::create(dir.join(format!("f-{i:04}"))).unwrap();
+        }
+        assert!(matches!(list(&dir).unwrap().extent, Extent::Complete));
+        assert!(matches!(glob(&dir, "f-*").unwrap().extent, Extent::Shortened));
+        assert!(matches!(glob(&dir, "f-00*").unwrap().extent, Extent::Complete));
+        std::fs::File::create(dir.join("extra")).unwrap();
+        assert!(matches!(list(&dir).unwrap().extent, Extent::Shortened));
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
@@ -599,7 +720,7 @@ mod tests {
         let dir = scratch("list");
         std::fs::create_dir_all(dir.join("b")).unwrap();
         std::fs::write(dir.join("a.txt"), "12345").unwrap();
-        assert_eq!(list(&dir).unwrap(), "b/\na.txt (5 B)");
+        assert_eq!(list(&dir).unwrap().text, "b/\na.txt (5 B)");
         let _ = std::fs::remove_dir_all(dir);
     }
 }

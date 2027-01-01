@@ -4,7 +4,8 @@ import type { ParticipantConfig, ModelChoice, Workspace } from './types';
 import type { PersonalLane, PersonalWorkspaceConfigure, PersonalAssistantRecord } from './personalAssistant';
 import { assistantAppearance, createAssistantAppearance, projectIdentityKey, tryProjectIdentityKey, type AssistantProjectBinding, type AssistantRef } from './assistantIdentity';
 import { dirtyFields, runtimeProfile, reconcileEffort, validateAssistantDraft } from './assistantWorkspaceModel';
-import { providerEnabled, providerForConfig } from './providers';
+import { providerForConfig, savedAgentOn } from './providers';
+import { keepsProviders } from './useProviders';
 import { assistantTextProvider, assistantRuntimeModels, foundProvider, loadAssistantRuntimeProviders } from './assistantRuntime';
 import { Avatar } from './Avatar';
 import { HexColorPicker } from './HexColorPicker';
@@ -44,11 +45,11 @@ function preferencePatch(record:PersonalAssistantRecord|null,draft:PreferenceDra
  if(draft.contextChars!==base.contextChars){const count=Number(draft.contextChars);if(!Number.isSafeInteger(count)||count<=0)throw new Error('Context budget must be a positive whole number of characters.');patch.contextBudgetChars=count;}
  return patch;
 }
-type EditorProps = { backend:Backend; profiles:ParticipantConfig[]; disabledProviders?:string[]; lane?:PersonalLane; hostId:string; projects:Workspace[]; onCreate?:(input:AssistantCreation)=>Promise<AssistantRef|void>; onSaved?:(created?:AssistantRef)=>void; onCommitted?:()=>void;onArchived?:()=>void; onOpenMemory?:()=>void;onOpenPlace?:(place:Place)=>void;onOpenThread?:(threadId:string)=>void;onPopOut?:()=>void;onOpenBrowser?:()=>void; machinePicker?:ReactNode; machineName?:string;voiceSettings?:VoiceSettings;onVoiceSettings?:(settings:VoiceSettings)=>void };
+type EditorProps = { backend:Backend; profiles:ParticipantConfig[]; disabledProviders?:string[]; lane?:PersonalLane; hostId:string; projects:Workspace[]; onCreate?:(input:AssistantCreation)=>Promise<AssistantRef|void>; onSaved?:(created?:AssistantRef)=>void; onCommitted?:()=>void;onArchived?:()=>void; onOpenMemory?:()=>void;onOpenPlace?:(place:Place)=>void;onOpenThread?:(threadId:string)=>void;onPopOut?:()=>void;onOpenBrowser?:()=>void; onMove?:()=>void; machinePicker?:ReactNode; machineName?:string;voiceSettings?:VoiceSettings;onVoiceSettings?:(settings:VoiceSettings)=>void };
 /** Settings for an assistant that exists; the setup form for a new one. */
 export function AssistantEditor(props:EditorProps) {
  const {lane,backend,machineName,onOpenPlace,onOpenMemory,onOpenThread,onArchived}=props;
- if(lane?.assistant && lane.home)return <AlfredSettings key={lane.assistant.id} lane={lane} backend={backend} machineName={machineName??lane.hostName} open={place=>place==='memory'&&!onOpenPlace?onOpenMemory?.():onOpenPlace?.(place)} openThread={id=>onOpenThread?.(id)} onRemoved={onArchived}/>;
+ if(lane?.assistant && lane.home)return <AlfredSettings onMove={props.onMove} key={lane.assistant.id} lane={lane} backend={backend} machineName={machineName??lane.hostName} open={place=>place==='memory'&&!onOpenPlace?onOpenMemory?.():onOpenPlace?.(place)} openThread={id=>onOpenThread?.(id)} onRemoved={onArchived}/>;
  return <AssistantCreator {...props}/>;
 }
 /** The captured revision is retained after conflicts. */
@@ -74,11 +75,11 @@ function AssistantCreator({backend,profiles,disabledProviders=[],lane,hostId,pro
   const seen=new Set<string>();return candidates.filter(p=>{
    // Use the same assistant text capability contract as runtime switching.
    const supported=assistantTextProvider(p);
-   if(!supported||p.media!=null||!providerEnabled(providerForConfig(p),disabledProviders))return false;
+   if(!supported||p.media!=null||!savedAgentOn(p,disabledProviders,keepsProviders(backend)))return false;
    const b=p.backend;const key=b.kind==='agent'?b.tool:b.kind==='open_ai_compatible'?JSON.stringify([b.base_url,b.api_key_env]):'';
    if(seen.has(key))return false;seen.add(key);return true;
   });
- },[savedBase,hostProfiles,disabledProviders]);
+ },[savedBase,hostProfiles,disabledProviders,backend]);
  const [provider,setProvider]=useState(0);
  const providerChosen=useRef(false);
  const [providerIntent,setProviderIntent]=useState(0);

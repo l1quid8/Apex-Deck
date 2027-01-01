@@ -17,12 +17,14 @@ import crypto from 'node:crypto';
 import { execFile, spawn } from 'node:child_process';
 import http from 'node:http';
 import { fileURLToPath, pathToFileURL } from 'node:url';
+import { isDeepStrictEqual } from 'node:util';
 import { dockedBrowser, flushProfile } from './browser.mjs';
 import { siteMemory } from './browserPermissions.mjs';
 import { appFile, safeName, snapshotFile, startupFolders, writeNew } from './files.mjs';
-import { LOCAL, LOCAL_NAME, loadHosts, saveHosts, validHost, assertHostUnused } from './hosts.mjs';
+import { LOCAL, LOCAL_NAME, openHosts, saveHosts, assertSavable, validHost, assertHostUnused } from './hosts.mjs';
 import { openTauriApps, tauriStorage } from './legacy.mjs';
 import { savedSshLink, socketLink, sshLink } from './link.mjs';
+import { desktopEndpoint, sshControlLink } from './sshControl.mjs';
 import { createHostLinks } from './hostLinks.mjs';
 import { applyHostUpdate, bindHostIdentity, checkWelcome, probeWelcome, verifiedLink, usesPairedAlfred } from './hostIdentity.mjs';
 import { QuitGate, editsElsewhere, unsavedFile } from './quit.mjs';
@@ -237,19 +239,9 @@ function hostList() {
   ];
 }
 
-function writeHosts() {
-  saveHosts(hostsFile(), hosts);
-  Menu.setApplicationMenu(menu());
-}
-
 function knownHost(id) {
   if (id !== LOCAL && !remoteHost(id)) throw new Error('There is no such host.');
 }
-function rememberWindows() {
-  hosts = { ...hosts, last: LOCAL, windows: [LOCAL] };
-  writeHosts();
-}
-
 /** Bring `entry`'s window to the front. */
 function front(entry) {
   if (entry.win.isMinimized()) entry.win.restore();
@@ -259,17 +251,24 @@ function front(entry) {
 
 /** Each window can connect to many saved execution hosts. */
 const links = createHostLinks({
-  open: async (hostId, handlers) => {
+  open: async (hostId, handlers, contentsId) => {
     knownHost(hostId);
     const remote = remoteHost(hostId);
     return verifiedLink({
       remote,
-      open: callbacks => remote ? openRemoteHost(remote, callbacks) : ensureLocal().then(d => socketLink(d.socket, callbacks)),
+      open: callbacks => remote ? openRemoteHost(remote, callbacks, contentsId) : ensureLocal().then(d => socketLink(d.socket, callbacks)),
       handlers,
       accept: welcome => {
         if (!remote) { checkWelcome(undefined, welcome); return; }
         const next = bindHostIdentity(hosts, hostId, welcome);
-        saveHosts(hostsFile(), next); // persist before the renderer can send anything
+        if (isDeepStrictEqual(next, hosts)) return;
+        try {
+          saveHosts(hostsFile(), next); // persist before the renderer can send anything
+        } catch (error) {
+          // A machine already bound to its daemon still connects; only a first binding must be saved.
+          if (!remote.daemonHostId) throw error;
+          console.warn(`hosts: ${error.message}`);
+        }
         hosts = next;
       },
     });
@@ -408,7 +407,7 @@ ipcMain.on('viewer:region', (event, token, value) => {
 ipcMain.on('viewer:stop', event => viewer.takeover(event.sender));
 app.on('will-quit', viewer.stop);
 
-ipcMain.on('daemon:send', async (event, hostId, gen, line) => {
+ipcMain.on('daemon:send', async (event, hostId, gen, line, gitClick) => {
   if (!fromUi(event) || typeof line !== 'string') return;
   let frame; try { frame = JSON.parse(line); } catch { return; }
   if (['deck_viewer_offer', 'deck_viewer_desktop', 'deck_viewer_phone'].includes(frame.cmd)) {
@@ -420,6 +419,18 @@ ipcMain.on('daemon:send', async (event, hostId, gen, line) => {
     return;
   }
   if (usesPairedAlfred(frame.cmd) && (hostId !== LOCAL || frame.cmd === 'personal_machine_copy' || frame.cmd === 'personal_project_request')) {
+    if (frame.cmd === 'personal_transfer') {
+      const request = frame.args?.request;
+      const route = request?.route ?? request?.approval?.route;
+      if (route?.controller != null) {
+        try {
+          links.bindAgentMove(event.sender.id, LOCAL, undefined, request, () => hosts.hosts, () => desktopEndpoint(remoteKey()));
+        } catch (error) {
+          event.sender.send('daemon:line', hostId, gen, JSON.stringify({id:frame.id,err:error.message}));
+          return;
+        }
+      }
+    }
     links.sendPairedAlfred(event.sender.id, hostId, gen, frame, remoteHost(hostId));
     return;
   }
@@ -439,7 +450,11 @@ ipcMain.on('daemon:send', async (event, hostId, gen, line) => {
   if (needsAttestation(frame.cmd, hostId !== LOCAL)) {
     try {
       if (hostId !== LOCAL) throw new Error('Protected assistant submissions currently require the installed UI on the same Mac as the project host.');
+      const verifyMove = frame.cmd === 'personal_transfer'
+        ? links.bindAgentMove(event.sender.id, LOCAL, gen, frame.args?.request, () => hosts.hosts, () => desktopEndpoint(remoteKey()))
+        : undefined;
       const { folder, hmr: hmrProfile, ordinary } = await localSubmission(frame);
+      verifyMove?.();
       if (hmrProfile) {
         if (event.sender.isDestroyed() || !fromUi(event)) return;
         line = JSON.stringify(frame);
@@ -457,6 +472,7 @@ ipcMain.on('daemon:send', async (event, hostId, gen, line) => {
           if (event.sender.isDestroyed() || !fromUi(event)) return;
         }
         const outgoing = ordinary ? frame : await attestFrame(frame, { dataDir: folder });
+        verifyMove?.();
         if (event.sender.isDestroyed() || !fromUi(event)) return;
         line = JSON.stringify(outgoing);
       }
@@ -465,7 +481,8 @@ ipcMain.on('daemon:send', async (event, hostId, gen, line) => {
       return;
     }
   }
-  links.send(event.sender.id, hostId, gen, line);
+  links.send(event.sender.id, hostId, gen, line,
+    gitClick === true && frame.cmd === 'room_thread_git_action' && deckWindow(event)?.win.isFocused());
 });
 ipcMain.on('daemon:close', (event, hostId, gen) => { if (fromUi(event)) links.close(event.sender.id, hostId, gen); });
 
@@ -744,17 +761,44 @@ handle('shell:readLocalFile', async (_entry, host, file) => {
 
 handle('connection:list', async () => hostList());
 handle('connection:add', async (_entry, host) => {
+  assertSavable(hostsFile());
   const valid = validHost(host ?? {}, hosts.hosts.map((h) => h.name));
-  hosts = { ...hosts, hosts: [...hosts.hosts, { id: `h-${Date.now().toString(36)}${Math.random().toString(36).slice(2, 6)}`, ...valid }] };
-  writeHosts();
+  const next = { ...hosts, hosts: [...hosts.hosts, { id: `h-${Date.now().toString(36)}${Math.random().toString(36).slice(2, 6)}`, ...valid }] };
+  saveHosts(hostsFile(), next);
+  hosts = next;
+  Menu.setApplicationMenu(menu());
   return hostList();
 });
 /** Say hello at candidate SSH settings; nothing else runs there. */
 const connectionKnownHosts = () => path.join(app.getPath('userData'), 'ssh_known_hosts');
 const remoteKey = () => desktopKey(app.getPath('userData'));
-const openRemoteHost = (host, handlers) => host.transport === 'paired'
-  ? pairedLink(bin, remoteKey(), host, handlers)
-  : savedSshLink({ ...host, knownHostsFile: connectionKnownHosts() }, handlers);
+function openRemoteHost(host, handlers, contentsId) {
+  if (host.transport === 'paired') return pairedLink(bin, remoteKey(), host, handlers);
+  const openSsh = callbacks => savedSshLink({ ...host, knownHostsFile: connectionKnownHosts() }, callbacks);
+  if (process.platform !== 'darwin' || !app.isPackaged) return openSsh(handlers);
+  return sshControlLink({
+    handlers, openSsh,
+    current: () => remoteHost(host.id),
+    device: () => desktopEndpoint(remoteKey()),
+    pair: (link, receive) => remotePipe(bin, remoteKey(), { op: 'pair', link, label: 'This Mac · Apex Deck desktop' }, receive),
+    openPaired: (target, callbacks, signal) => pairedLink(bin, remoteKey(), target, callbacks, signal),
+    focused: () => {
+      const contents = webContents.fromId(contentsId);
+      return !!contents && !!BrowserWindow.fromWebContents(contents)?.isFocused();
+    },
+    confirm: async saved => {
+      const contents = webContents.fromId(contentsId);
+      const win = contents && BrowserWindow.fromWebContents(contents);
+      if (!win?.isFocused()) return false;
+      const choice = await dialog.showMessageBox(win, {
+        type: 'question', buttons: ['Cancel', 'Enable Control'], cancelId: 0, defaultId: 0,
+        message: `Enable Control for this Mac on ${saved.ssh}?`,
+        detail: 'Deck will use your saved SSH connection to pair this Mac with full access to all threads and run the requested action. You can revoke access on the host under Machines.',
+      });
+      return choice.response === 1;
+    },
+  });
+}
 const folders = installMachineService({
   selection: process.platform === 'darwin' && app.isPackaged ? createTextEditSelection({
     open: async handlers => socketLink((await ensureLocal()).socket, handlers),
@@ -770,7 +814,7 @@ const folders = installMachineService({
     if (entry) front(entry); else createWindow(LOCAL);
   },
   onIdle: () => {
-    if (!windows.size && !unsavedEdits.size && !systemQuitting && !folders.background()) void finishQuit();
+    if (!windows.size && !unsavedFile(unsavedEdits, openWindow) && !systemQuitting && !folders.background()) void finishQuit();
   },
 });
 const probeHost = (host, signal) => probeWelcome((handlers) => sshLink({ ...host, knownHostsFile: connectionKnownHosts() }, handlers), { signal });
@@ -805,7 +849,10 @@ function hostPairing(entry) {
   entry.win.webContents.on('did-start-navigation', (_event, _url, _inPlace, mainFrame) => { if (mainFrame) pairing.cancel(); });
   return pairing;
 }
-handle('connection:pairStart', async (entry, link, options) => { hostPairing(entry).start(link, options); });
+handle('connection:pairStart', async (entry, link, options) => {
+  assertSavable(hostsFile());
+  hostPairing(entry).start(link, options);
+});
 handle('connection:pairStatus', async entry => hostPairing(entry).status());
 handle('connection:pairCancel', async entry => hostPairing(entry).cancel());
 const connectionSetups = new Map();
@@ -834,12 +881,19 @@ function connectionSetup(entry) {
   return setup;
 }
 handle('connection:setupCheck', async (entry, fields) => {
+  assertSavable(hostsFile());
   const setup = connectionSetup(entry);
   setup.dispose();
   return setup.check(fields);
 });
-handle('connection:setupTrust', async (entry, ticket) => connectionSetup(entry).trust(ticket));
-handle('connection:setupFinish', async (entry, ticket) => connectionSetup(entry).finish(ticket));
+handle('connection:setupTrust', async (entry, ticket) => {
+  assertSavable(hostsFile());
+  return connectionSetup(entry).trust(ticket);
+});
+handle('connection:setupFinish', async (entry, ticket) => {
+  assertSavable(hostsFile());
+  return connectionSetup(entry).finish(ticket);
+});
 handle('connection:setupCancel', async (entry) => connectionSetup(entry).dispose());
 /** Edit connection's Test: which daemon answers at these settings. Saves nothing. */
 handle('connection:check', async (_entry, fields) => {
@@ -853,6 +907,8 @@ handle('connection:check', async (_entry, fields) => {
  * removal or second edit made meanwhile is never overwritten.
  */
 handle('connection:update', async (_entry, id, fields) => {
+  try { assertSavable(hostsFile()); }
+  catch (e) { return { ok: false, reason: 'invalid', words: e.message }; }
   const host = remoteHost(id);
   if (!host) return { ok: false, reason: 'changed', words: 'There is no such server.' };
   if (host.transport === 'paired') return { ok: false, reason: 'invalid', words: 'This host uses a paired connection. Remove it and pair again to change its connection.' };
@@ -1261,17 +1317,16 @@ function createWindow(host, beside) {
   // Closing the last window asks it first, like Quit. Any other just closes:
   // its host's work goes on, there or in this Mac's daemon.
   win.on('close', (event) => {
-    if (folders?.background() && !unsavedEdits.size && !gate.confirmed) return;
+    if (folders?.background() && !unsavedFile(unsavedEdits, openWindow) && !gate.confirmed) return;
     if (windows.size === 1 && askToQuit(entry)) event.preventDefault();
   });
   win.on('closed', () => {
     browser.closeAll();
     closePopoutsOf(win.id);
     windows.delete(win.id);
-    // Windows closing as the app quits stay in the list, to open next time.
     if (!gate.confirmed && windows.size > 0) {
       app.setBadgeCount([...windows.values()].reduce((sum, e) => sum + e.badge, 0));
-      rememberWindows();
+      Menu.setApplicationMenu(menu());
     }
   });
   // Unsaved edits in the file editor ask the page to stay open. Electron blocks it
@@ -1524,6 +1579,43 @@ function oldAppClosed() {
   return true;
 }
 
+/**
+ * The saved machines for this run, saying what was left out; null to quit.
+ * A smoke run never waits on a message.
+ */
+async function openSavedHosts() {
+  const file = hostsFile();
+  for (;;) {
+    const { state, warnings, failure, skipped } = await openHosts(file);
+    warnings.forEach((warning) => console.warn(`hosts: ${warning}`));
+    if (smoke || (!failure && !skipped)) return state;
+    if (failure?.kind === 'unreadable') {
+      const choice = dialog.showMessageBoxSync({
+        type: 'warning',
+        message: "Your saved machines couldn't be read. Nothing was erased.",
+        detail: `${warnings.join('\n')}\n\nIf you continue without them, machines can't be changed until you restart Deck.`,
+        buttons: ['Try again', 'Continue without them', 'Quit'],
+        defaultId: 0,
+        cancelId: 2,
+        noLink: true,
+      });
+      if (choice === 0) continue;
+      return choice === 1 ? state : null;
+    }
+    let message = 'Some saved machines were left out.';
+    let detail = `${warnings.slice(0, 10).join('\n')}${warnings.length > 10 ? `\nand ${warnings.length - 10} more.` : ''}`
+      + `\n\nThe original is at ${file}. Deck keeps a backup copy beside it before changing the list.`;
+    if (failure) {
+      message = 'Your saved machines file is damaged. No saved machines were loaded.';
+      detail = failure.aside
+        ? `The original was moved to ${failure.aside}.`
+        : `The original is still at ${file}. It couldn't be moved, so machines can't be changed until you restart Deck.`;
+    }
+    dialog.showMessageBoxSync({ type: 'warning', message, detail, buttons: ['Continue'], defaultId: 0, cancelId: 0 });
+    return state;
+  }
+}
+
 app.whenReady().then(async () => {
   if (process.platform === 'darwin' && !app.isPackaged && devUrl) {
     app.dock.setIcon(path.join(repo, 'build', 'icons', 'dev-dock.png'));
@@ -1544,7 +1636,11 @@ app.whenReady().then(async () => {
     app.exit(0);
     return;
   }
-  const { state, warnings } = loadHosts(hostsFile());
+  const state = await openSavedHosts();
+  if (!state) {
+    app.exit(0);
+    return;
+  }
   hosts = state;
   projects = installProjectService({
     app, dialog, safeStorage, powerMonitor, handle, route: remoteHost, projectMenu: folders?.projectMenu,
@@ -1552,14 +1648,13 @@ app.whenReady().then(async () => {
     openPaired: (host, handlers, signal) => pairedLink(bin, remoteKey(), host, handlers, signal),
     authorize: authorizeLocal,
   });
-  warnings.forEach((warning) => console.warn(`hosts: ${warning}`));
   await folders?.boot();
   Menu.setApplicationMenu(menu());
   // The LaunchAgent always runs on a packaged Mac. The daemon reads whether phone connections are on.
   if (agentWanted()) ensureLocal().catch((e) => console.warn(`apex-daemon: ${e.message}`));
   // Each window a step down from the one before, so none hides another.
   const first = createWindow(LOCAL);
-  rememberWindows();
+  Menu.setApplicationMenu(menu());
   startUpdates().catch((e) => console.warn(`updates: ${e.message}`));
   if (smoke) {
     const { runSmoke } = env.APEX_DECK_ANSWERS_SMOKE ? await import('./answers-smoke.mjs') : env.APEX_DECK_MULTI_HOST_ROOT ? { runSmoke: (await import('./multi-host-smoke.mjs')).runMultiHostSmoke } : await import('./smoke.mjs');

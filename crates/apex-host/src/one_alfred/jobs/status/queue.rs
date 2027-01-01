@@ -92,6 +92,8 @@ impl<'a> Home<'a> {
 
     /// Use the installed home identity only for the two closed confirmations.
     /// No packet from a computer can supply a document to sign.
+    /// A first handoff must create a fresh queue. Only a restart or reconnect
+    /// can open a previously committed ledger.
     pub fn open_signed(
         host: &'a Host,
         home: &Replica<'_>,
@@ -122,6 +124,7 @@ impl<'a> Home<'a> {
     fn load(&self, first: bool) -> Result<Ledger, String> {
         let path = self.host.store().root().join(QUEUE);
         let ledger: Ledger = match authority_file::read(&path) {
+            Ok(_) if first => return Err("Alfred home queue already exists".into()),
             Ok(bytes) if bytes.len() <= MAX_BYTES => {
                 serde_json::from_slice(&bytes).map_err(|_| "Unreadable Alfred home queue")?
             }

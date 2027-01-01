@@ -73,6 +73,14 @@ export function decisionPlace(offer: Pick<ReplyOffer, "replySeq" | "decisionSeq"
 /** The answer picked from the agent's list, or the person's own words instead. */
 export type DecisionAnswer = { choice: string } | { typed: string };
 
+export const decisionActions = { pull_request: "open_pull_request", merge: "merge_ready", fix_checks: "fix_checks", fix_failed: "ask_fix", merging: "cancel_merge" } as const;
+
+export function gitButton(backend: Backend, room: string, kind: string, head?: string, pr?: number) {
+  const host = backend.host?.id;
+  return host && host !== "local" && room && head
+    ? JSON.stringify([host, room, kind, head, pr]) : undefined;
+}
+
 export async function actOnDecision(backend: Backend, id: string, shown: ReplyOffer, dismiss: boolean, answer?: DecisionAnswer) {
   const card = shown.decision;
   if (!card) throw new Error("This decision is no longer available.");
@@ -102,7 +110,7 @@ export async function actOnDecision(backend: Backend, id: string, shown: ReplyOf
     return "";
   }
   if (card.kind === "question") throw new Error("There is no executable action.");
-  const kind = ({ pull_request: "open_pull_request", merge: "merge_ready", fix_checks: "fix_checks", fix_failed: "ask_fix", merging: "cancel_merge" } as const)[card.kind];
+  const kind = decisionActions[card.kind];
   if (!kind || (kind === "cancel_merge" && !card.cancellable))
     throw new Error("This action is no longer available.");
   // The card names the merge request it showed, which may be in an agent's task

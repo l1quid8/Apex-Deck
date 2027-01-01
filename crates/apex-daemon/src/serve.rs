@@ -129,9 +129,22 @@ async fn serve(paths: HostPaths, socket: PathBuf, options: ServeOptions, _lock: 
         tracing::info!("model gateway on http://{}:{}/v1", gateway["bind"].as_str().unwrap_or_default(), gateway["port"]);
     }
 
+    // Borrow this boot's owner. No detached session can survive shutdown
+    // or take over a replacement endpoint. A refusal leaves Deck available.
+    let (home_control, home_lease) = tokio::sync::watch::channel(());
+    let mut home_running = cfg!(all(target_os = "linux", feature = "remote")) && !remote.is_null();
+    let mut home = Box::pin(async {
+        #[cfg(all(feature = "remote", unix, any(target_os = "linux", test)))]
+        if crate::alfred_link::home::activation::startup(&daemon, &_lock, home_lease).await.is_err() {
+            tracing::warn!("One Alfred stayed closed or stopped. Check the home installation and trust.");
+        }
+        #[cfg(not(all(feature = "remote", unix, any(target_os = "linux", test))))]
+        drop(home_lease);
+    });
     loop {
         tokio::select! {
             _ = &mut stop => break,
+            _ = &mut home, if home_running => home_running = false,
             accepted=async {match &mut control {Some(listener)=>listener.accept().await,None=>std::future::pending().await}}=>{
                 if let Ok(stream)=accepted {
                     let (r,w)=ipc::split(stream);let(mut input,mut output)=protocol::lines(r,w);
@@ -167,6 +180,10 @@ async fn serve(paths: HostPaths, socket: PathBuf, options: ServeOptions, _lock: 
         }
     }
     tracing::info!("stopping");
+    drop(home_control);
+    if home_running {
+        home.await;
+    }
     #[cfg(all(target_os = "macos", feature = "apexdriver-preview", not(feature = "dev-computer-use")))]
     drop(driver);
     crate::gateway_admin::stop(&daemon).await;

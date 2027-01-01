@@ -59,7 +59,7 @@ import { deriveCompanionCatalog, reconcileCompanionSelection, companionFloatCont
 import { AssistantProjects } from './AssistantProjects';
 import { AssistantCreationDialog } from './AssistantCreationDialog';
 import { TransferDialog } from './alfred/TransferDialog';
-import { TRANSFER } from './alfred/transfer';
+import { LOCATIONS, TRANSFER, watchActivationReceipts } from './alfred/transfer';
 import { AssistantWorkspaceAvatar } from "./AssistantWorkspaceAvatar";
 import { AssistantWorkspace, AssistantEditor } from "./AssistantWorkspace";
 import type { Place } from "./alfred/useAlfred";
@@ -130,7 +130,7 @@ import { discardQuestion, unsavedEditName } from "./unsavedEdits";
 import { PathPrompt } from "./PathPrompt";
 import { SidebarHandle } from "./SidebarHandle";
 import { SIDEBAR_DEFAULT, loadWidths, saveWidths, type Sidebar, type SidebarWidths } from "./sidebars";
-import { threadPaneStatus, workingFor } from "./composerStatus";
+import { hostOfRoomKey, hostRoomKey, replaceHostBackgroundCommands, threadPaneStatus, workingFor } from "./composerStatus";
 import { approvalSnapshot, dueEscalations, escalationKey, openCards, subscribeApprovals } from "./approvals";
 import { AutoResetNotices } from "./AutoResetNotices";
 import { UNDO_MS, closeAllPlan, closeNeedsConfirm, closeQuestion, loadedPanes, paneSection, quitQuestions, reconnectedCloseQuestion, removeCounts, removeProjectQuestion, removeQuestion, restoredArrangements, savedArrangements, savedPanes, stayedOpen, stillRunning, assistantsRunning, unreachableCloseQuestion } from "./closing";
@@ -153,7 +153,7 @@ import { isWindows, pathBase, pathParts } from "./paths";
 import { activate, closeTab, closePanel, defaultPanel, designPlaceOf, loadPanel, openTab, parsePanel, savePanel, setFull, sideTerminalProject, type RightPanelState, type SideProject } from "./rightPanelModel";
 import { publishDesignContext } from "./designContext";
 import { DesignPanel } from "./DesignPanel";
-import type { AgentInfo, AppSection, AppSession, Pane, PaneStatus, ParticipantConfig, ThreadStatus, ToolServer, Workspace } from "./types";
+import type { AgentInfo, AppSection, AppSession, BackgroundCommand, Pane, PaneStatus, ParticipantConfig, ThreadStatus, ToolServer, Workspace } from "./types";
 import { restartQuestions, updateActions, useUpdates } from "./updates.ts";
 import { UpdateNotices } from "./UpdateNotices.tsx";
 import { ipcWords } from "./electronShell";
@@ -266,6 +266,10 @@ export function App() {
   const [restoringAssistant,setRestoringAssistant]=useState<string|null>(null);
   const [assistantNotebookProject,setAssistantNotebookProject]=useState<ProjectRef>();
   const [creationHost, setCreationHost] = useState("local");
+  const beginAssistantCreation = () => {
+    setCreationHost("local");
+    setCreatingAssistant(true);
+  };
   /** Bumped by the title bar's + New agent button. */
   const [newAgentRequest, setNewAgentRequest] = useState(0);
   /** What each thread reports: its head's words, and who is replying or stopped on a card. */
@@ -687,6 +691,7 @@ export function App() {
   const [loopSlot, setLoopSlot] = useState<HTMLElement | null>(null);
   /** Every thread's goal or loop, by thread id, for the Goal and Loop tabs and the Scheduled rail section. */
   const [roomRunners, setRoomRunners] = useState<Record<string, RunnerSnapshot>>({});
+  const [roomBackgroundCommands, setRoomBackgroundCommands] = useState<Record<string, BackgroundCommand[]>>({});
   /** The same for threads on screen, as each chat reads it from its own machine. */
   const [openRunners, setOpenRunners] = useState<Record<string, RunnerSnapshot | null>>({});
   const onRunner = useCallback((id: string, snapshot: RunnerSnapshot | null) => setOpenRunners((all) => (all[id] ?? null) === snapshot ? all : { ...all, [id]: snapshot }), []);
@@ -937,6 +942,72 @@ export function App() {
     return () => { alive = false; off?.(); };
   }, [backend]);
 
+  // Every thread's active `task run` background commands, read once on connect
+  // and kept current by host events so closed threads also light up in the sidebar.
+  const backgroundCommandHostsKey = useMemo(() => {
+    const ids = new Set<string>(["local"]);
+    for (const workspace of savedWorkspaces) {
+      const hostId = workspaceHost(workspace);
+      if (hostId !== "local" && hostList.some((host) => host.id === hostId && host.remote)) ids.add(hostId);
+    }
+    return [...ids].sort().join("\n");
+  }, [savedWorkspaces, hostList]);
+  useEffect(() => {
+    if (!backend) { setRoomBackgroundCommands({}); return; }
+    let alive = true;
+    const stops: (() => void)[] = [];
+    const hostIds = backgroundCommandHostsKey ? backgroundCommandHostsKey.split("\n") : ["local"];
+    const activeSet = new Set(hostIds);
+    setRoomBackgroundCommands((all) => {
+      let changed = false;
+      const next: Record<string, BackgroundCommand[]> = {};
+      for (const [key, value] of Object.entries(all)) {
+        const hostId = hostOfRoomKey(key);
+        if (hostId !== null && activeSet.has(hostId)) next[key] = value;
+        else changed = true;
+      }
+      return changed ? next : all;
+    });
+    const setHostAll = (hostId: string, byRoom: Record<string, BackgroundCommand[]>) =>
+      setRoomBackgroundCommands((all) => replaceHostBackgroundCommands(all, hostId, byRoom));
+    const putRoom = (hostId: string, room: string, commands: BackgroundCommand[]) => setRoomBackgroundCommands((all) => {
+      const key = hostRoomKey(hostId, room);
+      if (commands.length === 0) {
+        if (!(key in all)) return all;
+        const { [key]: _gone, ...rest } = all;
+        return rest;
+      }
+      return { ...all, [key]: commands };
+    });
+    for (const hostId of hostIds) {
+      let route: Backend | null = null;
+      try { route = hostId === "local" ? backend : backend.machines?.get(hostId) ?? null; } catch { route = null; }
+      if (!route) continue;
+      // A reconnect can supersede a list read. Keep even empty events until
+      // the matching reply arrives, so completed watches stay cleared.
+      let pending: Map<string, BackgroundCommand[]> | undefined;
+      const load = async () => {
+        const changes = pending = new Map<string, BackgroundCommand[]>();
+        try {
+          const list = await route!.roomBackgroundCommandsList?.();
+          if (alive && pending === changes && list) {
+            setHostAll(hostId, { ...list.commands, ...Object.fromEntries(changes) });
+          }
+        } catch { /* older host or disconnected */ }
+        finally { if (pending === changes) pending = undefined; }
+      };
+      void route.onRoomBackgroundCommandsChanged?.((room, commands) => {
+        if (!alive) return;
+        pending?.set(room, commands);
+        putRoom(hostId, room, commands);
+      }).then((stop) => { if (alive) stops.push(stop); else stop(); }).catch(() => {});
+      void load();
+      const offRecover = route.host?.connection.recover?.(load);
+      if (offRecover) stops.push(offRecover);
+    }
+    return () => { alive = false; stops.forEach((stop) => stop()); };
+  }, [backend, backgroundCommandHostsKey]);
+
   useEffect(() => {
     if (!backend) return;
     void backend.hosts?.references?.(savedWorkspaces.map(workspaceHost)).catch(() => {});
@@ -970,6 +1041,12 @@ export function App() {
     }).then((stop) => { if (alive) off = stop; else stop(); }, () => {});
     return () => { alive = false; off?.(); };
   }, [backend]);
+
+  useEffect(() => {
+    const machines = backend?.machines;
+    if (!machines || backend?.demo) return;
+    return watchActivationReceipts({hosts: hostList, backend: hostBackend}, id => machines.connection(id));
+  }, [backend, hostList]);
 
   // The saved machines, for server names in the sidebar. Settings can change them.
   useEffect(() => {
@@ -1078,6 +1155,12 @@ export function App() {
     setPreviewStatus((all) => (all[paneId] === text ? all : { ...all, [paneId]: text }));
   }, []);
 
+  /** The workspace and machine of a pane, for its status and menus. */
+  const hostOfPane = (pane: Pane) => {
+    const workspace = workspaces.find((w) => w.id === pane.workspaceId);
+    return { workspace, hostId: (pane as Pane & { hostId?: string }).hostId ?? (workspace ? workspaceHost(workspace) : "local") };
+  };
+
   const statusOf = (pane: Pane): PaneStatus => {
     if (pane.kind === "preview") return "idle";
     // A stopped or exited terminal reads "exited": it never asks before closing.
@@ -1085,7 +1168,12 @@ export function App() {
       const working = Date.now() - (lastOutput.current.get(pane.id) ?? 0) < WORKING_WINDOW_MS;
       return terminalStatus(runs[pane.id], attention[pane.id]?.kind ?? null, working);
     }
-    return threadPaneStatus(threadStatus[pane.id], attention[pane.id]);
+    const base = threadStatus[pane.id];
+    const bg = roomBackgroundCommands[hostRoomKey(hostOfPane(pane).hostId, pane.id)];
+    const effective = bg?.length && !base?.watching?.length
+      ? { ...(base ?? { text: "", replying: [], waiting: [] }), watching: bg.map((cmd) => cmd.bot) }
+      : base;
+    return threadPaneStatus(effective, attention[pane.id]);
   };
 
   const priorWorkCatalog=useRef(chats.catalog);
@@ -1942,11 +2030,6 @@ export function App() {
     } catch (error) { setStorageError(String(error)); }
   };
 
-  /** The workspace and machine of a pane, for its menus. */
-  const hostOfPane = (pane: Pane) => {
-    const workspace = workspaces.find((w) => w.id === pane.workspaceId);
-    return { workspace, hostId: (pane as Pane & { hostId?: string }).hostId ?? (workspace ? workspaceHost(workspace) : "local") };
-  };
   /** Agents found on a pane's machine; a server's never borrow the Mac's. */
   const agentsOn = (hostId: string): AgentInfo[] => {
     if (hostId === "local" || !backend?.machines) return agents;
@@ -2634,7 +2717,7 @@ export function App() {
     const routeHostId=host?.routeHostId??'';
     return deriveCompanionCatalog({owner,assistant:{id:owner.assistantId,hostId:summary?.ref.hostId??'',projects:summary?.projects??[]},routeHostId,authenticatedHostId:authenticatedProjectHost(routeHostId),catalog:chats.catalog,panes:viewPanes,workspaces,focusedPane,excluded:deleting,authenticatedHostForRoute:authenticatedProjectHost,canonicalProjectForWorkspace,threadStatus:(route,id)=>{
       const pane=viewPanes.find(p=>p.id===id&&workspaceHost(workspaces.find(w=>w.id===p.workspaceId)??{id:'',name:'',path:''})===route);
-      const state=pane&&threadStatus[pane.id];return state?.waiting?.length?'Waiting for you':state?.busy?'Working':state?'Idle':undefined;
+      const state=pane&&threadStatus[pane.id];const bg=pane&&roomBackgroundCommands[hostRoomKey(hostOfPane(pane).hostId,pane.id)];return state?.waiting?.length?'Waiting for you':state?.busy?'Working':(state?.watching?.length||bg?.length)?'Watching':state?'Idle':undefined;
     }});
   }
   function companionChoiceFor(owner:AssistantRef,catalog:CompanionCatalog):CompanionSelection {
@@ -2783,8 +2866,12 @@ export function App() {
     setPairedRoute(added?.id ?? null);
     setHostList(list);
   }
-  const transferButton = (expected: AssistantRef | "all") => backend?.supports?.(TRANSFER) &&
-    <button type="button" className="assistant-transfer-open" onClick={() => { setCreatingAssistant(false); setTransfer(expected); }}>Move or restore Alfred</button>;
+  const canMove = backend?.supports?.(LOCATIONS) || backend?.supports?.(TRANSFER);
+  const moveAgent = (expected: AssistantRef | "all") => { setCreatingAssistant(false); setTransfer(expected); };
+  const transferButton = (expected: AssistantRef | "all") => canMove &&
+    <button type="button" className="assistant-transfer-open" onClick={() => moveAgent(expected)}>
+      {expected === "all" && backend?.supports?.(LOCATIONS) ? "Resume an agent move" : "Move agent"}
+    </button>;
   const selectedAssistant = mainView.kind === 'assistant' ? assistants.lane(mainView.assistant) : null;
   const openAssistant = (ref:AssistantRef) => { assistants.select(ref); setMainView({kind:'assistant',assistant:ref,section:'chat'}); setCreatingAssistant(false); setSettingsOpen(null); closeApexAgent(); };
   const movedAssistant = !selectedAssistant && mainView.kind === 'assistant' && assistants.selected
@@ -3467,7 +3554,7 @@ export function App() {
     if (action.kind === "search") { setRailOpen(true); setSearchFocus((n) => n + 1); return; }
     if (action.kind === "assistant") {
       if (assistants.selected) openAssistant(assistants.selected);
-      else setCreatingAssistant(true);
+      else beginAssistantCreation();
       return;
     }
     // Any other deck shortcut is about the deck, so it closes settings first.
@@ -3730,7 +3817,7 @@ export function App() {
             rosterProblem={rosterMessage(assistants.assistants,assistants.hosts)}
             onOpenAssistant={ref=>{setOpenChat(null);openAssistant(ref);}}
             onPopOutAssistant={window.apexDeck?.popout?ref=>{const lane=assistants.lane(ref);if(lane)void floatControls.open(ref,lane.name).catch(error=>toast(String(error instanceof Error?error.message:error)));}:undefined}
-            onCreateAssistant={()=>{setOpenChat(null);setCreatingAssistant(true);setMainView({kind:'workspace'});}}
+            onCreateAssistant={()=>{setOpenChat(null);beginAssistantCreation();setMainView({kind:'workspace'});}}
             chats={<ChatRail chats={chats} openKey={openChat ? chatKey(openChat) : null} onNew={() => setNewChatOpen(true)} onOpen={(row) => { setMainView({kind:"workspace"}); setCreatingAssistant(false); setSettingsOpen(null); setOpenChat({ hostId: row.hostId, room: row.id }); }} />}
             trash={<ThreadTrash chats={chats} onRestore={restoreTrashedThread} />}
             scheduled={scheduled}
@@ -3836,6 +3923,9 @@ export function App() {
               try { paneBackend = backendFor(pane); } catch (error) { destinationError = String(error); }
               // The thread's own goal or loop pill already says this in the same header.
               const runnerNews = runnerAsk(openRunners[pane.id] ?? null)?.short;
+              // A watcher replaces the previous "New reply" flag, never a question or failure.
+              const flag = attention[pane.id];
+              const watching = status === "working" && threadStatus[pane.id]?.watching?.length;
               return (
                 <section
                   key={pane.id}
@@ -3860,7 +3950,7 @@ export function App() {
                     if (pane.unread && !(pane as Pane & { assistantTaskId?: string }).assistantTaskId) setPanes(list => setUnread(list, pane.id, false));
                   }}
                 >
-                  <PaneHead pane={pane} workspace={workspace} status={status} attention={attention[pane.id]?.note === runnerNews ? undefined : attention[pane.id]}
+                  <PaneHead pane={pane} workspace={workspace} status={status} attention={flag?.note === runnerNews || (watching && flag?.kind === "done") ? undefined : flag}
                     route={routeFor(pane.id)}
                     statusText={pane.kind === "chat" ? threadStatus[pane.id]?.text ?? "" : pane.kind === "preview" ? previewStatus[pane.id] ?? "" : status === "working" ? workingFor(runStart.current.get(pane.id) ?? Date.now(), Date.now()) : stateWord(runs[pane.id], false)}
                     server={servers[pane.id]} host={paneBackend?.host ?? null} maximized={maximized === pane.id}
@@ -3955,7 +4045,7 @@ export function App() {
               onKeepThread={(project,id)=>{const pane=viewPanes.find(p=>p.id===id&&p.workspaceId===project.workspaceId);if(pane)keepAssistantThread(pane);else toast('Reconnect this task conversation before keeping it.');}}
               onOpenThread={(project,id)=>{const workspace=resolveAssistantProject(project,workspaces,authenticatedProjectHost,canonicalProjectForWorkspace);const destination=workspace?assistantWorkerThreadDestination(workspace,id,viewPanes,new Set([...deleting,...poppedIds])):null;if(!destination?.pane){toast('Reconnect this project or return its worker thread to Deck to open it.');return;}focusPane(destination.pane);setMaximized(destination.maximized);}}
             />:undefined}
-            editor={assistantBackend ? <>{transferButton(mainView.assistant)}<AssistantEditor onPopOut={window.apexDeck?.popout&&selectedAssistant.ref?popOutAssistant:undefined} onArchived={()=>setMainView({kind:'workspace'})} onOpenBrowser={openAssistantBrowser} machineName={selectedAssistant.hostName} voiceSettings={settings.voice} onVoiceSettings={voice=>setSettings(s=>({...s,voice}))} key={assistantIdentityKey(mainView.assistant)} onOpenMemory={()=>openAlfredPlace("memory")} onOpenPlace={openAlfredPlace} onOpenThread={openAlfredThread} backend={assistantBackend} profiles={profiles} disabledProviders={disabledProviders} lane={selectedAssistant} hostId={mainView.assistant.hostId} projects={workspaces.filter(workspace=>!workspace.hidden && workspaceHost(workspace)===assistantHost?.routeHostId).map(workspace=>{const canonical=canonicalProjectForWorkspace(workspace);return canonical?{...workspace,path:canonical.cwd}:workspace;}).filter(workspace=>Boolean(workspace.path?.trim()))} onCommitted={()=>{void assistants.refresh();}} onSaved={()=>{const owner=mainView.assistant;setMainView(before=>assistantSettingsSaved(before,owner));}}/></> : <p role="status">Reconnect the assistant's machine to edit Settings.</p>}
+            editor={assistantBackend ? <>{!selectedAssistant.home && transferButton(mainView.assistant)}<AssistantEditor onMove={canMove ? () => moveAgent(mainView.assistant) : undefined} onPopOut={window.apexDeck?.popout&&selectedAssistant.ref?popOutAssistant:undefined} onArchived={()=>setMainView({kind:'workspace'})} onOpenBrowser={openAssistantBrowser} machineName={selectedAssistant.hostName} voiceSettings={settings.voice} onVoiceSettings={voice=>setSettings(s=>({...s,voice}))} key={assistantIdentityKey(mainView.assistant)} onOpenMemory={()=>openAlfredPlace("memory")} onOpenPlace={openAlfredPlace} onOpenThread={openAlfredThread} backend={assistantBackend} profiles={profiles} disabledProviders={disabledProviders} lane={selectedAssistant} hostId={mainView.assistant.hostId} projects={workspaces.filter(workspace=>!workspace.hidden && workspaceHost(workspace)===assistantHost?.routeHostId).map(workspace=>{const canonical=canonicalProjectForWorkspace(workspace);return canonical?{...workspace,path:canonical.cwd}:workspace;}).filter(workspace=>Boolean(workspace.path?.trim()))} onCommitted={()=>{void assistants.refresh();}} onSaved={()=>{const owner=mainView.assistant;setMainView(before=>assistantSettingsSaved(before,owner));}}/></> : <p role="status">Reconnect the assistant's machine to edit Settings.</p>}
             chat={<ApexAgentAll onAlfredThread={openAlfredThread} onAlfredSettings={()=>openAlfredPlace("settings")} thinkingIndicator={settings.thinkingIndicator} delegatedTasks={selectedDelegatedTasks} decisionBackendForTask={task=>{ const row=delegatedDecisionRow(workspaceTaskRows,task,selectedAssistant.ref); if(!row) return null; try { const route=hostBackend(row.routeHostId); return workspaceTaskHostMatches(row,route.host?.connection.get().status) ? route : null; } catch { return null; } }} voiceBackend={assistantBackend??undefined} voiceSettings={settings.voice} onVoiceSettings={voice=>setSettings(s=>({...s,voice}))} voiceHeader={assistantVoiceHost} onVoiceFocus={()=>navigateAssistant('chat')} onOpenBrowser={openAssistantBrowser} key={selectedAssistant.draftKey} landingTexture={effectiveLandingTexture(settings.landingTexture ?? DEFAULT_LANDING_TEXTURE, appearance)} draftKey={selectedAssistant.draftKey} assistantAvatar={<AssistantWorkspaceAvatar lane={selectedAssistant} backend={assistantBackend??undefined}/>} embedded personalLaneId={selectedAssistant.draftKey} onNavigatePanel={panel=>navigateAssistant(panel==='activity'?'chat':panel)} workspaces={scopedAssistantWorkspaces} monitors={scopedAssistantMonitors} serversByLane={serversByLane} serverStatusByLane={serverStatusByLane} onReply={replyToAssistant} onMutate={mutateAssistant} onReact={(id,message,emoji,enabled)=>id===selectedAssistant.draftKey?selectedAssistant.react(message,emoji,enabled):reactToAssistant(id,message,emoji,enabled)} saveAttachment={(id,name,bytes)=>id===selectedAssistant.draftKey?selectedAssistant.saveAttachment(name,bytes):saveAssistantAttachment(id,name,bytes)} pickAttachmentFolder={id=>id===selectedAssistant.draftKey?selectedAssistant.pickFolder():pickAssistantAttachmentFolder(id)} onSetUp={openApexAgentProject}  onClose={()=>setMainView({kind:'workspace'})}
             offlineWorkspaceIds={workspaces.filter((workspace) => offlineHost(workspaceHost(workspace))).map((workspace) => workspace.id)} onOpenEvidence={openAssistantEvidence}  overviewEntries={[]} personal={selectedAssistant}
             />} />}
@@ -3963,22 +4053,24 @@ export function App() {
             ? <UnavailableAlfred collection={assistants} onOpen={openAssistant} onClose={() => setMainView({kind:'workspace'})} />
             : <div className="picker">{transferButton(mainView.assistant)}<p role="status">This assistant is unavailable. Refresh or reconnect its machine.</p><button onClick={()=>setMainView({kind:'workspace'})}>Back to Workspaces</button></div>)}
           {transfer && <TransferDialog hosts={hostList} backend={hostBackend} expected={transfer === "all" ? undefined : transfer}
-            refresh={assistants.refresh} onClose={() => setTransfer(null)} onOpen={ref => {openAssistant(ref);setTransfer(null);}}/>}
+            refresh={assistants.refresh} manage={() => {setTransfer(null); setSettingsOpen("hosts");}} onClose={() => setTransfer(null)} onOpen={ref => {openAssistant(ref);setTransfer(null);}}/>}
           {creatingAssistant && <AssistantCreationDialog onClose={()=>setCreatingAssistant(false)}>{(()=>{
             const machines = assistants.hosts.map(host => ({
-              ...host, setupProblem: host.hostId && (host.state === "ready" || host.state === "empty")
+              ...host, name: host.routeHostId === "local" ? "This computer" : host.name, setupProblem: host.hostId && (host.state === "ready" || host.state === "empty")
                 ? assistants.creationProblem(host.routeHostId, host.hostId)
                 : host.problem || "Connect this machine first.",
             }));
-            const machinePicker = <label className="assistant-setting-row"><span>Machine</span>
+            const machinePicker = <label className="assistant-setting-row"><span>Agent location<small>{creationHost === "local" ? "Move it later in agent settings." : "Moves require full access and support on both machines."}</small></span>
               <select aria-label="Assistant machine" value={creationHost} onChange={e=>setCreationHost(e.target.value)}>
+                {!machines.some(machine => machine.routeHostId === creationHost) &&
+                  <option value={creationHost} disabled>{creationHost === "local" ? "This computer" : "Unavailable machine"}</option>}
                 {machines.map(machine=><option key={machine.routeHostId} value={machine.routeHostId} disabled={!!machine.setupProblem}>
                   {machine.name}{machine.setupProblem && ` — ${machine.setupProblem}`}
                 </option>)}
               </select></label>;
             const host = machines.find(machine=>machine.routeHostId===creationHost);
             return host?.hostId && !host.setupProblem ? <AssistantEditor key={host.hostId} backend={hostBackend(host.routeHostId)} profiles={profiles} disabledProviders={disabledProviders} hostId={host.hostId} projects={[]} machineName={host.name} machinePicker={machinePicker} onCreate={async input=>{const {request,brief}=splitFirstBrief(input);const ref=await assistants.create(host.routeHostId,request,host.hostId);if(brief)prefillAssistantComposer(assistantIdentityKey(ref),brief);return ref;}} onSaved={ref=>{if(ref)openAssistant(ref);}}/> : <>{machinePicker}<p role="status">{host?.setupProblem || "Connect a machine with assistant workspace support to create a teammate."}</p></>;
-          })()}{transferButton("all")}<details className="assistant-archived-list"><summary>Archived assistants ({assistants.archivedAssistants.length})</summary><p className="muted">Restore keeps the same history and projects. Restored assistants stay paused.</p>{assistants.archivedAssistants.map(item=><div className="assistant-archived-row" key={assistantIdentityKey(item.ref)}><span><strong>{item.name}</strong><small>{item.hostName}{item.offline?' · Offline':''}</small></span>{item.transferLocked ? <span>Read-only transfer copy</span> : <button type="button" disabled={item.offline||restoringAssistant!==null} onClick={()=>{setRestoringAssistant(assistantIdentityKey(item.ref));void assistants.restoreAssistant(item.ref,item.revision).then(()=>toast('Assistant restored and paused. Open it from Your team.')).catch(error=>toast(String(error))).finally(()=>setRestoringAssistant(null));}}>Restore</button>}</div>)}{!assistants.archivedAssistants.length&&<p className="muted">No archived assistants.</p>}</details></AssistantCreationDialog>}
+          })()}{transferButton("all")}<details className="assistant-archived-list"><summary>Archived assistants ({assistants.archivedAssistants.length})</summary><p className="muted">Restore keeps the same history and projects. Restored assistants stay paused.</p>{assistants.archivedAssistants.map(item=><div className="assistant-archived-row" key={assistantIdentityKey(item.ref)}><span><strong>{item.name}</strong><small>{item.hostName}{item.offline?' · Offline':''}</small></span>{item.transferLocked ? <span>Read-only transfer copy {transferButton(item.ref)}</span> : <button type="button" disabled={item.offline||restoringAssistant!==null} onClick={()=>{setRestoringAssistant(assistantIdentityKey(item.ref));void assistants.restoreAssistant(item.ref,item.revision).then(()=>toast('Assistant restored and paused. Open it from Your team.')).catch(error=>toast(String(error))).finally(()=>setRestoringAssistant(null));}}>Restore</button>}</div>)}{!assistants.archivedAssistants.length&&<p className="muted">No archived assistants.</p>}</details></AssistantCreationDialog>}
         {apexAgentWorkspace && typeof apexAgentWorkspace!=='string' && !apexWorkspace && <aside className="assistant-source-view"><p role="alert">This exact project is unavailable. Reconnect its machine or restore its assigned folder.</p><button onClick={closeApexAgentAndReturnFocus}>Back</button></aside>}
         {apexWorkspace && <aside className="assistant-source-view" aria-label={`${assistantDisplayName(selectedAssistant?.name)} for ${apexWorkspace.name}`}>
           {apexAgentBackend

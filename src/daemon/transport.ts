@@ -29,7 +29,9 @@ export function daemonTransport(client: Pick<DaemonClient, "call" | "on"> & Part
         throw new RequestNotSent("Update both machines to verify the return copy before stopping Alfred.");
       if ((cmd === "personal_transfer" || cmd === "personal_create") && args?.expectedHostId !== undefined &&
           (!args.expectedHostId || client.hasCapability?.("alfred_paired_setup_v1") !== true ||
-           client.hasCapability?.(cmd === "personal_transfer" ? "alfred_owner_transfer_v1" : "assistant_workspace_v4") !== true))
+           (cmd === "personal_transfer"
+              ? !client.hasCapability?.("alfred_owner_transfer_v1") && !client.hasCapability?.("alfred_agent_location_v1")
+              : !client.hasCapability?.("assistant_workspace_v4"))))
         throw new RequestNotSent("Update and reconnect to the paired machine before continuing setup.");
       if (cmd === "personal_send_checked" && client.hasCapability?.("alfred_delivery_v1") !== true)
         throw new RequestNotSent("Update the assistant’s machine before retrying queued messages.");

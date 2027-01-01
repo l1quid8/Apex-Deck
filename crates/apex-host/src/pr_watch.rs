@@ -11,6 +11,27 @@ use std::time::Duration;
 pub const MAX_WAKES: u8 = 3;
 pub const EVERY: Duration = Duration::from_secs(60);
 
+#[derive(schemars::JsonSchema, Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PrWatchState {
+    Watching,
+    Passed,
+    Failed,
+    Conflict,
+    GaveUp,
+}
+
+#[derive(schemars::JsonSchema, Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PrWatchSummary {
+    pub pr: u64,
+    pub state: PrWatchState,
+    pub wakes_used: u8,
+    pub max_wakes: u8,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Seen {
     pub pr: Option<u64>,
@@ -216,6 +237,15 @@ struct Ledger {
 
 impl VersionedDocument for Ledger {}
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Observed {
+    pr: u64,
+    branch: String,
+    head: String,
+    state: PrWatchState,
+    detail: Option<String>,
+}
+
 #[derive(Default)]
 struct Cache {
     ledger: Option<Ledger>,
@@ -225,6 +255,7 @@ struct Cache {
 pub struct PrWatch {
     path: PathBuf,
     cache: Mutex<Cache>,
+    observations: Mutex<BTreeMap<String, Observed>>,
 }
 
 impl PrWatch {
@@ -232,7 +263,102 @@ impl PrWatch {
         Self {
             path: data.join("pr-watch-v1.json"),
             cache: Mutex::new(Cache::default()),
+            observations: Mutex::new(BTreeMap::new()),
         }
+    }
+
+    /// Remember the latest live poll observation for `room` in memory so
+    /// `room_git_status` can report calm PR watch status without re-polling GitHub.
+    pub fn note_observation(&self, room: &str, w: &Workflow, now: &Observation) {
+        let mut observations = self.observations.lock().unwrap();
+        let Some(pr) = w.pr else {
+            observations.remove(room);
+            return;
+        };
+        let entry = match now {
+            Observation::Running => Some(Observed {
+                pr,
+                branch: w.branch.clone(),
+                head: w.head.clone(),
+                state: PrWatchState::Watching,
+                detail: None,
+            }),
+            Observation::Passed => Some(Observed {
+                pr,
+                branch: w.branch.clone(),
+                head: w.head.clone(),
+                state: PrWatchState::Passed,
+                detail: None,
+            }),
+            Observation::Failed { head, names, .. } => Some(Observed {
+                pr,
+                branch: w.branch.clone(),
+                head: head.clone(),
+                state: PrWatchState::Failed,
+                detail: (!names.is_empty()).then(|| names.join(", ")),
+            }),
+            Observation::Conflict { head } => Some(Observed {
+                pr,
+                branch: w.branch.clone(),
+                head: head.clone(),
+                state: PrWatchState::Conflict,
+                detail: None,
+            }),
+            Observation::Merged { .. } | Observation::Closed => None,
+            Observation::LocalCheckFailed { .. } => return,
+        };
+        match entry {
+            Some(observed) => {
+                observations.insert(room.to_owned(), observed);
+            }
+            None => {
+                observations.remove(room);
+            }
+        }
+    }
+
+    /// Read-only PR watcher summary for `room_git_status`. Never mutates the
+    /// saved budget file.
+    pub fn summary(&self, room: &str, w: &Workflow) -> Option<PrWatchSummary> {
+        let pr = w.pr?;
+        let seen = self.peek_seen(room, w);
+        let observed = self
+            .observations
+            .lock()
+            .unwrap()
+            .get(room)
+            .filter(|obs| obs.pr == pr && obs.branch == w.branch && obs.head == w.head)
+            .cloned();
+        let (state, detail) = if seen.gave_up_at.is_some() {
+            (PrWatchState::GaveUp, observed.and_then(|obs| obs.detail))
+        } else if let Some(obs) = observed {
+            (obs.state, obs.detail)
+        } else {
+            (PrWatchState::Watching, None)
+        };
+        Some(PrWatchSummary {
+            pr,
+            state,
+            wakes_used: seen.wakes,
+            max_wakes: MAX_WAKES,
+            detail,
+        })
+    }
+
+    fn peek_seen(&self, room: &str, w: &Workflow) -> Seen {
+        let Ok(mut cache) = self.cache.lock() else {
+            return Seen::default();
+        };
+        let Ok(ledger) = self.ledger(&mut cache) else {
+            return Seen::default();
+        };
+        let Some(seen) = ledger.rooms.get(room) else {
+            return Seen::default();
+        };
+        if seen.branch != w.branch || matches!((seen.pr, w.pr), (Some(a), Some(b)) if a != b) {
+            return Seen::default();
+        }
+        seen.clone()
     }
 
     pub fn seen(&self, room: &str, w: &Workflow) -> Result<Seen, String> {
@@ -583,5 +709,53 @@ mod tests {
             next(&w, &seen, &Observation::Passed, OwnerState::Ready, false, false),
             Act::Nothing
         );
+    }
+
+    #[test]
+    fn summary_reflects_live_observations_wake_budget_and_ignores_stale_heads() {
+        let dir = TestDataDir::new();
+        let state = PrWatch::load(dir.path());
+        let mut w = workflow();
+        w.phase = crate::thread_git::Phase::Ready;
+        w.pr = None;
+        assert_eq!(state.summary("room", &w), None);
+
+        w.pr = Some(7);
+        assert_eq!(
+            state.summary("room", &w),
+            Some(PrWatchSummary {
+                pr: 7,
+                state: PrWatchState::Watching,
+                wakes_used: 0,
+                max_wakes: MAX_WAKES,
+                detail: None,
+            })
+        );
+
+        state.note_observation("room", &w, &Observation::Passed);
+        assert_eq!(state.summary("room", &w).unwrap().state, PrWatchState::Passed);
+
+        state.note_observation("room", &w, &failure(&w.head));
+        let failed = state.summary("room", &w).unwrap();
+        assert_eq!(failed.state, PrWatchState::Failed);
+        assert_eq!(failed.detail.as_deref(), Some("linux, windows"));
+
+        // A newer commit on the same PR must not inherit a stale observation.
+        w.head = "newer-head".into();
+        let fresh = state.summary("room", &w).unwrap();
+        assert_eq!(fresh.state, PrWatchState::Watching);
+        assert_eq!(fresh.detail, None);
+
+        // Recording a GiveUp flips summary to GaveUp with the saved wake count.
+        let seen = state.seen("room", &w).unwrap();
+        state
+            .record("room", seen, &Act::GiveUp { note: "stopped".into() }, false, 12)
+            .unwrap();
+        let given_up = state.summary("room", &w).unwrap();
+        assert_eq!(given_up.state, PrWatchState::GaveUp);
+
+        // Terminal observations clear the live cache.
+        state.note_observation("room", &w, &Observation::Closed);
+        assert!(state.observations.lock().unwrap().get("room").is_none());
     }
 }

@@ -17,6 +17,20 @@ test("the working line names one or two bots and counts more", () => {
   assert.equal(threadState({ ...calm, working: ["Null", "Gronk", "Jigga"] }).words, "3 agents are working");
 });
 
+test("background watchers show the mint dot and watching copy without overriding turns or waits", () => {
+  assert.deepEqual(threadState({ ...calm, watching: ["Negron"] }), { dot: "work", words: "Negron is watching", tone: "work" });
+  assert.deepEqual(threadState({ ...calm, watching: ["Negron", "Helius"] }), { dot: "work", words: "Negron and Helius are watching", tone: "work" });
+  assert.deepEqual(threadState({ ...calm, watching: ["Negron", "Helius", "Codex"] }), { dot: "work", words: "3 agents are watching", tone: "work" });
+  assert.deepEqual(threadState({ ...calm, working: ["Helius"], watching: ["Negron"] }), { dot: "work", words: "Helius is working", tone: "work" });
+  assert.deepEqual(threadState({ ...calm, waiting: true, watching: ["Negron"] }), { dot: "wait", words: "Waiting for you", tone: "wait" });
+  assert.deepEqual(threadState({ ...calm, down: true, watching: ["Negron"] }), { dot: "", words: "Paused", tone: "paused" });
+  const rows = [
+    { id: "old", at: 10, state: calm },
+    { id: "watch", at: 5, state: { ...calm, watching: ["Negron"] } },
+  ];
+  assert.deepEqual(recentFirst(rows, (row) => threadState(row.state), (row) => row.at, 10).map((row) => row.id), ["watch", "old"]);
+});
+
 test("a closed project takes its strongest thread's dot", () => {
   assert.equal(strongestDot([]), "");
   assert.equal(strongestDot(["", "unread"]), "unread");

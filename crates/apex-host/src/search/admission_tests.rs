@@ -40,7 +40,7 @@ async fn a_forged_or_replayed_receipt_gives_no_grant() {
 async fn a_device_without_a_broker_receipt_cannot_open() {
     let f = fixture("device");
     let intent = json!({"cmd": "search_open", "args": {}});
-    let error = f.host.call_from_device(intent, "ab".repeat(32), "cd".repeat(16), 1, UNSUPPORTED).await.unwrap_err();
+    let error = f.host.call_from_device(intent, "ab".repeat(32), 1, "cd".repeat(16), 1, UNSUPPORTED).await.unwrap_err();
     assert!(!error.is_empty());
     assert_eq!(f.host.search().grants(), 0);
 }

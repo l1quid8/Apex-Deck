@@ -12,7 +12,7 @@ import { LOCAL_HOST_NAME, LOCAL_HOST_REFERENCE } from './hostFacts.ts';
 import { ProjectMemoryPanel } from './ProjectMemoryPanel.tsx';
 import { costDays, costProvider, costPurpose } from './phone/alfredCosts.ts';
 import { DocumentReader } from './alfred/DocumentReader';
-import { CLASS_LABEL, MODE_LABEL, TASK_STATUS, type ActionMode, type ConnectorState, type CostEntry, type PersonalAssistantRecord, type PersonalLane, type PersonalSettings, type PersonalTask, type SendblueInput, type SendblueStatus, type ToolClass } from './personalAssistant.ts';
+import { CLASS_LABEL, MODE_LABEL, TASK_STATUS, sendblueLineNote, type ActionMode, type ConnectorState, type CostEntry, type PersonalAssistantRecord, type PersonalLane, type PersonalSettings, type PersonalTask, type SendblueInput, type SendblueStatus, type ToolClass } from './personalAssistant.ts';
 
 export type PanelName = 'activity' | 'scheduled' | 'memory' | 'rules' | 'settings' | 'costs' | 'notices' | 'connections';
 
@@ -224,6 +224,7 @@ export function PersonalPanels({ lane, initial = 'activity', initialProject, del
   // that machine. The panel knows better: this line is answered here only when
   // the assistant itself lives on this machine.
   const sendblueHere = !!lane.localHostId && (lane.ref?.hostId ?? lane.assistant?.hostId) === lane.localHostId;
+  const lineNote = sendblueStatus && !lane.offline && !a?.paused && !a?.privacy?.localOnly && sendblueLineNote(sendblueStatus);
 
   const run = async (work: () => Promise<void>) => {
     const ticket = ++operation.current;
@@ -704,6 +705,8 @@ export function PersonalPanels({ lane, initial = 'activity', initialProject, del
               {sendblueStatus.lastPollAt ? ` Last check ${Math.max(0, Math.round((now - sendblueStatus.lastPollAt) / 1000))}s ago.` : ''}
               {sendblueStatus.lastDeliveryStatus ? ` Last reply: ${deliveryLabel(sendblueStatus.lastDeliveryStatus)}.` : ''}
             </p>
+            {sendblueStatus.lineWarning && <p role="alert" className="personal-panels-alert">{sendblueStatus.lineWarning}</p>}
+            {lineNote && <p className="personal-panels-muted">{lineNote} Keep texting on in only one copy.</p>}
             {sendblueStatus.lineHealthNote && <p role="alert" className="personal-panels-alert">{sendblueStatus.lineHealthNote}</p>}
             {sendblueStatus.lastError && <p role="alert" className="personal-panels-alert">{sendblueStatus.lastError}</p>}
             {sendblueStatus.deliveryFailure && <p role="alert" className="personal-panels-alert">{sendblueStatus.deliveryFailure}</p>}
