@@ -161,9 +161,30 @@ mod paired_moves {
             )
             .await;
             assert_eq!(active["approval"]["phase"], "active");
-            let compact = ask(&mut local, false, json!({
-                "step":"acknowledgeActivation", "approval":frozen["approval"], "active":active["proof"]
-            })).await;
+            drop(resumed);
+            let pending = ask(&mut local, false, json!({"step":"locations"})).await;
+            assert_eq!(pending["pending"][0]["needsReceipt"], true);
+            let (mut reconnected, _) = connect_device(&target, &desktop, 1 << 16);
+            reconnected.hello().await;
+            let receipt = ask(
+                &mut reconnected,
+                true,
+                json!({
+                    "step":"activationReceipt", "approval":frozen["approval"]
+                }),
+            )
+            .await;
+            assert_eq!(receipt["body"], active["proof"]["body"]);
+            let compact = ask(
+                &mut local,
+                false,
+                json!({
+                    "step":"acknowledgeActivation", "approval":frozen["approval"], "active":receipt
+                }),
+            )
+            .await;
+            let pending = ask(&mut local, false, json!({"step":"locations"})).await;
+            assert!(pending["pending"][0].get("needsReceipt").is_none());
             assert_eq!(compact["approval"]["phase"], "frozen");
             assert!(compact["proof"].is_null());
             let old = target.devices.revision(&desktop);

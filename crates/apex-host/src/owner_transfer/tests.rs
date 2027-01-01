@@ -2059,15 +2059,15 @@ async fn active_pc_forwards_to_vps_without_the_first_host_and_only_the_last_writ
         record_spend(&first.local(), ID, 40);
         first.offer();
         first.stage();
-        first.freeze();
+        let original = first.freeze().approval;
         let active = first.activate();
-        first.run(
-            Role::Source,
-            Request::AcknowledgeActivation {
-                approval: first.inspect(Role::Source).approval,
-                active: active.proof.unwrap(),
-            },
-        );
+        let receipt = |approval| {
+            first.remote().transfer_command(
+                Request::ActivationReceipt { approval },
+                Some("server".into()),
+                Some(device("paired-client")),
+            )
+        };
         let middle = active.target_id.clone().unwrap();
         let pc = first.remote();
         chat(&pc, &middle, "second", "from PC");
@@ -2141,6 +2141,19 @@ async fn active_pc_forwards_to_vps_without_the_first_host_and_only_the_last_writ
                 active: activated.proof.unwrap(),
             },
         );
+        // The laptop reconnects after the PC has already forwarded and
+        // folded its own copy. Only the original activation can be proved.
+        let reissued = receipt(original.clone()).unwrap();
+        assert_eq!(reissued["body"], active.proof.unwrap().body);
+        first.run(
+            Role::Source,
+            Request::AcknowledgeActivation {
+                approval: original.clone(),
+                active: serde_json::from_value(reissued).unwrap(),
+            },
+        );
+        assert!(first.inspect(Role::Source).proof.is_none());
+        assert!(return_early().is_err());
         let target = activated.target_id.unwrap();
         let moved = third.personal_get(&target).unwrap();
         assert_eq!(moved.spent_today(personal::now()), 90);
@@ -2167,6 +2180,7 @@ async fn active_pc_forwards_to_vps_without_the_first_host_and_only_the_last_writ
         let assets = first.inspect(Role::Destination).assets;
         assert_eq!(assets.len(), 1);
         first.release_files(assets);
+        assert!(receipt(original).is_err());
         first.restore();
         let returned = first.local().personal_get(ID).unwrap();
         assert_eq!(returned.facts.last().unwrap().text, "remember third");
@@ -2336,8 +2350,29 @@ async fn three_host_loops_fold_only_after_exact_activation_and_keep_old_ids_lock
         pair.offer();
         pair.stage();
         let frozen = pair.freeze();
+        let receipt = |approval| {
+            pair.remote().transfer_command(
+                Request::ActivationReceipt { approval },
+                Some(hosts[to].into()),
+                Some(device("paired-client")),
+            )
+        };
+        assert!(receipt(frozen.approval.clone()).is_err());
         let active = pair.activate();
-        let proof = active.proof.unwrap();
+        let mut wrong = frozen.approval.clone();
+        wrong.attempt.push('0');
+        assert!(receipt(wrong).is_err());
+        let mut wrong = frozen.approval.clone();
+        wrong.revision += 1;
+        assert!(receipt(wrong).is_err());
+        let mut wrong = frozen.approval.clone();
+        wrong.digest.clear();
+        assert!(receipt(wrong).is_err());
+        *pair.destination.deny_on.lock().unwrap() = 1;
+        assert!(receipt(frozen.approval.clone()).is_err());
+        let proof: Proof =
+            serde_json::from_value(receipt(frozen.approval.clone()).unwrap()).unwrap();
+        assert_eq!(proof.body, active.proof.unwrap().body);
         let ack = |active| Request::AcknowledgeActivation {
             approval: frozen.approval.clone(),
             active,

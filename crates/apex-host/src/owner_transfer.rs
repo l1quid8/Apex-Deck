@@ -182,6 +182,9 @@ pub enum Request {
         confirm_provider: bool,
         confirm_new_access: bool,
     },
+    ActivationReceipt {
+        approval: Approval,
+    },
     AcknowledgeActivation {
         approval: Approval,
         active: Proof,
@@ -277,6 +280,16 @@ struct Plan {
     summary: Summary,
 }
 impl Plan {
+    fn active_receipt(&self, authority: &Authority) -> Result<Proof> {
+        let body = format!("activated:{}", digest(self)?);
+        Ok(Proof {
+            signature: authority.identity.sign(&signed(&body)),
+            body,
+            count: 0,
+            part: None,
+        })
+    }
+
     fn target_id(&self) -> String {
         format!("alfred-{}", self.attempt)
     }
@@ -350,16 +363,6 @@ impl Restoration {
 }
 
 impl Checkpoint {
-    fn active_receipt(&self, authority: &Authority) -> Result<Proof> {
-        let body = format!("activated:{}", digest(&self.plan)?);
-        Ok(Proof {
-            signature: authority.identity.sign(&signed(&body)),
-            body,
-            count: 0,
-            part: None,
-        })
-    }
-
     fn fold_source(
         &mut self,
         authority: &Authority,
@@ -529,6 +532,7 @@ fn find<'a>(doc: &'a PersonalDocument, host: &str, id: &str) -> Result<&'a Perso
 
 #[derive(Deserialize)]
 struct Transition {
+    folded: Option<String>,
     plan: Plan,
     phase: Phase,
     revision: u64,
@@ -1210,7 +1214,13 @@ impl Host {
             self.store().save_personal(&doc)
         })?;
         if activated {
-            report.proof = Some(records.last().ok_or(INVALID)?.active_receipt(authority)?);
+            report.proof = Some(
+                records
+                    .last()
+                    .ok_or(INVALID)?
+                    .plan
+                    .active_receipt(authority)?,
+            );
         }
         if let Some(restored) = restored {
             report.proof = Some(restored.proof(authority)?);

@@ -42,6 +42,8 @@ struct PendingMove {
     name: String,
     target_id: String,
     can_cancel: bool,
+    #[serde(default, skip_serializing_if = "fixed")]
+    needs_receipt: bool,
 }
 
 #[derive(Serialize, JsonSchema)]
@@ -74,6 +76,7 @@ impl Request {
             | Self::Discard { approval }
             | Self::Freeze { approval, .. }
             | Self::Activate { approval, .. }
+            | Self::ActivationReceipt { approval }
             | Self::AcknowledgeActivation { approval, .. }
             | Self::PrepareReturn { approval, .. }
             | Self::CheckReturn { approval, .. }
@@ -250,6 +253,7 @@ impl Host {
                     || matches!(
                         request,
                         Request::Locations
+                            | Request::ActivationReceipt { .. }
                             | Request::InspectRoute { .. }
                             | Request::CancelOffer { .. }
                     )
@@ -281,6 +285,38 @@ impl Host {
         }
         let identity = pairing.identity(route, role)?;
         let authority = self.transfer_authority(role, route.clone(), identity, *limit, true)?;
+        if let Request::ActivationReceipt { approval } = &request {
+            // A forwarded agent may be frozen on this machine. Prove only the
+            // earlier commit, without opening its current state for a return.
+            if role != Role::Destination
+                || approval.phase != Phase::Frozen
+                || approval.attempt.is_empty()
+            {
+                return Err(MISMATCH.into());
+            }
+            let _guard = personal::authority_guard(self.store().folder());
+            let doc = self.store().personal()?.ok_or(CHANGED)?;
+            let entry = read::<Transition>(&doc)?
+                .into_iter()
+                .rev()
+                .find(|e| e.plan.paired && e.plan.route == *route)
+                .ok_or(CHANGED)?;
+            let plan = entry.plan;
+            if entry.phase != Phase::Active
+                || plan.attempt != approval.attempt
+                || plan.digest != approval.digest
+                || next(plan.source_revision)? != approval.revision
+            {
+                return Err(CHANGED.into());
+            }
+            find(&doc, &host, &plan.target_id())?;
+            let mut receipt = None;
+            authority.identity.commit(peer.as_ref(), &mut || {
+                receipt = Some(plan.active_receipt(&authority)?);
+                Ok(())
+            })?;
+            return serde_json::to_value(receipt.ok_or(CHANGED)?).map_err(|_| INVALID.into());
+        }
         serde_json::to_value(self.transfer_with(&authority, request, peer.as_ref())?)
             .map_err(|_| INVALID.into())
     }
@@ -312,6 +348,7 @@ impl Host {
                     name: a.name.clone(),
                     target_id,
                     can_cancel: entry.phase == Phase::Offered,
+                    needs_receipt: entry.phase == Phase::Frozen && entry.folded.is_none(),
                 });
             } else if entry.phase == Phase::Active && route.accepts(Role::Destination, client) {
                 let a = find(&doc, &host_id, &target_id)?;
@@ -321,6 +358,7 @@ impl Host {
                         name: a.name.clone(),
                         target_id,
                         can_cancel: false,
+                        needs_receipt: false,
                     });
                 }
             }

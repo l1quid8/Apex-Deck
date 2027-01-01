@@ -463,13 +463,18 @@ test('an imported agent switches from its current PC to a VPS or this desktop wi
           calls.push([host.id,request.step]);
           if (request.step === 'acknowledgeActivation') {
             assert.equal(request.active.body, 'signed');
-            throw new Error('lost activation receipt');
+            if (!request.active.signature) throw new Error('lost activation receipt');
+            return;
+          }
+          if (request.step === 'activationReceipt') {
+            assert.equal(request.approval.phase, 'frozen');
+            return {body:'signed',signature:'reissued',count:0};
           }
           state[role]={offer:'offered',stage:'staged',freeze:'frozen',activate:'active'}[request.step];
         }
         const phase=state[role];
         return {role,approval:{route:selected,phase,attempt:phase==='ready'?'':'attempt',digest:'match'},
-          targetId:phase==='ready'?null:'next',proof:{count:0,body:'signed'},ready:{count:0,body:'ready'}};
+          targetId:phase==='ready'?null:'alfred-attempt',proof:{count:0,body:'signed'},ready:{count:0,body:'ready'}};
       }
     });
     const backends = {pc:machine(current,'source'),[target.id]:machine(target,'destination')};
@@ -486,7 +491,102 @@ test('an imported agent switches from its current PC to a VPS or this desktop wi
     current.hostEndpointId='pc-key';
     assert.deepEqual(calls,[]);
     const moved = await performMove(live,first,'offer',[],()=>{});
-    assert.deepEqual(calls, [['pc','offer'],[target.id,'stage'],['pc','freeze'],[target.id,'activate'],['pc','acknowledgeActivation']]);
+    assert.deepEqual(calls, [['pc','offer'],[target.id,'stage'],['pc','freeze'],[target.id,'activate'],['pc','acknowledgeActivation'],
+      [target.id,'activationReceipt'],['pc','acknowledgeActivation']]);
     assert.deepEqual(availableSteps(moved),['release']);
+  }
+});
+
+test('reconnecting after a committed activation recovers only the signed cleanup for that attempt', async () => {
+  const { watchActivationReceipts } = await import('../src/alfred/transfer.ts');
+  for (const lost of ['activate', 'acknowledgeActivation']) {
+    const f = locationFixture();
+    f.state.source = 'frozen';
+    f.state.destination = 'staged';
+    const listeners = new Set();
+    for (const backend of Object.values(f.backends)) {
+      backend.host.connection.subscribe = fn => { listeners.add(fn); return () => listeners.delete(fn); };
+    }
+    const refresh = async () => {
+      listeners.forEach(fn => fn());
+      await new Promise(resolve => setImmediate(resolve));
+    };
+    const local = f.backends.local.call, remote = f.backends.server.call;
+    let interrupted = false, folded = false;
+    const disconnect = () => {
+      interrupted = true;
+      f.connections.server = undefined;
+      listeners.forEach(fn => fn());
+      throw new Error('reply lost');
+    };
+    f.backends.local.call = async (cmd,args) => {
+      const {request} = args;
+      if (request.step === 'locations') return {...await local(cmd,args),
+        pending:[{route,targetId:'alfred-id1',needsReceipt:!folded}]};
+      if (request.step === 'acknowledgeActivation') {
+        if (!interrupted && lost === request.step) disconnect();
+        assert.equal(request.active.signature,'reissued');
+        folded = true;
+      }
+      return local(cmd,args);
+    };
+    const receipts = [];
+    f.backends.server.call = async (cmd,args) => {
+      const {request} = args;
+      if (request.step === 'activationReceipt') {
+        if (f.state.destination !== 'active') throw new Error('still staged');
+        receipts.push([request.approval.attempt,args.expectedHostId]);
+        return {body:'peer proof',signature:'reissued',count:0};
+      }
+      const result = await remote(cmd,args);
+      if (lost === 'activate' && request.step === lost) disconnect();
+      return result;
+    };
+    const stop = watchActivationReceipts(f.live(), id => f.backends[id].host.connection);
+    await refresh();
+    const before = await inspectMove(f.live,route);
+    await assert.rejects(advanceMove(f.live,before,'activate'), /reply lost|changed|reconnect/i);
+    assert.deepEqual(f.state,{source:'frozen',destination:'active'});
+    assert.equal(folded,false);
+    f.connections.server = 'vps';
+    await refresh();
+    assert.deepEqual(f.calls,[['destination','activate'],['source','acknowledgeActivation']]);
+    assert.ok(folded);
+    await refresh();
+    assert.deepEqual(receipts,[['id1','vps']]);
+    stop();
+    assert.equal(listeners.size,0);
+  }
+});
+
+test('startup cleanup skips stale attempts, replaced pairings and already folded copies', async () => {
+  const { watchActivationReceipts } = await import('../src/alfred/transfer.ts');
+  for (const changed of ['attempt', 'pairing', 'folded', 'closed', 'none']) {
+    const f = locationFixture();
+    f.state.source = 'frozen';
+    f.state.destination = 'active';
+    const local = f.backends.local.call, remote = f.backends.server.call;
+    let requests = 0;
+    f.backends.local.call = async (cmd,args) => {
+      const result = await local(cmd,args);
+      if (args.request.step === 'locations') result.pending = [{
+        route, targetId:changed === 'attempt' ? 'alfred-old' : 'alfred-id1', needsReceipt:changed !== 'folded'
+      }];
+      return result;
+    };
+    f.backends.server.call = async (cmd,args) => {
+      if (args.request.step !== 'activationReceipt') return remote(cmd,args);
+      requests++;
+      if (changed === 'pairing') f.hosts[0].hostEndpointId = 'replaced';
+      if (changed === 'closed') stop();
+      return {body:'peer proof',signature:'reissued',count:0};
+    };
+    const stop = watchActivationReceipts(f.live(), id => ({
+      get:f.backends[id].host.connection.get, subscribe:() => () => {}
+    }));
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(requests, ['attempt','folded'].includes(changed) ? 0 : 1, changed);
+    assert.deepEqual(f.calls, changed === 'none' ? [['source','acknowledgeActivation']] : [], changed);
+    stop();
   }
 });

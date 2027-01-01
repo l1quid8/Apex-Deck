@@ -226,6 +226,9 @@ export type AlfredTransferRequest = {
   frozen: AlfredTransferProof;
   step: "activate";
 } | {
+  approval: AlfredTransferApproval;
+  step: "activationReceipt";
+} | {
   active: AlfredTransferProof;
   approval: AlfredTransferApproval;
   step: "acknowledgeActivation";
@@ -1100,6 +1103,7 @@ export type ParticipantId = string;
 export type PendingMove = {
   canCancel: boolean;
   name: string;
+  needsReceipt?: boolean;
   route: AlfredTransferRoute;
   targetId: string;
 };

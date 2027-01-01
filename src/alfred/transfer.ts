@@ -1,3 +1,4 @@
+import type { HostConnectionStore } from "../hostConnections";
 import type { Backend, HostEntry } from "../backend";
 import type { AlfredTransferLocations as Locations, AlfredScheduleReview, AlfredTransferAsset, AlfredTransferReport as Report, AlfredTransferRequest as Request, AlfredTransferRoute as Route } from "../generated/protocol.ts";
 
@@ -9,7 +10,7 @@ export type Move = {
   sourceName: string; destinationName: string;
   sourceBackend: Backend; destinationBackend: Backend; selected?: Route;
 };
-export type Step = Exclude<Request["step"], "acknowledgeReturn" | "acknowledgeActivation" | "cancelOffer" | "inspect" | "locations" | "inspectRoute" | "readPiece" | "acceptPiece" | "clearPieces" | "reviewSchedule" | "prepareReturn" | "checkReturn">;
+export type Step = Exclude<Request["step"], "activationReceipt" | "acknowledgeReturn" | "acknowledgeActivation" | "cancelOffer" | "inspect" | "locations" | "inspectRoute" | "readPiece" | "acceptPiece" | "clearPieces" | "reviewSchedule" | "prepareReturn" | "checkReturn">;
 
 function owner(backend: Backend, paired = false): string {
   const status = backend.host?.connection.get().status;
@@ -102,9 +103,77 @@ export async function cancellableOffer(live: () => Connections, route: Route) {
   return source.pending.find(p => p.canCancel && sameRoute(p.route, route))?.targetId;
 }
 
-function submit(backend: Backend, side: Side, route: Route, request: Request) {
+function submit<T = Report>(backend: Backend, side: Side, route: Route, request: Request) {
   const expectedHostId = side === "source" ? route.sourceHostId : route.destinationHostId;
-  return backend.call<Report>("personal_transfer", { request, ...(pairedSide(route, side) ? { expectedHostId } : {}) });
+  return backend.call<T>("personal_transfer", { request, ...(pairedSide(route, side) ? { expectedHostId } : {}) });
+}
+
+// Retry only receipt delivery. Never infer activation from a disconnected
+// client, and never use a newer offer on the same route to retire an old one.
+async function recoverActivation(live: () => Connections, route: Route, targetId: string) {
+  const sourceBackend = resolve(live(), route, "source", true).backend;
+  const destinationBackend = resolve(live(), route, "destination", true).backend;
+  const source = await submit(sourceBackend, "source", route, { step: "inspectRoute", route });
+  const pair = { source, sourceBackend, destinationBackend, selected: route };
+  const { approval } = source;
+  if (source.role !== "source" || approval.phase !== "frozen" || !source.proof ||
+      !approval.attempt || !targetId || targetId !== source.targetId || targetId !== "alfred-" + approval.attempt) return;
+  check(live(), pair);
+  const active = await submit<NonNullable<Report["proof"]>>(destinationBackend, "destination", route,
+    {step: "activationReceipt", approval});
+  check(live(), pair);
+  if (!active?.body || !active.signature || active.count !== 0 || active.part != null) return;
+  await call(pair, "source", {step: "acknowledgeActivation", approval, active});
+}
+
+// The frozen checkpoint is the durable retry queue. Observe existing links
+// without opening any offline machines or holding up connection recovery.
+export function watchActivationReceipts(connections: Connections, connection: (id: string) => HostConnectionStore) {
+  const peers = connections.hosts.filter(h => h.remote && h.transport === "paired" && h.tier === "full");
+  if (!peers.length) return;
+  let generation = 0;
+  const online = (id: string) => {
+    try {
+      const status = connection(id).get().status;
+      return status.kind === "connected" ? status.hostId : undefined;
+    } catch { return undefined; }
+  };
+  const scan = () => {
+    const current = ++generation;
+    const live = () => {
+      if (generation !== current) throw new Error("Connection changed.");
+      return connections;
+    };
+    const connected = peers.filter(h => h.daemonHostId && online(h.id) === h.daemonHostId);
+    if (!connected.length || !online("local") || !connections.backend("local").supports?.(LOCATIONS)) return;
+    void Promise.allSettled([undefined, ...connected].map(async entry => {
+      const owner = await moveLocations(live, entry);
+      for (const item of owner.pending) {
+        const route = item.route;
+        if (!item.needsReceipt || item.canCancel || route.sourceHostId !== owner.hostId ||
+            route.sourceEndpointId !== owner.endpointId || pairedSide(route, "source") !== !!entry ||
+            (entry && owner.clientEndpointId !== route.clientEndpointId)) continue;
+        if (pairedSide(route, "destination") && !connected.some(h => h.daemonHostId === route.destinationHostId
+            && h.hostEndpointId === route.destinationEndpointId)) continue;
+        // An offline peer, older daemon or staged destination leaves this
+        // checkpoint intact. Other agents can still finish their cleanup.
+        await recoverActivation(live, route, item.targetId).catch(() => {});
+      }
+    }));
+  };
+  const stops = ["local", ...peers.map(h => h.id)].flatMap(id => {
+    try {
+      let last = online(id);
+      return [connection(id).subscribe(() => {
+        const now = online(id);
+        if (last === now) return;
+        last = now;
+        scan();
+      })];
+    } catch { return []; }
+  });
+  scan();
+  return () => { generation++; stops.forEach(stop => stop()); };
 }
 
 export async function cancelOffer(live: () => Connections, route: Route, targetId: string) {
@@ -227,14 +296,22 @@ export async function advanceMove(live: () => Connections, move: Move, step: Ste
     case "discard": await call(move, "source", { step, approval: source.approval }); break;
     case "freeze": await call(move, "source", { step, approval: source.approval, staged: target.proof!, confirmReadOnly: true }); break;
     case "activate": {
-      const active = await call(move, "destination", { step, approval: target.approval, frozen: source.proof!, confirmProvider: true, confirmNewAccess: true });
+      const retry = async () => {
+        if (move.selected && source.targetId)
+          await recoverActivation(live, move.selected, source.targetId).catch(() => {});
+      };
+      let active: Report;
+      try {
+        active = await call(move, "destination", { step, approval: target.approval, frozen: source.proof!, confirmProvider: true, confirmNewAccess: true });
+      } catch (error) {
+        await retry();
+        throw error;
+      }
       if (move.selected && active.approval.phase === "active" && active.proof
           && active.approval.attempt === source.approval.attempt && active.targetId === source.targetId
           && sameRoute(source.approval.route, active.approval.route)) {
         check(live(), move);
-        // The new writer is already durable. A lost receipt just leaves
-        // the full locked history in place on the machine we left.
-        await call(move, "source", { step: "acknowledgeActivation", approval: source.approval, active: active.proof }).catch(() => {});
+        await call(move, "source", { step: "acknowledgeActivation", approval: source.approval, active: active.proof }).catch(retry);
       }
       break;
     }

@@ -59,7 +59,7 @@ import { deriveCompanionCatalog, reconcileCompanionSelection, companionFloatCont
 import { AssistantProjects } from './AssistantProjects';
 import { AssistantCreationDialog } from './AssistantCreationDialog';
 import { TransferDialog } from './alfred/TransferDialog';
-import { LOCATIONS, TRANSFER } from './alfred/transfer';
+import { LOCATIONS, TRANSFER, watchActivationReceipts } from './alfred/transfer';
 import { AssistantWorkspaceAvatar } from "./AssistantWorkspaceAvatar";
 import { AssistantWorkspace, AssistantEditor } from "./AssistantWorkspace";
 import type { Place } from "./alfred/useAlfred";
@@ -1041,6 +1041,12 @@ export function App() {
     }).then((stop) => { if (alive) off = stop; else stop(); }, () => {});
     return () => { alive = false; off?.(); };
   }, [backend]);
+
+  useEffect(() => {
+    const machines = backend?.machines;
+    if (!machines || backend?.demo) return;
+    return watchActivationReceipts({hosts: hostList, backend: hostBackend}, id => machines.connection(id));
+  }, [backend, hostList]);
 
   // The saved machines, for server names in the sidebar. Settings can change them.
   useEffect(() => {
