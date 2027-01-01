@@ -157,7 +157,7 @@ pub(crate) struct EventReader {
     antigravity_helpers: HashMap<String, String>,
     /// Complete (fresh, cached) counters by response step for older agy result frames
     /// that omit the cache counter. An unindexed or incomplete step prevents reconstruction.
-    antigravity_step_usage: HashMap<Option<u64>, Option<(u64, u64)>>,
+    antigravity_step_usage: HashMap<Option<String>, Option<(u64, u64)>>,
 }
 
 impl EventReader {
@@ -1452,12 +1452,13 @@ impl EventReader {
                     Some("tool") => self.antigravity_tool(step, steps),
                     Some("subagent") => self.antigravity_subagents(step, steps),
                     Some("agent_response") => {
-                        let index = step["step_index"].as_u64();
-                        let saved = self.antigravity_step_usage.entry(index).or_default();
+                        let key = antigravity_step_key(step);
+                        let indexed = key.is_some();
+                        let saved = self.antigravity_step_usage.entry(key).or_default();
                         if step["state"] == "DONE" {
                             let usage = &step["usage"];
                             let counts = usage["input_tokens"].as_u64().zip(usage["cache_read_tokens"].as_u64());
-                            if index.is_some() { *saved = counts; }
+                            if indexed { *saved = counts; }
                             self.last_request = counts.and_then(|(fresh, cached)| fresh.checked_add(cached))
                                 .map(|total| (total, String::new()));
                         }
@@ -1493,7 +1494,9 @@ impl EventReader {
                     let fresh = usage["input_tokens"].as_u64();
                     self.cached_input_tokens = usage["cache_read_tokens"].as_u64().or_else(|| {
                         let steps = &self.antigravity_step_usage;
-                        if steps.is_empty() || res["num_turns"].as_u64().is_some_and(|n| n != steps.len() as u64) { return None; }
+                        // One CLI turn can include several model responses separated
+                        // by tools. Fewer responses than turns still signals a gap.
+                        if steps.is_empty() || res["num_turns"].as_u64().is_some_and(|n| n > steps.len() as u64) { return None; }
                         let (step_fresh, cached) = steps.values().try_fold((0u64, 0u64), |(f, c), counts| {
                             let (input, cache) = (*counts)?;
                             Some((f.checked_add(input)?, c.checked_add(cache)?))
@@ -2723,6 +2726,51 @@ mod tests {
                 window_tokens: 1_000_000,
             }]
         );
+    }
+
+    #[test]
+    fn antigravity_distinguishes_same_index_in_different_conversations() {
+        for second in [Some("b"), Some("a"), None] {
+            let mut reader = EventReader::new(OutputFormat::AntigravityStream, None);
+            for id in [Some("a"), second] {
+                let step = json!({"event":"step_update","step_update":{
+                    "step_index":id.map(|_| 0),"conversation_id":id,"state":"DONE","step_type":"agent_response",
+                    "usage":{"input_tokens":10,"cache_read_tokens":6}
+                }});
+                reader.push(&(step.to_string() + "\n"));
+            }
+            let result = json!({"event":"result","result":{"status":"SUCCESS","response":"ok",
+                "num_turns":1,"usage":{"input_tokens":20}}});
+            reader.push(&(result.to_string() + "\n"));
+            assert_eq!(reader.outcome().input_tokens, (second == Some("b")).then_some(32));
+        }
+    }
+
+    #[test]
+    fn antigravity_one_cli_turn_can_report_multiple_model_responses() {
+        let stream = include_str!("../tests/fixtures/work_steps/gemini_turn.jsonl");
+        for missing_step in [false, true] {
+            let mut reader = EventReader::new(OutputFormat::AntigravityStream, None);
+            let mut responses = 0;
+            for line in stream.lines() {
+                let mut frame: Value = serde_json::from_str(line).unwrap();
+                if frame["event"] == "result" {
+                    assert_eq!(frame["result"]["num_turns"], 1);
+                    frame["result"]["usage"].as_object_mut().unwrap().remove("cache_read_tokens");
+                } else if frame["step_update"]["step_type"] == "agent_response"
+                    && frame["step_update"]["state"] == "DONE"
+                {
+                    responses += 1;
+                    let usage = &mut frame["step_update"]["usage"];
+                    usage["cache_read_tokens"] = json!(if missing_step && responses == 2 { None } else { Some(3) });
+                }
+                reader.push(&(frame.to_string() + "\n"));
+            }
+            assert_eq!(responses, 6);
+            let outcome = reader.outcome();
+            assert_eq!(outcome.cached_input_tokens, (!missing_step).then_some(18));
+            assert_eq!(outcome.input_tokens, (!missing_step).then_some(78_221));
+        }
     }
 
     #[test]

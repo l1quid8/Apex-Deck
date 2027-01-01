@@ -1425,6 +1425,30 @@ async fn code_mode_aggregate_rejects_invalid_sources_instead_of_silent_zeroes() 
 
 #[cfg(unix)]
 #[tokio::test]
+async fn code_mode_grep_cannot_redirect_a_batch_read_to_a_different_file() {
+    let dir = scratch("grep-roundtrip");
+    std::fs::create_dir(dir.join("a")).unwrap();
+    std::fs::write(dir.join("a/b"), "other file\n").unwrap();
+    std::fs::write(dir.join(r"a\b"), "needle\n").unwrap();
+    let tools = toolbox(&dir);
+    let answers = approver(Decision::Reject);
+    let mut turn = Turn::new(&tools, Access::Read, false, Access::Read, &answers, &|_| {});
+    let stages = json!([
+        [{"id":"paths","tool":"grep","args":{"pattern":"needle","output_mode":"files"}}],
+        [{"id":"read","tool":"read_file","forEach":{"$ref":"paths","pipe":[{"op":"lines"}]},
+          "args":{"path":{"$item":true}}}]
+    ]);
+    let result = turn.run(&call("deck_code_mode", plan(stages, json!({"$ref":"read"})))).await;
+    let report: Value = serde_json::from_str(&result.text).expect(&result.text);
+    assert_eq!(report["status"], "partial", "{}", result.text);
+    assert!(report["output"].is_null());
+    assert_eq!(report["steps"][1]["status"], "blocked");
+    assert!(!result.text.contains("other file"));
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[cfg(unix)]
+#[tokio::test]
 async fn code_mode_aggregate_does_not_split_one_filename_into_unrelated_files() {
     let dir = scratch("aggregate-glob-lines");
     std::fs::write(dir.join("a\nb.log"), "S {\"n\":2}\n").unwrap();

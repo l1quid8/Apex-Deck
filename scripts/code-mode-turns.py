@@ -132,6 +132,23 @@ def driver_output(command, env):
         return output.read()
 
 
+def turn_counters(events):
+    """Round totals require a reading for every launch, including zero."""
+    launches = {e["launch"] for e in events if e.get("provider_launch")}
+    counters = {}
+    for metric in ("claude_model_turns", "codex_usage_updates", "agy_model_responses", "agy_cli_turns"):
+        readings = [(e["launch"], e[metric]) for e in events
+                    if e.get("launch") in launches and type(e.get(metric)) is int and e[metric] >= 0]
+        complete = launches and {launch for launch, _ in readings} == launches
+        counters[metric] = sum(value for _, value in readings) if complete else None
+    # These are observed events, not estimates of model work. In particular
+    # a denial disqualifies the answer even if a later round lacks counters.
+    for metric in ("agy_results", "agy_denied_actions"):
+        values = [e[metric] for e in events if type(e.get(metric)) is int]
+        counters[metric] = sum(values) if values else None
+    return counters
+
+
 def run(args, files, prompt, arm):
     with tempfile.TemporaryDirectory() as tmp:
         root = Path(tmp)
@@ -198,10 +215,7 @@ def run(args, files, prompt, arm):
                 launch["billed"] = event["billed_models"]
         row["provider_launches"] = list(launches.values())
         row["observed_models"] = sorted({m for launch in launches.values() for m in launch["observed"]})
-        for metric in ("claude_model_turns", "codex_usage_updates", "agy_model_responses", "agy_cli_turns",
-                       "agy_results", "agy_denied_actions"):
-            values = [e[metric] for e in events if type(e.get(metric)) is int]
-            row[metric] = sum(values) if values else None
+        row.update(turn_counters(events))
         return row
 
 

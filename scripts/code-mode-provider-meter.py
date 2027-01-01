@@ -82,9 +82,11 @@ with Path(os.environ["STUDY_COUNTERS"]).open("a", buffering=1) as counters:
                 if event.get("event") == "step_update":
                     step = event.get("step_update") or {}
                     index = step.get("step_index")
+                    conversation = step.get("conversation_id")
+                    key = (conversation if isinstance(conversation, str) else "", index)
                     if (step.get("state") == "DONE" and step.get("step_type") == "agent_response"
-                            and type(index) is int and index not in agy_steps):
-                        agy_steps.add(index)
+                            and type(index) is int and index >= 0 and key not in agy_steps):
+                        agy_steps.add(key)
                         record(agy_model_responses=1)
                 if event.get("event") == "result" and isinstance(event.get("result"), dict):
                     denied = event["result"].get("denied_actions")

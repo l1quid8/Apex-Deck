@@ -1,5 +1,6 @@
 //! Bounded data expressions for Code Mode. No I/O or executable model code.
 use serde_json::{json, Map, Number, Value};
+use std::borrow::Cow;
 use std::cmp::Ordering;
 use std::collections::HashMap;
 
@@ -546,6 +547,40 @@ fn check_number(value: &Number) -> Result<(), String> {
     Ok(())
 }
 
+// serde_json hashes integers and floats separately. Normalize the lookup key
+// only, keeping the first row's representation for display and further stages.
+fn comparison_key(value: &Value) -> Result<Cow<'_, Value>, String> {
+    if let Some(number) = value.as_number() {
+        check_number(number)?;
+        if number.is_f64() {
+            let n = number.as_f64().unwrap();
+            if n.fract() == 0.0 {
+                // check_number restricts floats to the exact integer range.
+                return Ok(Cow::Owned(Value::from(n as i64)));
+            }
+        }
+    }
+    Ok(Cow::Borrowed(value))
+}
+
+// Duplicate revisions can differ only in how JSON numbers were written,
+// including inside nested payloads. A real payload difference is a conflict.
+fn same_record(left: &Value, right: &Value) -> bool {
+    match (left, right) {
+        (Value::Object(a), Value::Object(b)) => {
+            a.len() == b.len()
+                && a.iter().all(|(k, v)| b.get(k).is_some_and(|other| same_record(v, other)))
+        }
+        (Value::Array(a), Value::Array(b)) => {
+            a.len() == b.len() && a.iter().zip(b).all(|(v, other)| same_record(v, other))
+        }
+        (Value::Number(a), Value::Number(b)) => {
+            check_number(a).is_ok() && check_number(b).is_ok() && compare_numbers(a, b).is_eq()
+        }
+        _ => left == right,
+    }
+}
+
 // Add the canonical decimals of parsed JSON numbers with a checked i128
 // coefficient. Keep integer-only rows allocation-free. Rounding a group
 // subtotal before applying a threshold could change which groups qualify.
@@ -615,22 +650,20 @@ fn latest_rows(value: &Value, op: &Value) -> Result<Value, String> {
     let rows = value.as_array().ok_or("expected a list of rows")?;
     let key = op["field"].as_str().ok_or("invalid key")?;
     let order = op["order"].as_str().ok_or("invalid order field")?;
-    let mut positions: HashMap<&Value, usize> = HashMap::new();
+    let mut positions: HashMap<_, usize> = HashMap::new();
     let mut winners: Vec<(&Number, &Value, bool)> = Vec::new();
     for (index, row) in rows.iter().enumerate() {
         let id = row.get(key).filter(|id| id.is_string() || id.is_number() || id.is_boolean())
             .ok_or_else(|| format!("row {index}: expected a non-null scalar key"))?;
         let revision = row.get(order).and_then(Value::as_number)
             .ok_or_else(|| format!("row {index}: expected a numeric order field"))?;
-        if let Some(number) = id.as_number() {
-            check_number(number)?;
-        }
+        let id = comparison_key(id)?;
         check_number(revision)?;
-        if let Some(&position) = positions.get(id) {
+        if let Some(&position) = positions.get(&id) {
             let winner = &mut winners[position];
             match compare_numbers(revision, winner.0) {
                 Ordering::Greater => *winner = (revision, row, false),
-                Ordering::Equal => winner.2 |= winner.1 != row,
+                Ordering::Equal => winner.2 |= !same_record(winner.1, row),
                 Ordering::Less => (),
             }
         } else {
@@ -664,10 +697,8 @@ fn group_rows(value: &Value, op: &Value) -> Result<Value, String> {
             .get(field)
             .filter(|key| !key.is_array() && !key.is_object())
             .ok_or_else(|| format!("row {index}: the grouping field must contain a scalar"))?;
-        if let Some(number) = key.as_number() {
-            check_number(number)?;
-        }
-        let position = match positions.get(key) {
+        let lookup = comparison_key(key)?;
+        let position = match positions.get(&lookup) {
             Some(position) => *position,
             None => {
                 if groups.len() == GROUPS_MAX {
@@ -676,7 +707,7 @@ fn group_rows(value: &Value, op: &Value) -> Result<Value, String> {
                     ));
                 }
                 let position = groups.len();
-                positions.insert(key, position);
+                positions.insert(lookup, position);
                 groups.push((key, 0, NumericTotal::default()));
                 position
             }
@@ -752,9 +783,7 @@ fn filter(value: &Value, op: &Value) -> Result<Value, String> {
         Some("fieldEquals" | "fieldCompare") => {
             let rows = value.as_array().ok_or("expected a list of rows")?;
             let key = op["field"].as_str().ok_or("invalid field")?;
-            if let Some(number) = op["value"].as_number() {
-                check_number(number)?;
-            }
+            let expected = comparison_key(&op["value"])?;
             let cmp = if op["op"] == "fieldCompare" {
                 Some((
                     op["cmp"].as_str().ok_or("invalid comparison")?,
@@ -771,22 +800,20 @@ fn filter(value: &Value, op: &Value) -> Result<Value, String> {
                 let fields = row
                     .as_object()
                     .ok_or_else(|| format!("row {index}: expected an object"))?;
-                if let Some(number) = fields.get(key).and_then(Value::as_number) {
-                    check_number(number)?;
-                }
+                let Some(actual) = fields.get(key) else { continue };
                 let keep = match cmp {
-                    None => fields.get(key) == op.get("value"),
+                    None => comparison_key(actual)? == expected,
                     Some((cmp, threshold)) => {
-                        fields.get(key).and_then(Value::as_number).is_some_and(|n| {
-                            let order = compare_numbers(n, threshold);
-                            match cmp {
-                                "gt" => order.is_gt(),
-                                "gte" => order.is_ge(),
-                                "lt" => order.is_lt(),
-                                "lte" => order.is_le(),
-                                _ => false, // validate_pipe preflights every comparison.
-                            }
-                        })
+                        let Some(n) = actual.as_number() else { continue };
+                        check_number(n)?;
+                        let order = compare_numbers(n, threshold);
+                        match cmp {
+                            "gt" => order.is_gt(),
+                            "gte" => order.is_ge(),
+                            "lt" => order.is_lt(),
+                            "lte" => order.is_le(),
+                            _ => false, // validate_pipe preflights every comparison.
+                        }
                     }
                 };
                 if keep {
@@ -894,6 +921,48 @@ mod field_equals_tests {
 #[cfg(test)]
 mod aggregation_tests {
     use super::*;
+
+    #[test]
+    fn numeric_keys_match_across_json_spellings_without_coercing_other_types() {
+        let rows: Value = serde_json::from_str(
+            r#"[{"k":1},{"k":1.0},{"k":1e0},{"k":"1"},{"k":true},{"k":1.5},
+                {"k":0},{"k":-0.0},{"k":9007199254740992},{"k":9007199254740993}]"#,
+        ).unwrap();
+        for (value, count) in [
+            (json!(1), 3),
+            (json!(1.0), 3),
+            (json!(-0.0), 2),
+            (json!("1"), 1),
+            (json!(true), 1),
+            (json!(1.5), 1),
+            (json!(9007199254740993u64), 1),
+        ] {
+            let op = json!({"op":"fieldEquals","field":"k","value":value});
+            assert_eq!(filter(&rows, &op).unwrap().as_array().unwrap().len(), count);
+        }
+        let group = json!({"op":"groupBy","field":"k"});
+        assert_eq!(filter(&rows, &group).unwrap(), json!([
+            {"key":1,"count":3},{"key":"1","count":1},{"key":true,"count":1},
+            {"key":1.5,"count":1},{"key":0,"count":2},
+            {"key":9007199254740992u64,"count":1},{"key":9007199254740993u64,"count":1}
+        ]));
+    }
+
+    #[test]
+    fn latest_numeric_keys_reconcile_equivalent_retries_but_keep_real_conflicts() {
+        let op = json!({"op":"latestBy","field":"key","order":"rev"});
+        let mut rows = json!([
+            {"key":1,"rev":1,"amount":3},
+            {"key":1.0,"rev":2,"amount":4,"info":[{"v":0}]},
+            {"key":1,"rev":2.0,"amount":4.0,"info":[{"v":-0.0}]},
+            {"key":"1","rev":3,"amount":7}
+        ]);
+        assert_eq!(filter(&rows, &op).unwrap(), json!([rows[1],rows[3]]));
+        for conflict in [json!(1), json!("0"), json!(false), json!([])] {
+            rows[2]["info"][0]["v"] = conflict;
+            assert!(filter(&rows, &op).unwrap_err().contains("conflicting"));
+        }
+    }
 
     #[test]
     fn decimal_alignment_is_checked_and_cancellation_releases_the_scale() {

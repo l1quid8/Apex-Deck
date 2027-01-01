@@ -66,6 +66,22 @@ class HoldoutScoring(unittest.TestCase):
         study.score(row, self.truth, "selective", self.model)
         self.assertFalse(row["correct"])
 
+    def test_partial_round_counters_stay_unknown_without_losing_denials(self):
+        events = [
+            {"launch": 1, "provider_launch": True}, {"launch": 2, "provider_launch": True},
+            {"launch": 1, "agy_cli_turns": 1, "agy_model_responses": 1, "agy_denied_actions": 1},
+            {"launch": 1, "agy_model_responses": 1},
+            {"launch": 2, "agy_model_responses": 1},
+        ]
+        counters = study.turn_counters(events)
+        self.assertIsNone(counters["agy_cli_turns"])
+        self.assertEqual(counters["agy_model_responses"], 3)
+        row = {**self.turn(), **counters}
+        study.score(row, self.truth, "selective", self.model)
+        self.assertFalse(row["valid_correct"])
+        events.append({"launch": 2, "agy_cli_turns": 0})
+        self.assertEqual(study.turn_counters(events)["agy_cli_turns"], 1)
+
     @unittest.skipUnless(sys.platform == "darwin" and (DEBUG / "examples/code_mode_turn").is_file()
                          and (DEBUG / "apex-deck-codex-hook").is_file(),
                          "requires the macOS example driver and MCP relay binaries")

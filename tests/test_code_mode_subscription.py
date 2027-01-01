@@ -52,6 +52,28 @@ else:
 '''
 
 
+class IncludedGeminiModels(unittest.TestCase):
+    def check(self, *groups):
+        usage = {"command": {"data": {"groups": [
+            {"name": name, "buckets": [{"remaining_fraction": value} for value in fractions]}
+            for name, fractions in groups
+        ]}}}
+        with patch.object(subscription, "metadata", side_effect=[MODEL.encode(), json.dumps(usage).encode()]):
+            subscription.check("gemini", MODEL, {})
+
+    def test_most_specific_quota_wins_and_exhaustion_blocks_launch(self):
+        family = ("Gemini Models", [1])
+        self.check(family, ("Gemini 4 Argon", [0]))
+        self.check(("Gemini 4 Neon", [0]), ("Neon High", [0]), ("Gemini 4 Neon High", [0.3, 0.5]))
+        for buckets in [[0], [0.2, 0], [], [True], [1.1], [float("nan")], [None]]:
+            with self.subTest(buckets=buckets), self.assertRaises(subscription.EnrollmentError):
+                self.check(family, ("Gemini 4 Neon", buckets))
+        with self.assertRaises(subscription.EnrollmentError):
+            self.check(family, ("Gemini 4 Neon", [1]), ("Neon High", [0]))
+        with self.assertRaises(subscription.EnrollmentError):
+            self.check(("Gemini 4 Argon", [1]))
+
+
 class IncludedClaudeModels(unittest.TestCase):
     premium = ("claude-fable-5-2", "claude-mythos-5-2")
 
@@ -159,6 +181,20 @@ class MeterTests(unittest.TestCase):
 
     def recorded_calls(self):
         return [json.loads(line) for line in self.calls.read_text().splitlines()]
+
+    def test_agent_response_counter_deduplicates_within_each_conversation(self):
+        self.provider.write_text("""#!/usr/bin/env python3
+import json, sys
+sys.stdin.read()
+for conversation in ["a", "a", "b"]:
+    print(json.dumps({"event": "step_update", "step_update": {
+        "conversation_id": conversation, "step_index": 0, "state": "DONE", "step_type": "agent_response"
+    }}))
+""")
+        proc = self.meter(self.flags)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        counters = [json.loads(line) for line in self.counters.read_text().splitlines()]
+        self.assertEqual(study.turn_counters(counters)["agy_model_responses"], 2)
 
     def test_inline_and_file_settings_preserve_permissions_and_disable_credits(self):
         permissions = {"deny": ["command(*)"]}

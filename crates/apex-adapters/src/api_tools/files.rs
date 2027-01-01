@@ -4,6 +4,7 @@
 //! symbolic links included, before the access check, so a link inside the
 //! project that points outside it counts as outside.
 
+use std::borrow::Cow;
 use std::io::{BufRead, BufReader, Read};
 use std::path::{Component, Path, PathBuf};
 use std::time::SystemTime;
@@ -172,16 +173,17 @@ pub(super) fn read(path: &Path, offset: Option<u64>, limit: Option<u64>) -> Resu
     let mut out = String::new();
     let mut total = 0usize;
     let mut shown = 0usize;
-    let mut line_cut = false;
+    let mut incomplete = false;
     for line in BufReader::new(file).split(b'\n') {
         let line = line.map_err(|e| format!("Couldn't read {}: {e}", path.display()))?;
         total += 1;
         if total >= start && shown < limit {
             let text = String::from_utf8_lossy(&line);
+            incomplete |= matches!(text, Cow::Owned(_));
             let text = text.strip_suffix('\r').unwrap_or(&text);
             if let Some((end, _)) = text.char_indices().nth(LINE_MAX) {
                 out.push_str(&format!("{total:>6}\t{}… [line cut]\n", &text[..end]));
-                line_cut = true;
+                incomplete = true;
             } else {
                 out.push_str(&format!("{total:>6}\t{text}\n"));
             }
@@ -199,7 +201,7 @@ pub(super) fn read(path: &Path, offset: Option<u64>, limit: Option<u64>) -> Resu
     if last < total {
         out.push_str(&format!("(lines {start} to {last} of {total}; read again with offset {} for more)\n", last + 1));
     }
-    let extent = if line_cut || (last < total && requested_limit.is_none_or(|n| n > 20_000)) {
+    let extent = if incomplete || (last < total && requested_limit.is_none_or(|n| n > 20_000)) {
         Extent::Shortened
     } else if last < total {
         Extent::DataTo(data_end)
@@ -287,6 +289,16 @@ pub(crate) fn diff(old: &str, new: &str) -> String {
     out
 }
 
+// The display is line-oriented and may normalize path separators. A later
+// batch stage must never treat a changed name as a different input file.
+fn ambiguous_path(original: &Path, shown: &str) -> bool {
+    original.to_str().is_none_or(|s| cfg!(unix) && s.contains('\\'))
+        || shown.contains(['\r', '\n'])
+        || shown.trim() != shown
+        || shown == "~"
+        || shown.starts_with("~/")
+}
+
 /// What is in a folder: folders first, then files with their sizes.
 pub(super) fn list(path: &Path) -> Result<Output, String> {
     let entries = std::fs::read_dir(path).map_err(|e| format!("Couldn't open {}: {e}", path.display()))?;
@@ -295,7 +307,9 @@ pub(super) fn list(path: &Path) -> Result<Output, String> {
     let mut incomplete = false;
     for entry in entries {
         let Ok(entry) = entry else { incomplete = true; continue };
-        let name = entry.file_name().to_string_lossy().into_owned();
+        let filename = entry.file_name();
+        let name = filename.to_string_lossy();
+        incomplete |= ambiguous_path(Path::new(&filename), &name);
         match entry.file_type() {
             Ok(kind) if kind.is_dir() => folders.push(format!("{name}/")),
             Ok(kind) if kind.is_symlink() => files.push(format!("{name} (link)")),
@@ -373,14 +387,8 @@ pub(super) fn glob(root: &Path, pattern: &str) -> Result<Output, String> {
     for entry in walked_files(root, &mut incomplete) {
         let Ok(rel) = entry.path().strip_prefix(root) else { continue };
         if matches(&matcher, rel) {
-            // Batch callers split this display on newlines and reuse paths.
-            // A lossy name cannot safely stand for the original file.
             let name = rel.to_string_lossy().replace('\\', "/");
-            lossy |= rel.to_str().is_none()
-                || (cfg!(unix) && rel.to_string_lossy().contains('\\'))
-                || name.contains(['\r', '\n'])
-                || name.trim() != name
-                || name == "~" || name.starts_with("~/");
+            lossy |= ambiguous_path(rel, &name);
             let modified = entry.metadata().ok().and_then(|m| m.modified().ok()).unwrap_or(SystemTime::UNIX_EPOCH);
             found.push((modified, name));
         }
@@ -454,21 +462,24 @@ pub(super) fn grep(root: &Path, shown_root: &str, args: &Grep<'_>) -> Result<Out
     let mut out: Vec<String> = Vec::new();
     let mut line_cut = false;
     'files: for path in files {
+        if looks_binary(&path) {
+            continue;
+        }
         if std::fs::metadata(&path).map(|m| m.len() > FILE_MAX).unwrap_or(true) {
             skipped = true;
             continue;
         }
-        if looks_binary(&path) {
-            continue;
-        }
         let Ok(bytes) = std::fs::read(&path) else { skipped = true; continue };
         let text = String::from_utf8_lossy(&bytes);
+        // Replacement characters can both create and hide a match.
+        skipped |= matches!(text, Cow::Owned(_));
         let lines: Vec<&str> = text.lines().collect();
         let hits: Vec<usize> = lines.iter().enumerate().filter(|(_, l)| regex.is_match(l)).map(|(i, _)| i).collect();
         if hits.is_empty() {
             continue;
         }
         let name = label(&path);
+        skipped |= ambiguous_path(&path, &name);
         match args.mode {
             GrepMode::Files => out.push(name),
             GrepMode::Count => out.push(format!("{name}: {}", hits.len())),
@@ -655,6 +666,22 @@ mod tests {
     }
 
     #[test]
+    fn lossy_display_text_is_not_batch_input_even_for_an_empty_search() {
+        let dir = scratch("lossy-text");
+        let path = dir.join("data");
+        let args = Grep { pattern: "absent", glob: None, ignore_case: false, mode: GrepMode::Files, context: 0, max: 10 };
+        std::fs::write(&path, b"{\"k\":\"\xff\"}\n").unwrap();
+        let shown = read(&path, None, None).unwrap();
+        assert!(shown.text.contains('\u{fffd}'));
+        assert!(matches!(shown.extent, Extent::Shortened));
+        assert!(matches!(grep(&dir, ".", &args).unwrap().extent, Extent::Shortened));
+        std::fs::write(&path, "{\"k\":\"\u{fffd}\"}\n").unwrap();
+        assert!(matches!(read(&path, None, None).unwrap().extent, Extent::Complete));
+        assert!(matches!(grep(&dir, ".", &args).unwrap().extent, Extent::DataTo(0)));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn grep_distinguishes_an_exact_page_from_omitted_rows_or_files() {
         let dir = scratch("grep-completeness");
         let path = dir.join("log");
@@ -664,7 +691,12 @@ mod tests {
         let Extent::DataTo(end) = page.extent else { panic!("both matches should be usable") };
         assert_eq!(&page.text[..end], "log:1:hit\nlog:2:hit");
         assert!(page.text[end..].contains("stopped at 2"));
-        std::fs::File::create(dir.join("oversize")).unwrap().set_len(FILE_MAX + 1).unwrap();
+        let large = dir.join("oversize");
+        std::fs::File::create(&large).unwrap().set_len(FILE_MAX + 1).unwrap();
+        // A large binary file is outside a text search. An omitted text file is not.
+        assert!(matches!(grep(&dir, ".", &args).unwrap().extent, Extent::DataTo(_)));
+        std::fs::write(&large, [b'x'; 8192]).unwrap();
+        std::fs::OpenOptions::new().write(true).open(&large).unwrap().set_len(FILE_MAX + 1).unwrap();
         assert!(matches!(grep(&dir, ".", &args).unwrap().extent, Extent::Shortened));
         std::fs::remove_dir_all(dir).unwrap();
     }

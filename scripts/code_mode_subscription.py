@@ -186,6 +186,25 @@ def claude_check(env, model):
         require(available("seven_day_opus"), "Claude Opus included quota unavailable")
 
 
+def gemini_quota(groups, model):
+    # As in gemini_usage.rs, a named model bucket takes precedence over
+    # the family. Do not fall back if that bucket is empty or ambiguous.
+    model_words = set(model.split("-"))
+    matches = []
+    for group in groups:
+        words = set(re.findall(r"[a-z0-9]+", group["name"].lower()))
+        wanted = words - {"gemini", "models"}
+        if (wanted and wanted <= model_words) or words == {"gemini", "models"}:
+            matches.append((len(wanted), group))
+    best = max((score for score, _ in matches), default=-1)
+    candidates = [group for score, group in matches if score == best]
+    require(len(candidates) == 1, "Gemini quota group unavailable or ambiguous")
+    buckets = candidates[0]["buckets"]
+    require(isinstance(buckets, list) and buckets and all(
+        type(b.get("remaining_fraction")) in (int, float) and 0 < b["remaining_fraction"] <= 1
+        for b in buckets), "Gemini included quota unavailable")
+
+
 def _check(family, model, env):
     require(model in MODELS.get(family, ()), "Model outside this subscription study")
     if family == "codex":
@@ -198,10 +217,7 @@ def _check(family, model, env):
         models = metadata(["agy", "models"], env).decode().splitlines()
         require(any(line.split("\t")[0] == model for line in models), "Model absent from agy catalog")
         usage = json.loads(metadata(["agy", "usage", "--json"], env))
-        groups = usage["command"]["data"]["groups"]
-        group = next((g for g in groups if g.get("name") == "Gemini Models"), {})
-        require(group.get("buckets") and all(b["remaining_fraction"] > 0 for b in group["buckets"]),
-                "Gemini included quota unavailable")
+        gemini_quota(usage["command"]["data"]["groups"], model)
 
 def check(family, model, env):
     try:
