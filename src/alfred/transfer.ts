@@ -126,11 +126,33 @@ async function recoverActivation(live: () => Connections, route: Route, targetId
   await call(pair, "source", {step: "acknowledgeActivation", approval, active});
 }
 
-// A wake carries no approval or dialog state. The watcher always re-reads the
-// frozen checkpoint from the currently connected source before asking for proof.
-const activationWakes = new Set<(source: Backend) => void>();
+function sameAttempt(move: Move, targetId: string | null | undefined) {
+  const attempt = move.source.approval.attempt;
+  return !!attempt && targetId === "alfred-" + attempt && move.source.targetId === targetId &&
+    move.destination.targetId === targetId && move.destination.approval.attempt === attempt;
+}
 
-function watchSourceReceipts(connections: Connections, connected: HostEntry[], entry?: HostEntry) {
+function restoredReceipt(move: Move) {
+  const {source, destination} = move;
+  const receipt = source.proof;
+  if (!move.selected || source.approval.phase !== "restored" || destination.approval.phase !== "released" ||
+      !sameAttempt(move, source.targetId) || destination.approval.revision === 0 ||
+      !receipt?.body || !receipt.signature || receipt.count !== 0 || receipt.part != null) return;
+  return receipt;
+}
+
+async function acknowledgeReturn(live: () => Connections, move: Move) {
+  const restored = restoredReceipt(move);
+  if (!restored || !move.destination.proof) return;
+  check(live(), move);
+  await call(move, "destination", {step: "acknowledgeReturn", approval: move.destination.approval, restored});
+}
+
+// A wake carries no approval or dialog state. Re-read the locked machine's
+// checkpoint and the writer's receipt even if the original dialog has closed.
+const receiptWakes = new Set<(machine: Backend) => void>();
+
+function watchMachineReceipts(connections: Connections, connected: HostEntry[], entry?: HostEntry) {
   const backend = connections.backend(entry?.id ?? "local");
   let stopped = false, running = false, requested = false;
   let delay = 1000;
@@ -144,10 +166,10 @@ function watchSourceReceipts(connections: Connections, connected: HostEntry[], e
     timer = setTimeout(run, delay);
     delay = Math.min(60_000, delay * 2);
   };
-  const wake = (source: Backend) => {
-    if (source !== backend || stopped) return;
-    // Give the foreground acknowledgement first chance. Also cover an
-    // activation whose response never comes back to the dialog.
+  const wake = (machine: Backend) => {
+    if (machine !== backend || stopped) return;
+    // Give the foreground acknowledgement first chance. Also cover a
+    // move or return whose response never comes back to the dialog.
     requested = true;
     clearTimeout(timer);
     timer = undefined;
@@ -161,6 +183,20 @@ function watchSourceReceipts(connections: Connections, connected: HostEntry[], e
     requested = false;
     try {
       const owner = await moveLocations(live, entry);
+      for (const item of owner.returnReceipts ?? []) {
+        const {route, targetId} = item;
+        if (route.destinationHostId !== owner.hostId || route.destinationEndpointId !== owner.endpointId ||
+            pairedSide(route, "destination") !== !!entry || (entry && owner.clientEndpointId !== route.clientEndpointId)) continue;
+        if (pairedSide(route, "source") && !connected.some(h => h.daemonHostId === route.sourceHostId
+            && h.hostEndpointId === route.sourceEndpointId)) continue;
+        try {
+          const saved = await inspectMove(live, route);
+          if (saved.destinationBackend !== backend || !sameAttempt(saved, targetId) ||
+              saved.destination.approval.phase !== "released" || !saved.destination.proof) continue;
+          if (saved.source.approval.phase === "frozen") requested = true;
+          else await acknowledgeReturn(live, saved);
+        } catch { requested = true; }
+      }
       for (const item of owner.pending) {
         const route = item.route;
         if (!item.needsReceipt || item.canCancel || route.sourceHostId !== owner.hostId ||
@@ -178,12 +214,12 @@ function watchSourceReceipts(connections: Connections, connected: HostEntry[], e
       if (requested) schedule();
     }
   }
-  activationWakes.add(wake);
+  receiptWakes.add(wake);
   void run();
   return () => {
     stopped = true;
     clearTimeout(timer);
-    activationWakes.delete(wake);
+    receiptWakes.delete(wake);
   };
 }
 
@@ -204,10 +240,10 @@ export function watchActivationReceipts(connections: Connections, connection: (i
     const connected = peers.filter(h => h.daemonHostId && online(h.id) === h.daemonHostId && !destinationProblem(connections, h));
     if (!connected.length) return;
 
-    // One retry loop per source. A slow or outdated machine must not block
+    // One retry loop per machine. A slow or outdated machine must not block
     // another machine's receipts. A connection change retires all old work.
     for (const entry of [undefined, ...connected]) {
-      cleanups.push(watchSourceReceipts(connections, connected, entry));
+      cleanups.push(watchMachineReceipts(connections, connected, entry));
     }
   };
   const stops = ["local", ...peers.map(h => h.id)].flatMap(id => {
@@ -333,6 +369,31 @@ async function verifyActivation(live: () => Connections, move: Move): Promise<Mo
   return saved;
 }
 
+// Only the released copy is immutable. Cleanup increments its revision once
+// and removes its proof. The restored owner may already have received work.
+function sameRelease(before: Move, saved: Move) {
+  const release = before.destination.approval, current = saved.destination.approval;
+  return saved.sourceBackend === before.sourceBackend && saved.destinationBackend === before.destinationBackend &&
+    sameRoute(release.route, current.route) && release.phase === "released" && current.phase === "released" &&
+    sameAttempt(saved, before.destination.targetId) && current.digest === release.digest &&
+    (current.revision === release.revision || (!!before.selected && release.revision > 0 &&
+      current.revision === release.revision + 1 && !saved.destination.proof));
+}
+
+export async function checkSavedReturn(live: () => Connections, before: Move) {
+  check(live(), before);
+  const saved = await inspectMove(live, before.selected);
+  if (!sameRelease(before, saved)) throw new Error("The return changed. Review both machines again.");
+  if (saved.source.approval.phase === "frozen" && saved.destination.proof) return saved;
+  if (saved.source.approval.phase !== "restored" ||
+      (saved.selected && saved.destination.approval.revision > 0 && !restoredReceipt(saved))) {
+    throw new Error("Could not verify the restored agent.");
+  }
+  await acknowledgeReturn(live, saved).catch(() => {}); // Cleanup can retry independently.
+  check(live(), saved);
+  return saved;
+}
+
 export async function advanceMove(live: () => Connections, move: Move, step: Step, files: AlfredTransferAsset[] = []): Promise<Move> {
   check(live(), move);
   if (!availableSteps(move).includes(step)) throw new Error("Review the current transfer step first.");
@@ -345,16 +406,15 @@ export async function advanceMove(live: () => Connections, move: Move, step: Ste
     await call(move, "destination", { step: "clearPieces", approval: target.approval });
     check(live(), move);
   }
-  // A signed restore can be relayed again after a disconnect. Do not
-  // retire the old copy on inspection or before its writer has committed.
-  const acknowledge = async (from: Report, to: Report) => {
-    if (!move.selected || from.approval.phase !== "restored" || to.approval.phase !== "released"
-        || from.approval.attempt !== to.approval.attempt || !from.proof || !to.proof || to.approval.revision === 0) return;
-    check(live(), move);
-    await call(move, "destination", {step: "acknowledgeReturn", approval: to.approval, restored: from.proof});
-  };
   if (step === "offer") {
-    await acknowledge(source, target);
+    try {
+      await acknowledgeReturn(live, move);
+    } catch (error) {
+      // The watcher may have delivered this exact receipt first.
+      const saved = await inspectMove(live, move.selected);
+      if (!sameRelease(move, saved) || !restoredReceipt(saved) || saved.destination.proof ||
+          saved.destination.approval.revision !== target.approval.revision + 1) throw error;
+    }
     check(live(), move);
   }
   let offered: Report | undefined;
@@ -368,7 +428,7 @@ export async function advanceMove(live: () => Connections, move: Move, step: Ste
         if (move.selected && source.targetId)
           await recoverActivation(live, move.selected, source.targetId).catch(() => {});
       };
-      if (move.selected) activationWakes.forEach(wake => wake(move.sourceBackend));
+      if (move.selected) receiptWakes.forEach(wake => wake(move.sourceBackend));
       let active: Report;
       try {
         active = await call(move, "destination", { step, approval: target.approval, frozen: source.proof!, confirmProvider: true, confirmNewAccess: true });
@@ -403,11 +463,14 @@ export async function advanceMove(live: () => Connections, move: Move, step: Ste
       break;
     }
     case "restore": {
-      const restored = await call(move, "source", { step, approval: source.approval, released: target.proof!, confirmRestore: true });
-      // The owner is restored even if the optional acknowledgement is lost.
-      // An explicit later move can relay the same receipt.
-      await acknowledge(restored, target).catch(() => {});
-      break;
+      if (move.selected && target.approval.revision > 0) receiptWakes.forEach(wake => wake(move.destinationBackend));
+      let failure: unknown;
+      try {
+        await call(move, "source", { step, approval: source.approval, released: target.proof!, confirmRestore: true });
+      } catch (error) { failure = error; }
+      const saved = await checkSavedReturn(live, move).catch(error => { throw failure ?? error; });
+      if (saved.source.approval.phase !== "restored") throw failure ?? new Error("The original is still read-only.");
+      return saved;
     }
   }
   check(live(), move);
@@ -423,14 +486,14 @@ export async function advanceMove(live: () => Connections, move: Move, step: Ste
 /** One explicit review authorizes this specific sequence. A disconnect or
  * stale checkpoint ends the sequence. Reopening never resumes writes. */
 export async function performMove(live: () => Connections, move: Move, step: Step,
-  files: AlfredTransferAsset[], progress: (step: Step) => void) {
+  files: AlfredTransferAsset[], progress: (step: Step, checkpoint: Move) => void) {
   const forward: Step[] = ["offer", "stage", "freeze", "activate"];
   const plan: Step[] = !move.selected ? [step]
     : forward.includes(step) ? forward.slice(forward.indexOf(step))
     : step === "release" && move.destination.approval.phase === "active" ? ["release", "restore"]
     : [step];
   for (const action of plan) {
-    progress(action);
+    progress(action, move);
     move = await advanceMove(live, move, action, files);
   }
   return move;

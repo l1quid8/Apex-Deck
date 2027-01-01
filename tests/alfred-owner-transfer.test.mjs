@@ -321,7 +321,119 @@ test('location selection binds a full paired computer and moves and returns unde
   assert.equal(f.inspected.length,14);
 });
 
-test('a lost return receipt leaves the restored agent usable and is retried only on an explicit move',async()=>{
+test('a lost restore reply verifies both checkpoints and delivers the persisted receipt exactly once', async () => {
+  const {performMove} = await import('../src/alfred/transfer.ts');
+  const f = locationFixture();
+  f.state.source = 'frozen';
+  f.state.destination = 'active';
+  const local = f.backends.local.call, remote = f.backends.server.call;
+  const receipts = [];
+  f.backends.local.call = async (cmd, args) => {
+    const result = await local(cmd,args);
+    if (args.request.step === 'restore') throw new Error('lost restore reply');
+    if (result.approval?.phase === 'restored') {
+      result.approval.digest = 'new work';
+      result.proof.signature = 'persisted';
+    }
+    return result;
+  };
+  f.backends.server.call = async (cmd, args) => {
+    if (args.request.step === 'acknowledgeReturn') receipts.push(args.request);
+    return remote(cmd,args);
+  };
+  const saved = await performMove(f.live,await inspectMove(f.live,route),'release',[],()=>{});
+  assert.equal(saved.source.approval.phase,'restored');
+  assert.deepEqual(f.calls,[['destination','release'],['source','restore'],['destination','acknowledgeReturn']]);
+  assert.equal(receipts[0].restored.signature,'persisted');
+  assert.equal(receipts[0].approval.attempt,'id1');
+});
+
+test('manual return checks reject a different visit and recognize cleanup that won the race', async () => {
+  const {checkSavedReturn} = await import('../src/alfred/transfer.ts');
+  for (const change of ['attempt','digest','revision','missing receipt','already compacted','rollback','still frozen']) {
+    const f = locationFixture();
+    f.state.source = 'frozen';
+    f.state.destination = 'released';
+    const before = await inspectMove(f.live,route);
+    if (change === 'rollback') before.destination.approval.revision = 0;
+    if (change !== 'still frozen') f.state.source = 'restored';
+    for (const backend of Object.values(f.backends)) {
+      const original = backend.call;
+      backend.call = async (cmd,args) => {
+        const report = await original(cmd,args);
+        if (args.request.step !== 'inspectRoute') return report;
+        if (change === 'attempt') {
+          report.approval.attempt = 'id2';
+          report.targetId = 'alfred-id2';
+        }
+        if (report.role === 'source') {
+          if (change === 'missing receipt' || change === 'rollback') report.proof = null;
+        } else {
+          if (change === 'digest') report.approval.digest = 'different';
+          if (change === 'revision' || change === 'already compacted') report.approval.revision++;
+          if (change === 'already compacted') report.proof = null;
+          if (change === 'rollback') report.approval.revision = 0;
+        }
+        return report;
+      };
+    }
+    const checking = checkSavedReturn(f.live,before);
+    if (['already compacted','rollback','still frozen'].includes(change)) {
+      assert.equal((await checking).source.approval.phase, f.state.source);
+    } else await assert.rejects(checking, /return changed|verify the restored/, change);
+    assert.deepEqual(f.calls,[],change);
+  }
+});
+
+test('return cleanup survives dialog closure, early scans and reconnect without restoring twice', async t => {
+  const {watchActivationReceipts} = await import('../src/alfred/transfer.ts');
+  t.mock.timers.enable({apis:['setTimeout']});
+  const flush = () => new Promise(resolve => setImmediate(resolve));
+  const f = locationFixture();
+  const listeners = new Set();
+  for (const backend of Object.values(f.backends))
+    backend.host.connection.subscribe = fn => { listeners.add(fn); return () => listeners.delete(fn); };
+  const local = f.backends.local.call, remote = f.backends.server.call;
+  const reply = Promise.withResolvers();
+  let commit, closed = false, acknowledgements = 0;
+  f.backends.local.call = async (cmd,args) => {
+    if (args.request.step !== 'restore') return local(cmd,args);
+    commit = () => local(cmd,args);
+    return reply.promise;
+  };
+  f.backends.server.call = async (cmd,args) => {
+    if (args.request.step === 'acknowledgeReturn' && ++acknowledgements === 1) throw new Error('lost receipt');
+    const result = await remote(cmd,args);
+    if (args.request.step === 'locations' && f.state.destination === 'released' && acknowledgements < 2)
+      result.returnReceipts = [{route,targetId:'alfred-id1'}];
+    return result;
+  };
+  t.after(watchActivationReceipts(f.live(),id=>f.backends[id].host.connection));
+  await flush();
+  f.state.source = 'frozen';
+  f.state.destination = 'released';
+  const dialog = () => { if (closed) throw new Error('closed'); return f.live(); };
+  const failed = assert.rejects(advanceMove(dialog,await inspectMove(dialog,route),'restore'),/closed|lost/);
+  await flush();
+  closed = true;
+  t.mock.timers.tick(60_000);
+  await flush();
+  assert.equal(acknowledgements,0);
+  await commit();
+  reply.reject(new Error('lost reply'));
+  await failed;
+  t.mock.timers.tick(60_000);
+  await flush();
+  assert.equal(acknowledgements,1);
+  for (const host of [undefined,'vps']) {
+    f.connections.server = host;
+    listeners.forEach(fn=>fn());
+    await flush();
+  }
+  assert.deepEqual(f.calls,[['source','restore'],['destination','acknowledgeReturn']]);
+});
+
+test('a lost return receipt leaves the restored agent usable and can be retried on an explicit move',async()=>{
   const f = locationFixture();
   f.state.source = 'frozen';
   f.state.destination = 'released';
@@ -342,6 +454,30 @@ test('a lost return receipt leaves the restored agent usable and is retried only
   await advanceMove(f.live,next,'offer');
   assert.equal(attempts,2);
   assert.equal(f.state.source,'offered');
+});
+
+test('a new offer tolerates a concurrent receipt only for the same compacted release', async () => {
+  for (const changed of [true,false]) {
+    const f = locationFixture();
+    f.state.source = 'restored';
+    f.state.destination = 'released';
+    const previous = await inspectMove(f.live,route);
+    const remote = f.backends.server.call;
+    f.backends.server.call = async (cmd,args) => {
+      if (args.request.step === 'acknowledgeReturn') throw new Error('already acknowledged');
+      const report = await remote(cmd,args);
+      if (args.request.step === 'inspectRoute') {
+        report.proof = null;
+        report.approval.revision++;
+        if (changed) report.approval.digest = 'unrelated';
+      }
+      return report;
+    };
+    const start = advanceMove(f.live,previous,'offer');
+    if (changed) await assert.rejects(start,/already acknowledged/);
+    else assert.equal((await start).source.approval.phase,'offered');
+    assert.deepEqual(f.calls,changed ? [] : [['source','offer']]);
+  }
 });
 
 test('location review stops at a dropped activation and only a fresh decision resumes it',async()=>{

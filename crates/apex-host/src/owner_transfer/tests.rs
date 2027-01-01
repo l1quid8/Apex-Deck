@@ -1908,8 +1908,22 @@ async fn only_a_signed_durable_return_compacts_duplicate_history_and_keeps_old_i
             chat(&remote, &target, "new", &format!("Attached file: {path}"));
             path
         });
+        let locations = |client| {
+            pair.remote()
+                .transfer_command(
+                    Request::Locations,
+                    Some("server".into()),
+                    Some(device(client)),
+                )
+                .unwrap()
+        };
         let released = pair.release();
         let restored = pair.restore().proof.unwrap();
+        assert_eq!(
+            locations("paired-client")["returnReceipts"],
+            json!([{"route":pair.route,"targetId":target}])
+        );
+        assert!(locations("another-client").get("returnReceipts").is_none());
         let persisted = pair.inspect(Role::Source).proof.unwrap();
         assert_eq!(restored.body, persisted.body);
         let ack = |restored| Request::AcknowledgeReturn {
@@ -1930,6 +1944,7 @@ async fn only_a_signed_durable_return_compacts_duplicate_history_and_keeps_old_i
         assert!(!remote.personal_get(&target).unwrap().messages.is_empty());
         assert!(pair.inspect(Role::Destination).proof.is_some());
         let compacted = pair.run(Role::Destination, ack(persisted));
+        assert!(locations("paired-client").get("returnReceipts").is_none());
         assert!(compacted.proof.is_none());
         assert!(compacted.ready.is_some());
         assert!(pair.inspect(Role::Destination).proof.is_none());

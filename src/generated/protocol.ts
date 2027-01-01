@@ -1108,6 +1108,11 @@ export type PendingMove = {
   targetId: string;
 };
 
+export type PendingReturnReceipt = {
+  route: AlfredTransferRoute;
+  targetId: string;
+};
+
 export type PersonalBlock = "workerUnavailable" | "workerStarting" | "workerStale" | "paused" | "archived" | "providerMissing" | "providerPolicyBlocked" | "providerFailed";
 
 export type PersonalCapability = "conversationRead" | "fileRead" | "statusRead" | "threadCreate" | "threadOrganize" | "threadArchive" | "threadTrash" | "threadDelete" | "participantAdd" | "participantRemove" | "agentAssign" | "agentMessage" | "workPause" | "workResume" | "fileEdit" | "commandRun" | "browserUse" | "computerUse" | "spend" | "publish" | "approvalDelegate";
@@ -2002,6 +2007,7 @@ export type AlfredTransferLocations = {
   pending: Array<PendingMove>;
   providers: Array<MoveProvider>;
   recovery: Array<AlfredOwnerRecovery>;
+  returnReceipts?: Array<PendingReturnReceipt>;
 };
 
 export type AlfredTransferReport = {

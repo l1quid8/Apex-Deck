@@ -533,6 +533,8 @@ fn find<'a>(doc: &'a PersonalDocument, host: &str, id: &str) -> Result<&'a Perso
 #[derive(Deserialize)]
 struct Transition {
     folded: Option<String>,
+    #[serde(default)]
+    compacted: bool,
     plan: Plan,
     phase: Phase,
     revision: u64,

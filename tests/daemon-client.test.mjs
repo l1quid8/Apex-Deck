@@ -223,6 +223,54 @@ test('the dialog verifies the saved move after cleanup finishes but the activati
   assert.deepEqual(timers.pending(), []);
 });
 
+test('a timed out restore checks the paired source and relays only its saved receipt to this computer', async t => {
+  const capabilities = ['alfred_agent_location_v1', 'alfred_return_preview_v1', 'alfred_paired_setup_v1'];
+  const { daemon, client, timers } = await connected({ welcomeFields: { capabilities } });
+  t.after(() => client.close());
+  const link = daemon.last();
+  const route = { sourceHostId:'h1', sourceEndpointId:'remote-key', sourceAssistantId:'agent',
+    destinationHostId:'desktop', destinationEndpointId:'local-key', clientEndpointId:'client', controller:'destination' };
+  const targetId = 'alfred-one';
+  const approval = { route, phase:'frozen', attempt:'one', revision:3, digest:'original' };
+  const source = { role:'source', approval, targetId };
+  const destination = { role:'destination', targetId, approval:{...approval, phase:'released', digest:'returned'},
+    proof:{body:'release', signature:'signed', count:0} };
+  const receipt = {body:'restored',signature:'saved',count:0};
+  const requests = [];
+  const local = {
+    supports: cap => capabilities.includes(cap),
+    async call(cmd,args) {
+      requests.push(args);
+      if (args.request.step === 'inspectRoute') return destination;
+    },
+  };
+  const remote = daemonTransport(client);
+  for (const [backend,hostId] of [[local,'desktop'],[remote,'h1']]) {
+    backend.host = { connection:hostConnectionStore(hostId,hostId) };
+    backend.host.connection.setStatus({kind:'connected',hostId});
+  }
+  const hosts = [{id:'pc',remote:true,transport:'paired',tier:'full',daemonHostId:'h1',hostEndpointId:'remote-key'}];
+  const live = () => ({hosts,backend:id=>id === 'local' ? local : remote});
+  const move = {source,destination,selected:route,sourceBackend:remote,destinationBackend:local};
+  const result = performMove(live,move,'restore',[],()=>{}).catch(error=>error);
+  await tick();
+  const restore = link.sent.at(-1);
+  assert.equal(restore.args.request.step,'restore');
+  timers.advance(30_000);
+  await tick();
+  const check = link.sent.at(-1);
+  assert.deepEqual(check.args,{expectedHostId:'h1',request:{step:'inspectRoute',route}});
+  link.receive({id:restore.id, ok:source});
+  link.receive({id:check.id, ok:{...source, approval:{...approval,phase:'restored',revision:4},proof:receipt}});
+  await tick();
+  const saved = await Promise.race([result,'still waiting']);
+  assert.equal(saved.source.approval.phase,'restored');
+  assert.deepEqual(requests,[{request:{step:'inspectRoute',route}},
+    {request:{step:'acknowledgeReturn',approval:destination.approval,restored:receipt}}]);
+  assert.deepEqual(link.sent.slice(1).map(frame=>frame.args.request.step),['restore','inspectRoute']);
+  assert.deepEqual(timers.pending(),[]);
+});
+
 test('a missing activation receipt on a live link retries the same frozen move without replaying activation', async t => {
   t.mock.timers.enable({ apis: ['setTimeout'] });
   const capabilities = ['alfred_agent_location_v1', 'alfred_return_preview_v1', 'alfred_paired_setup_v1'];

@@ -3,7 +3,7 @@ import { AssistantCreationDialog } from "../AssistantCreationDialog";
 import type { AssistantRef } from "../assistantIdentity";
 import { MovePicker } from "./MovePicker";
 import type { AlfredTransferRoute as Route, AlfredScheduleReview, AlfredTransferAsset } from "../generated/protocol";
-import { LOCATIONS, cancellableOffer, cancelOffer, performMove, availableSteps, inspectMove, reviewSchedule, type Connections, type Move, type Step } from "./transfer";
+import { LOCATIONS, cancellableOffer, cancelOffer, checkSavedReturn, performMove, availableSteps, inspectMove, reviewSchedule, type Connections, type Move, type Step } from "./transfer";
 
 type Props = Connections & { expected?: AssistantRef; manage(): void; onClose(): void; onOpen(ref: AssistantRef): void; refresh(): Promise<void> };
 
@@ -59,7 +59,9 @@ function MoveReview(props: Props & {selected?: Route; chooseAgain(current?: Assi
   const argv = command.split("\n");
   const pending = useRef(false);
   const open = useRef(true);
-  const [restored, setRestored] = useState(false);
+  // Keep the released checkpoint through a failed read. A fresh visit to
+  // this same route must still allow a new move after a previous return.
+  const [returning, setReturning] = useState<Move>();
   const [cancelTarget, setCancelTarget] = useState<string>();
   useLayoutEffect(() => {
     open.current = true;
@@ -79,18 +81,22 @@ function MoveReview(props: Props & {selected?: Route; chooseAgain(current?: Assi
     setConfirmed(false);
     try {
       const next = replacement && move ? await reviewSchedule(routes, move, replacement, argv)
-        : step && move ? await performMove(routes, move, step, files, setProgress) : await inspectMove(routes, props.selected);
+        : step && move ? await performMove(routes, move, step, files, (action, checkpoint) => {
+            if (action === "restore") setReturning(checkpoint);
+            setProgress(action);
+          })
+        : returning ? await checkSavedReturn(routes, returning)
+        : await inspectMove(routes, props.selected);
       const expected = routes().expected;
       const { sourceHostId, sourceAssistantId, destinationHostId } = next.source.approval.route;
       if (expected && !(expected.hostId === sourceHostId && expected.assistantId === sourceAssistantId)
           && !(expected.hostId === destinationHostId && expected.assistantId === next.source.targetId)) {
         throw new Error("This assistant is outside the configured move. Keep using it here.");
       }
-      if (step && props.selected) setRestored(next.source.approval.phase === "restored");
       setMove(next);
       // Both machines already confirmed this checkpoint. A slow or offline
       // third machine in the sidebar must not keep the move dialog busy.
-      if (step || replacement) void routes().refresh().catch(() => {});
+      if (step || replacement || returning) void routes().refresh().catch(() => {});
     } catch (error) {
       setMove(undefined);
       setProblem(error instanceof Error ? error.message : "Check both machines to resume.");
@@ -157,7 +163,7 @@ function MoveReview(props: Props & {selected?: Route; chooseAgain(current?: Assi
   const active = to?.approval.phase === "active";
   const staged = to?.approval.phase === "staged";
   const summary = active || (locked && to?.approval.phase === "released") ? to?.summary : from?.summary;
-  const finished = restored && from?.approval.phase === "restored";
+  const finished = !!props.selected && !!returning && from?.approval.phase === "restored";
   const actions = move && !finished ? availableSteps(move) : [];
   const selecting = actions.includes("offer") ? from : active && actions.includes("release") ? to : undefined;
   const returned = locked && to?.approval.phase === "released";

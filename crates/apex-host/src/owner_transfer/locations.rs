@@ -30,9 +30,20 @@ pub struct Locations {
     client_endpoint_id: Option<String>,
     pending: Vec<PendingMove>,
     arrivals: Vec<PendingMove>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    return_receipts: Vec<PendingReturnReceipt>,
     movable: Vec<String>,
     recovery: Vec<OwnerRecovery>,
     providers: Vec<MoveProvider>,
+}
+
+// A released copy is never a resumable move or a writable arrival. Expose
+// only the coordinates needed to fetch the signed receipt from its owner.
+#[derive(Serialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+struct PendingReturnReceipt {
+    route: Route,
+    target_id: String,
 }
 
 #[derive(Serialize, JsonSchema)]
@@ -331,6 +342,7 @@ impl Host {
         let doc = self.store().personal()?.unwrap_or_default();
         let mut pending = Vec::new();
         let mut arrivals = Vec::new();
+        let mut return_receipts = Vec::new();
         let mut movable = Vec::new();
         let mut providers = Vec::new();
         let records = read::<Transition>(&doc)?;
@@ -349,6 +361,15 @@ impl Host {
                     target_id,
                     can_cancel: entry.phase == Phase::Offered,
                     needs_receipt: entry.phase == Phase::Frozen && entry.folded.is_none(),
+                });
+            } else if entry.phase == Phase::Released
+                && entry.revision > 0
+                && !entry.compacted
+                && route.accepts(Role::Destination, client)
+            {
+                return_receipts.push(PendingReturnReceipt {
+                    route: route.clone(),
+                    target_id,
                 });
             } else if entry.phase == Phase::Active && route.accepts(Role::Destination, client) {
                 let a = find(&doc, &host_id, &target_id)?;
@@ -405,6 +426,7 @@ impl Host {
             recovery,
             pending,
             arrivals,
+            return_receipts,
             movable,
             providers,
         })
