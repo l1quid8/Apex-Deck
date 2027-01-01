@@ -73,6 +73,35 @@ class SourceCompatibilityTests(unittest.TestCase):
                     self.compat.prepare_source(self.source, native_only=True)
                 self.assertEqual(self.command.read_text(), changed)
 
+    def test_move_decoder_declaration_and_dispatch_must_match(self):
+        self.stage_native()
+        current = self.command.read_text()
+        binding = "Self::PersonalTransfer { endpoint, .. } | "
+        declaration = "request: crate::owner_transfer::Request,\n        #[serde(skip)]\n        endpoint: Option<String>,"
+        unbound = current.replace(binding, "", 1)
+        for changed in (
+            unbound,
+            current.replace(declaration, declaration.replace("#[serde(skip)]", "#[serde(default)]"), 1),
+            current.replace("host.transfer_command(request, expected_host_id, endpoint)",
+                            "host.transfer_command(request, expected_host_id, None)", 1),
+        ):
+            self.assertNotEqual(changed, current)
+            self.command.write_text(changed)
+            with self.assertRaisesRegex(self.compat.CompatibilityError, "paired device command decoder"):
+                self.compat.prepare_source(self.source, native_only=True)
+        previous = unbound.replace(declaration, "request: crate::owner_transfer::Request,", 1)
+        left, right = self.compat.PAIRED_COMMAND_REGIONS[2]
+        previous = previous[:previous.index(left)] + """
+            PersonalTransfer { request, expected_host_id } => {
+                if let Some(expected) = expected_host_id {
+                    if self.local_host_id()? != expected { return Err("The paired machine changed. Reopen setup.".into()); }
+                }
+                reply(self.personal_transfer(request)?)
+            }""" + previous[previous.index(right):]
+        self.command.write_text(previous)
+        self.assertTrue(self.compat.prepare_source(self.source, native_only=True)["native_maintenance"])
+        self.assertEqual(self.command.read_text(), previous)
+
     def test_native_retired_full_access_route_remains_read_only(self):
         self.stage_native()
         previous = (ROOT / "tests/fixtures/vps-update/37c401e-routing.rs.txt").read_text()

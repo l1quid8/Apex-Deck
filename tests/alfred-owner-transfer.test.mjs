@@ -374,3 +374,28 @@ test('a different move attempt during an automatic sequence stops before staging
   await assert.rejects(performMove(f.live, initial, 'offer', [], () => {}), /Another move/);
   assert.deepEqual(f.calls, [['source','offer']]);
 });
+
+test('losing a pairing allows local cancellation only for the exact outstanding writable offer', async () => {
+  const {cancellableOffer, cancelOffer} = await import('../src/alfred/transfer.ts');
+  const f = locationFixture();
+  f.hosts.length = 0;
+  const pending = {route, canCancel:true, targetId:'first'};
+  const writes = [];
+  f.backends.local.call = async (cmd, {request}) => {
+    assert.equal(cmd,'personal_transfer');
+    if (request.step === 'locations') return {hostId:'desktop',endpointId:'desktop-key',pending:[pending]};
+    writes.push(request);
+    return {approval:{route,phase:'discarded'}};
+  };
+  const id = await cancellableOffer(f.live,route);
+  assert.equal(id,'first');
+  pending.canCancel=false;
+  await assert.rejects(cancelOffer(f.live,route,id), /changed/);
+  pending.canCancel=true;
+  pending.targetId='second';
+  await assert.rejects(cancelOffer(f.live,route,id), /changed/);
+  await assert.rejects(cancelOffer(f.live,{...route,sourceAssistantId:'another'},'second'), /changed/);
+  assert.deepEqual(writes,[]);
+  await cancelOffer(f.live,route,'second');
+  assert.deepEqual(writes,[{step:'cancelOffer',route,targetId:'second'}]);
+});

@@ -33,8 +33,14 @@ export function createHostLinks({ open, emit }) {
       if (!local?.live || local.gen !== gen || !local.link) return changed();
       const policy = local.link.localMovePolicy();
       if (!policy.locations || request?.step === 'locations') return () => {};
-      const route = request?.step === 'inspectRoute' ? request.route : request?.approval?.route;
+      const cancel = request?.step === 'cancelOffer';
+      const route = (cancel || request?.step === 'inspectRoute') ? request.route : request?.approval?.route;
       if (!route || route.sourceHostId !== policy.hostId || route.clientEndpointId !== clientId()) return changed();
+      const checkLocal = () => {
+        if (local !== slot(windowId, localId) || !local.live || clientId() !== route.clientEndpointId) changed();
+      };
+      // The Host also checks the precise stored attempt is still Offered.
+      if (cancel && request.targetId) return checkLocal;
       const destination = () => {
         const matches = currentHosts().filter(h => h.daemonHostId === route.destinationHostId || h.hostEndpointId === route.destinationEndpointId);
         if (matches.length !== 1) return changed();
@@ -44,7 +50,8 @@ export function createHostLinks({ open, emit }) {
       };
       const peer = destination();
       return () => {
-        if (local !== slot(windowId, localId) || !local.live || destination() !== peer || clientId() !== route.clientEndpointId) changed();
+        checkLocal();
+        if (destination() !== peer) changed();
       };
     },
     sendPairedAlfred(windowId, hostId, gen, frame, current) {

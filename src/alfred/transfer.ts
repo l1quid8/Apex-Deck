@@ -9,7 +9,7 @@ export type Move = {
   sourceName: string; destinationName: string;
   local: Backend; remote: Backend; selected?: Route;
 };
-export type Step = Exclude<Request["step"], "inspect" | "locations" | "inspectRoute" | "readPiece" | "acceptPiece" | "clearPieces" | "reviewSchedule" | "prepareReturn" | "checkReturn">;
+export type Step = Exclude<Request["step"], "cancelOffer" | "inspect" | "locations" | "inspectRoute" | "readPiece" | "acceptPiece" | "clearPieces" | "reviewSchedule" | "prepareReturn" | "checkReturn">;
 
 function owner(backend: Backend, paired = false): string {
   const status = backend.host?.connection.get().status;
@@ -79,6 +79,22 @@ export async function moveLocations(live: () => Connections, entry?: HostEntry):
       ? result.endpointId !== entry.hostEndpointId || !result.clientEndpointId
       : result.clientEndpointId != null)) throw new Error("The machine identity changed. Check your machines again.");
   return result;
+}
+
+export async function cancellableOffer(live: () => Connections, route: Route) {
+  const local = await moveLocations(live);
+  return local.pending.find(p => p.canCancel && sameRoute(p.route, route))?.targetId;
+}
+
+export async function cancelOffer(live: () => Connections, route: Route, targetId: string) {
+  const local = live().backend("local");
+  if (!targetId || owner(local, true) !== route.sourceHostId ||
+      await cancellableOffer(live, route) !== targetId || live().backend("local") !== local)
+    throw new Error("The original changed. Check the move again.");
+  const request: Request = { step: "cancelOffer", route, targetId };
+  const {approval} = await local.call<Report>("personal_transfer", {request});
+  if (approval.phase !== "discarded" || !sameRoute(approval.route, route) || live().backend("local") !== local)
+    throw new Error("Check this computer to confirm the move stopped.");
 }
 
 export async function inspectMove(live: () => Connections, selected?: Route): Promise<Move> {

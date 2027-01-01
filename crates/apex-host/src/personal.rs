@@ -1090,7 +1090,8 @@ impl PersonalAssistant {
     /// Reported plus estimated spend since local midnight, in micros.
     pub fn spent_today(&self, now: u64) -> u64 {
         let start = self.local_day_start(now);
-        self.costs.iter().filter(|c| c.at >= start).filter_map(|c| c.micros).sum()
+        self.costs.iter().filter(|c| c.at >= start).filter_map(|c| c.micros)
+            .fold(crate::owner_transfer::carried_worker_cost(self, start), u64::saturating_add)
     }
 
     pub(crate) fn post(&mut self, role: &str, kind: &str, text: String, task_id: Option<String>, event_id: Option<String>, at: u64) {

@@ -22,7 +22,9 @@ Choose **Open agent here** to keep working locally, or **Choose another location
 
 Keep both machines’ saved data and pairing intact. Reconnect them and use **Resume an agent move** or **Check both machines** to review the last saved step. Reopening the dialog never authorizes a write. You can discard a staged copy before activation. If the original is already read-only, also restore it. If a file cannot be written, correct the file or disk problem and retry.
 
-If the destination cannot be checked, the original stays read-only. Do not downgrade either daemon or restore an independent backup while a move is in progress. An unavailable machine cannot be bypassed by selecting another one.
+Before the original becomes read-only, **Stop move and keep agent here** lets you cancel an unfinished transfer even if you lost the destination. The staged data may remain there but cannot run. If you reconnect, discard that staged copy before moving there again.
+
+Once the original is read-only, it stays locked if the destination cannot be checked. Do not downgrade either daemon or restore an independent backup while a move is in progress. An unavailable machine cannot be bypassed by selecting another one.
 
 ## Managed installations with a fixed route
 

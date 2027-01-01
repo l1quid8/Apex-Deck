@@ -7,6 +7,7 @@ mod schedules;
 mod snapshot;
 pub use files::Asset;
 pub use schedules::{Binding, Review};
+pub(crate) use snapshot::carried_worker_cost;
 
 use crate::{
     personal::{self, PersonalAssistant, PersonalDocument},
@@ -113,6 +114,10 @@ pub enum Request {
     Locations,
     InspectRoute {
         route: Route,
+    },
+    CancelOffer {
+        route: Route,
+        target_id: String,
     },
     ReadPiece {
         approval: Approval,
@@ -419,12 +424,13 @@ pub(crate) fn put_back(
     Ok(())
 }
 
-fn lock(doc: &mut PersonalDocument, id: &str) -> Result<(u64, bool)> {
+fn lock(doc: &mut PersonalDocument, id: &str, copy: &snapshot::Copy) -> Result<(u64, bool)> {
     let a = doc
         .assistants
         .iter_mut()
         .find(|a| a.id == id)
         .ok_or(CHANGED)?;
+    copy.save_workers(a)?;
     let paused = a.paused;
     a.archived_at = Some(personal::now());
     a.paused = true;
@@ -566,6 +572,24 @@ impl Host {
         if matches!(request, Request::Inspect | Request::InspectRoute { .. }) {
             return Ok(status);
         }
+        // The original is still the only writer before freeze. Retiring
+        // the exact offer needs no response from a lost or removed peer.
+        // This check and the normal discard share the lock with Freeze.
+        let request = match request {
+            Request::CancelOffer { target_id, .. } => {
+                if !paired
+                    || !source
+                    || status.approval.phase != Phase::Offered
+                    || status.target_id.as_ref() != Some(&target_id)
+                {
+                    return Err(CHANGED.into());
+                }
+                Request::Discard {
+                    approval: status.approval.clone(),
+                }
+            }
+            request => request,
+        };
         let approval = request.approval()?;
         if *approval != status.approval {
             return Err(CHANGED.into());
@@ -691,7 +715,7 @@ impl Host {
                 }
                 let a = find(&doc, &local, &route.source_assistant_id)?;
                 snapshot::check_drain(self, a)?;
-                let copy = snapshot::Copy::read(a, paired)?;
+                let copy = snapshot::Copy::capture(self, a, paired)?;
                 let files = files::capture(self, a, &files, &status.assets)?;
                 plan.assets = files.iter().map(|f| f.asset.clone()).collect();
                 plan.source_paused = a.paused;
@@ -780,15 +804,16 @@ impl Host {
                 require_match(entry, Phase::Offered, &claim)?;
                 let a = find(&doc, &local, &route.source_assistant_id)?;
                 snapshot::check_drain(self, a)?;
+                let copy = snapshot::Copy::capture(self, a, paired)?;
                 if files::capture(self, a, &entry.plan.assets, &status.assets)? != entry.files
                     || a.paused != entry.plan.source_paused
                     || a.revision != entry.plan.source_revision
-                    || digest(&snapshot::Copy::read(a, paired)?)? != entry.plan.digest
+                    || digest(&copy)? != entry.plan.digest
                 {
                     return Err("The original changed after preview. Discard the staged copy and try again.".into());
                 }
                 let mut entry = records.remove(initial.ok_or(CHANGED)?);
-                (entry.revision, entry.paused) = lock(&mut doc, &route.source_assistant_id)?;
+                (entry.revision, entry.paused) = lock(&mut doc, &route.source_assistant_id, &copy)?;
                 changed = Some((route.source_assistant_id.clone(), entry.revision));
                 entry.files.clear();
                 entry.phase = Phase::Frozen;
@@ -842,10 +867,10 @@ impl Host {
                     let id = entry.plan.target_id();
                     let a = find(&doc, &local, &id)?;
                     snapshot::check_drain(self, a)?;
-                    let copy = snapshot::Copy::read(a, paired)?;
+                    let copy = snapshot::Copy::capture(self, a, paired)?;
                     entry.files = files::capture(self, a, &files, &status.assets)?;
                     entry.digest = digest(&copy)?;
-                    (entry.revision, entry.paused) = lock(&mut doc, &id)?;
+                    (entry.revision, entry.paused) = lock(&mut doc, &id, &copy)?;
                     changed = Some((id, entry.revision));
                 }
                 entry.phase = Phase::Released;
@@ -882,7 +907,7 @@ impl Host {
                 if a.archived_at.is_none()
                     || !a.paused
                     || a.revision != entry.revision
-                    || digest(&snapshot::Copy::read(a, paired)?)? != entry.plan.digest
+                    || digest(&snapshot::Copy::capture(self, a, paired)?)? != entry.plan.digest
                 {
                     return Err(INVALID.into());
                 }
@@ -1104,7 +1129,7 @@ impl Host {
             // A released copy must stay readable even if the provider for
             // a future import was removed. Never sign a partial return.
             if locked || report.blocker.is_none() {
-                match snapshot::Copy::read(a, self.supports_agent_locations()) {
+                match snapshot::Copy::capture(self, a, self.supports_agent_locations()) {
                     Err(why) if locked => return Err(why),
                     Err(why) => report.blocker = Some(why),
                     Ok(copy) => {

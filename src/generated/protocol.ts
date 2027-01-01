@@ -163,6 +163,10 @@ export type AlfredTransferRequest = {
   route: AlfredTransferRoute;
   step: "inspectRoute";
 } | {
+  route: AlfredTransferRoute;
+  step: "cancelOffer";
+  targetId: string;
+} | {
   approval: AlfredTransferApproval;
   index: number;
   step: "readPiece";
@@ -1069,6 +1073,7 @@ export type ParticipantHolds = {
 export type ParticipantId = string;
 
 export type PendingMove = {
+  canCancel: boolean;
   name: string;
   route: AlfredTransferRoute;
   targetId: string;

@@ -263,6 +263,12 @@ test('the installed move checks both live generations, desktop identity and targ
   let current=entry;
   const bind=(client='controller')=>pool.bindAgentMove(1,'local',local,request,()=>[current],()=>client);
   assert.throws(()=>bind(),/changed/);
+  const stop={step:'cancelOffer',route,targetId:'alfred-offer'};
+  const offline=req=>pool.bindAgentMove(1,'local',local,req,()=>[],()=> 'controller');
+  const pendingStop=offline(stop);
+  pendingStop();
+  assert.throws(()=>offline({...stop,step:'freeze'}),/changed/);
+  assert.throws(()=>offline({...stop,route:{...route,sourceHostId:'other'}}),/changed/);
   const remote=await connect('desk');
   assert.throws(()=>bind('another-client'),/changed/);
   bind()();
@@ -281,4 +287,5 @@ test('the installed move checks both live generations, desktop identity and targ
   const sameWindow=bind();
   await connect('local');
   assert.throws(sameWindow,/changed/);
+  assert.throws(pendingStop,/changed/);
 });

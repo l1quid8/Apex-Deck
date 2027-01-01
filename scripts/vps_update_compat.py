@@ -97,7 +97,26 @@ NATIVE_PAIRED_ROUTES = {
     "0ab8298d292308d4aad9231658dd87655b1e8e52a462957e37df2f0af0353702",
     "a2c878a5c68ea03a94d15820ed489c6828ccc15ad4779ad552b10f3171d6da2b",
 }
-NATIVE_PAIRED_DECODER = "5e1fed9f8a50502738e89e1cb5fbecb9efa7b92af60dff71dfb035558acbaf2c"
+# The outer admission code is identical in both releases. Review the peer
+# decoder, the complete transfer variant and its dispatch arm as one unit so
+# a new transfer cannot be installed with the earlier unbound decoder.
+PAIRED_COMMAND_REGIONS = (
+    ("    fn from_device_json(", "    /// How the host admits this command."),
+    ("\n    PersonalTransfer {", "\n    PersonalArchive {"),
+    ("\n            PersonalTransfer { request,", "\n            PersonalArchive {"),
+)
+NATIVE_PAIRED_COMMANDS = {
+    (  # Fixed transfer route
+        "5e1fed9f8a50502738e89e1cb5fbecb9efa7b92af60dff71dfb035558acbaf2c",
+        "491c0f4b1df53b243b05ddc2a24b25c57fb9afd18ad1465a8955c3926d99427a",
+        "21b4300baead945f95cb17688015cc87338a1af42677f1422d84a77efea606a4",
+    ),
+    (  # Paired moves derive the endpoint from the authenticated peer
+        "9c6e04da07223f4a1c928f201a1942fcaefe54eb0ea3708c8802c89f2112bc16",
+        "d7051f94aa678baa4b4efd878373ca03635c669eb8031bcd50a5034aa352d1f6",
+        "015779ccc0fb5fde1a8f95228ab37a11278ac1ec88e82eb6aa0158be3f6ac6c2",
+    ),
+}
 NATIVE_REGIONS = (
     ("pub fn local_linux_cli_surface(", "fn reply<T:", {
         "a3704e5a993f7614d5fd51420b2feb06d6cfd341870031bb66a24a6641aa2bf3",
@@ -155,9 +174,11 @@ def prepare_source(source_root: Path, *, native_only: bool = False) -> dict:
             if digest not in accepted:
                 raise CompatibilityError("Unsupported native Linux admission routing")
             if digest in NATIVE_PAIRED_ROUTES:
-                start = _one(original, "    fn from_device_json(")
-                stop = _one(original, "    /// How the host admits this command.")
-                if _digest(original[start:stop]) != NATIVE_PAIRED_DECODER:
+                command = tuple(
+                    _digest(original[_one(original, left):_one(original, right)])
+                    for left, right in PAIRED_COMMAND_REGIONS
+                )
+                if command not in NATIVE_PAIRED_COMMANDS:
                     raise CompatibilityError("Unsupported paired device command decoder")
         for module in ("apex-host", "apex-daemon"):
             if not (Path(source_root) / "crates" / module / "src/maintenance.rs").is_file():

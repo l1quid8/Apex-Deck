@@ -3,7 +3,7 @@ import { AssistantCreationDialog } from "../AssistantCreationDialog";
 import type { AssistantRef } from "../assistantIdentity";
 import { MovePicker } from "./MovePicker";
 import type { AlfredTransferRoute as Route, AlfredScheduleReview, AlfredTransferAsset } from "../generated/protocol";
-import { LOCATIONS, performMove, availableSteps, inspectMove, reviewSchedule, type Connections, type Move, type Step } from "./transfer";
+import { LOCATIONS, cancellableOffer, cancelOffer, performMove, availableSteps, inspectMove, reviewSchedule, type Connections, type Move, type Step } from "./transfer";
 
 type Props = Connections & { expected?: AssistantRef; manage(): void; onClose(): void; onOpen(ref: AssistantRef): void; refresh(): Promise<void> };
 
@@ -60,6 +60,7 @@ function MoveReview(props: Props & {selected?: Route; chooseAgain(): void}) {
   const pending = useRef(false);
   const open = useRef(true);
   const [restored, setRestored] = useState(false);
+  const [cancelTarget, setCancelTarget] = useState<string>();
   useLayoutEffect(() => {
     open.current = true;
     return () => { open.current = false; };
@@ -74,6 +75,7 @@ function MoveReview(props: Props & {selected?: Route; chooseAgain(): void}) {
     pending.current = true;
     setBusy(true);
     setProblem("");
+    setCancelTarget(undefined);
     setConfirmed(false);
     try {
       const next = replacement && move ? await reviewSchedule(routes, move, replacement, argv)
@@ -90,6 +92,9 @@ function MoveReview(props: Props & {selected?: Route; chooseAgain(): void}) {
     } catch (error) {
       setMove(undefined);
       setProblem(error instanceof Error ? error.message : "Check both machines to resume.");
+      if (props.selected && open.current) {
+        setCancelTarget(await cancellableOffer(routes, props.selected).catch(() => undefined));
+      }
     } finally {
       setProgress(undefined);
       setFiles([]);
@@ -100,6 +105,22 @@ function MoveReview(props: Props & {selected?: Route; chooseAgain(): void}) {
     }
   };
   useEffect(() => { void run(); }, []);
+  const keepHere = async () => {
+    if (!props.selected || !cancelTarget || pending.current) return;
+    pending.current = true;
+    setBusy(true);
+    try {
+      await cancelOffer(routes, props.selected, cancelTarget);
+      routes();
+      props.chooseAgain();
+    } catch {
+      setCancelTarget(undefined);
+      setProblem("Check the original computer to see if the move stopped.");
+    } finally {
+      pending.current = false;
+      setBusy(false);
+    }
+  };
   const openCurrent = async (ref: AssistantRef) => {
     if (pending.current || !move) return;
     pending.current = true;
@@ -151,6 +172,7 @@ function MoveReview(props: Props & {selected?: Route; chooseAgain(): void}) {
           locked ? "The original is read-only. Reconnect both machines to verify the owner." :
           "Your agent stays here until the destination verifies the copy. Only one machine can run it at a time."}</p>
         {!returned && !finished && <p>Provider on {move.destinationName} · <strong>{to.provider || "Unavailable"}</strong></p>}
+        {actions.includes("offer") && <p>Check that this provider is signed in on {move.destinationName}. Your login stays on this computer.</p>}
         {summary && <details className="agent-move-summary">
           <summary>{summary.messages} messages · {summary.memories} memory records</summary>
           <ul>
@@ -228,8 +250,12 @@ function MoveReview(props: Props & {selected?: Route; chooseAgain(): void}) {
         </>}
       </>}
       {problem && <p role="alert">{problem} An interrupted move stays at its last saved step. Check both machines to continue.</p>}
+      {problem && cancelTarget && <>
+        <p>The original is still writable. You can stop this move here. A partial copy may remain on the other machine, but it can’t run.</p>
+        <button type="button" disabled={busy} onClick={() => void keepHere()}>Stop move and keep agent here</button>
+      </>}
       {busy ? <p role="status">{progress ? progressLabel[progress] : "Checking the move"}…</p>
         : !finished && <button type="button" className="agent-move-check" onClick={() => void run()}>Check both machines</button>}
-      {problem && props.selected && <button type="button" disabled={busy} onClick={props.chooseAgain}>Review locations</button>}
+      {problem && props.selected && <button type="button" disabled={busy} onClick={props.manage}>Manage machines</button>}
     </section>;
 }

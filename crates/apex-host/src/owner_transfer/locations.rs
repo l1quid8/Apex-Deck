@@ -30,6 +30,7 @@ struct PendingMove {
     route: Route,
     name: String,
     target_id: String,
+    can_cancel: bool,
 }
 
 #[derive(Serialize, JsonSchema)]
@@ -42,14 +43,17 @@ impl Request {
     fn route(&self) -> Result<&Route> {
         match self {
             Self::Locations | Self::Inspect => Err(MISMATCH.into()),
-            Self::InspectRoute { route } => Ok(route),
+            Self::InspectRoute { route } | Self::CancelOffer { route, .. } => Ok(route),
             _ => Ok(&self.approval()?.route),
         }
     }
 
     pub(super) fn approval(&self) -> Result<&Approval> {
         match self {
-            Self::Locations | Self::Inspect | Self::InspectRoute { .. } => Err(MISMATCH.into()),
+            Self::Locations
+            | Self::Inspect
+            | Self::InspectRoute { .. }
+            | Self::CancelOffer { .. } => Err(MISMATCH.into()),
             Self::ReadPiece { approval, .. }
             | Self::AcceptPiece { approval, .. }
             | Self::ClearPieces { approval }
@@ -106,7 +110,10 @@ impl Host {
         }
         let Some(Mode::Paired(pairing, limit)) = self.owner_transfer.get() else {
             if !self.owner_transfer_admitted(client.as_deref())
-                || matches!(request, Request::Locations | Request::InspectRoute { .. })
+                || matches!(
+                    request,
+                    Request::Locations | Request::InspectRoute { .. } | Request::CancelOffer { .. }
+                )
             {
                 return Err(MISMATCH.into());
             }
@@ -155,6 +162,7 @@ impl Host {
                     route: route.clone(),
                     name: a.name.clone(),
                     target_id: entry.plan.target_id(),
+                    can_cancel: entry.phase == Phase::Offered,
                 });
             }
         } else {

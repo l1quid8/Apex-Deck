@@ -230,7 +230,7 @@
 .assistant-transfer input{accent-color:var(--accent)}
 .assistant-transfer .agent-move-provider{display:grid;gap:6px}
 .assistant-transfer select{width:100%;padding:8px 10px;border:1px solid var(--line);border-radius:7px;background:var(--panel-2);color:var(--text)}
-.assistant-transfer .agent-move-primary{margin-left:auto;background:var(--accent);color:var(--on-accent,#101519);font-weight:600}
+.assistant-transfer .agent-move-primary{margin-left:auto;background:var(--accent);color:var(--accent-ink);font-weight:600}
 .assistant-transfer .agent-move-check{justify-self:center;border:0;background:none;color:var(--muted)}
 .assistant-transfer .agent-move-summary{border:1px solid var(--line);border-radius:8px;padding:10px 12px;background:var(--panel-2)}
 .assistant-transfer .agent-move-summary summary{cursor:pointer}

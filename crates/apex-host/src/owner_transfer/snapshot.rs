@@ -30,6 +30,8 @@ pub(super) struct Copy {
     // Older, fixed routes sign a different snapshot. Never change its digest.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     charges: Option<Vec<Charge>>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    workers: WorkerSpend,
     conversation_from: u64,
     counters: Counters,
     messages: Vec<PersonalMessage>,
@@ -45,6 +47,44 @@ struct Charge {
     at: u64,
     micros: Option<u64>,
     source: CostSource,
+}
+
+// The task ledger stays on its machine. Remember the committed amount
+// for each previous owner without exporting task identities or prompts.
+const WORKERS: &str = "ownerTransferWorkerSpend";
+type WorkerSpend = BTreeMap<String, WorkerDay>;
+
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct WorkerDay {
+    day: u64,
+    micros: u64,
+}
+
+fn owner(a: &PersonalAssistant) -> Result<String> {
+    super::digest(&(&a.host_id, &a.id))
+}
+
+fn saved_workers(a: &PersonalAssistant) -> Result<WorkerSpend> {
+    a.extra
+        .get(WORKERS)
+        .map(WorkerSpend::deserialize)
+        .transpose()
+        .map(Option::unwrap_or_default)
+        .map_err(|_| super::INVALID.into())
+}
+
+pub(crate) fn carried_worker_cost(a: &PersonalAssistant, day: u64) -> u64 {
+    if !a.extra.contains_key(WORKERS) {
+        return 0;
+    }
+    let (Ok(here), Ok(entries)) = (owner(a), saved_workers(a)) else {
+        return u64::MAX;
+    };
+    entries
+        .iter()
+        .filter(|(id, cost)| **id != here && cost.day == day)
+        .fold(0u64, |total, (_, cost)| total.saturating_add(cost.micros))
 }
 
 impl Charge {
@@ -218,7 +258,42 @@ fn transcript(text: &str) -> String {
 }
 
 impl Copy {
-    pub(super) fn read(a: &PersonalAssistant, paired: bool) -> Result<Self> {
+    pub(super) fn capture(host: &Host, a: &PersonalAssistant, paired: bool) -> Result<Self> {
+        let mut copy = Self::read(a, paired)?;
+        // A stopped owner must reproduce its signed digest even after midnight.
+        if paired && a.archived_at.is_none() {
+            let id = owner(a)?;
+            let day = a.local_day_start(now());
+            let reference = crate::personal_workspace::AssistantRef {
+                host_id: a.host_id.clone(),
+                assistant_id: a.id.clone(),
+            };
+            let micros = host
+                .assistant_tasks
+                .standing_spent_or_reserved(&reference, day);
+            copy.workers.remove(&id);
+            if micros > 0 {
+                copy.workers.insert(id, WorkerDay { day, micros });
+            }
+        }
+        Ok(copy)
+    }
+
+    pub(super) fn save_workers(&self, a: &mut PersonalAssistant) -> Result<()> {
+        if self.charges.is_some() {
+            if self.workers.is_empty() {
+                a.extra.remove(WORKERS);
+            } else {
+                a.extra.insert(
+                    WORKERS.into(),
+                    serde_json::to_value(&self.workers).map_err(|_| super::INVALID)?,
+                );
+            }
+        }
+        Ok(())
+    }
+
+    fn read(a: &PersonalAssistant, paired: bool) -> Result<Self> {
         let policy = a.policy.clone().unwrap_or_default();
         let events = a
             .events
@@ -349,6 +424,11 @@ impl Copy {
             context_budget_chars: a.context_budget_chars,
             budget: a.budget.clone(),
             charges: paired.then(|| a.costs.iter().map(Charge::from_cost).collect()),
+            workers: if paired {
+                saved_workers(a)?
+            } else {
+                WorkerSpend::new()
+            },
             conversation_from: a.conversation_from,
             counters: a.counters.clone(),
             messages,
@@ -361,13 +441,17 @@ impl Copy {
     }
 
     pub(super) fn verify(&self) -> Result<()> {
+        if self.charges.is_none() && !self.workers.is_empty() {
+            return Err(super::INVALID.into());
+        }
         if let Some(charges) = &self.charges {
-            if charges.len() > crate::personal::MAX_COSTS
-                || charges
-                    .iter()
-                    .filter_map(|c| c.micros)
-                    .try_fold(0u64, u64::checked_add)
-                    .is_none()
+            // Avatar reservations may legitimately extend beyond MAX_COSTS.
+            // The framed document and transfer limits still apply.
+            if charges
+                .iter()
+                .filter_map(|c| c.micros)
+                .try_fold(0u64, u64::checked_add)
+                .is_none()
             {
                 return Err("Could not verify prior spending.".into());
             }
@@ -506,6 +590,7 @@ impl Copy {
         if let Some(charges) = &self.charges {
             a.costs = charges.iter().map(Charge::portable).collect();
         }
+        self.save_workers(&mut a)?;
         let checked = Self::read(&a, plan.paired)?;
         if checked != *self {
             return Err("The copy differs from the original.".into());
@@ -549,8 +634,16 @@ impl Copy {
                 "A counter or a memory change is missing. Both copies remain read-only.".into(),
             );
         }
+        if old
+            .workers
+            .iter()
+            .any(|(id, value)| self.workers.get(id) != Some(value))
+        {
+            return Err("The returned worker spending history is incomplete.".into());
+        }
         let mut merged = a.clone();
         self.apply(&mut merged);
+        self.save_workers(&mut merged)?;
         if let (Some(before), Some(after)) = (&old.charges, &self.charges) {
             // Preserve local detail, append only new spending. The normal cost
             // ledger may have rotated through MAX_COSTS while away.
@@ -561,9 +654,10 @@ impl Copy {
             if overlap < before.len() && after.len() < crate::personal::MAX_COSTS {
                 return Err("The returned spending history is incomplete.".into());
             }
-            for charge in &after[overlap..] {
-                merged.add_cost(charge.portable());
-            }
+            merged.costs.drain(..before.len() - overlap);
+            merged
+                .costs
+                .extend(after[overlap..].iter().map(Charge::portable));
         }
         if old
             .receipts

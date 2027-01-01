@@ -1476,6 +1476,7 @@ async fn paired_desktop_roundtrip_then_empty_vps_preserves_agent_and_daily_spend
         .transfer_command(Request::Locations, None, None)
         .unwrap();
     assert_eq!(resume["pending"][0]["route"], json!(pair.route));
+    assert_eq!(resume["pending"][0]["canCancel"], true);
     let mut different = pair.route.clone();
     different.destination_host_id = "another".into();
     assert!(pair
@@ -1484,12 +1485,16 @@ async fn paired_desktop_roundtrip_then_empty_vps_preserves_agent_and_daily_spend
         .is_err());
     pair.stage();
     pair.freeze();
+    let frozen = pair
+        .local()
+        .transfer_command(Request::Locations, None, None)
+        .unwrap();
+    assert_eq!(frozen["pending"][0]["route"], resume["pending"][0]["route"]);
     assert_eq!(
-        pair.local()
-            .transfer_command(Request::Locations, None, None)
-            .unwrap()["pending"],
-        resume["pending"]
+        frozen["pending"][0]["targetId"],
+        resume["pending"][0]["targetId"]
     );
+    assert_eq!(frozen["pending"][0]["canCancel"], false);
     let id = pair.activate().target_id.unwrap();
     let remote = pair.remote();
     let moved = remote.personal_get(&id).unwrap();
@@ -1637,4 +1642,208 @@ async fn a_paired_request_cannot_claim_another_client_or_export_the_hosts_own_ag
     pair.release();
     pair.restore();
     assert!(pair.local().personal_get(ID).unwrap().archived_at.is_none());
+}
+
+fn settle_worker(host: &Host, id: &str, micros: u64) {
+    use crate::assistant_tasks::*;
+    let a = host.personal_get(id).unwrap();
+    let project = crate::personal_workspace::ProjectRef {
+        host_id: a.host_id.clone(),
+        workspace_id: "sandbox".into(),
+        cwd: host.data_dir().to_string_lossy().into_owned(),
+    };
+    let owner = TaskOwner {
+        host_id: a.host_id.clone(),
+        workspace_id: project.workspace_id.clone(),
+        cwd: project.cwd.clone(),
+        conversation_id: "test".into(),
+    };
+    let input = HandoffPreparation {
+        request_id: format!("job-{id}"),
+        batch_id: "batch".into(),
+        revision: 1,
+        owner: owner.clone(),
+        original_request: "private worker request".into(),
+        brief: "private brief".into(),
+        mode: TaskMode::ReadOnly,
+        review_criteria: vec![],
+        context: None,
+        destination: TaskDestination {
+            thread_id: Some("job".into()),
+            workers: vec!["reader".into()],
+            new_thread: false,
+            new_thread_title: None,
+        },
+        lineage: Some(AssistantLineage {
+            assistant: crate::personal_workspace::AssistantRef {
+                host_id: a.host_id.clone(),
+                assistant_id: id.into(),
+            },
+            project,
+            source_event_id: "pe-1".into(),
+            delegation_id: "delegation".into(),
+        }),
+    };
+    let authority = StandingHandoffAuthority {
+        budget_day: a.local_day_start(personal::now()),
+        remaining_budget_micros: Some(200),
+        worker_hash: "test".into(),
+        policy_hash: "test".into(),
+        unknown_cost_accepted: false,
+        always_ask: vec![],
+    };
+    let ledger = &host.assistant_tasks;
+    let task = ledger
+        .prepare_handoff_authorized(input, Some(authority))
+        .unwrap();
+    let (_, run) = ledger
+        .begin_attempt(&task.id, task.revision, &owner)
+        .unwrap();
+    ledger
+        .finish_attempt(
+            &task.id,
+            &run,
+            TaskOutcome {
+                status: TaskStatus::Cancelled,
+                result: None,
+                result_data: task.result_data,
+                usage: Some(TaskUsage {
+                    input_tokens: None,
+                    output_tokens: None,
+                    cost_micros: Some(micros),
+                    unknown_cost_turns: 0,
+                }),
+            },
+        )
+        .unwrap();
+}
+
+#[tokio::test]
+async fn worker_spending_follows_the_budget_day_and_is_counted_once_per_visit() {
+    let mut pair = Pair::new();
+    pair.paired = true;
+    record_spend(&pair.local(), ID, 20);
+    settle_worker(&pair.local(), ID, 40);
+    let today = personal::now();
+    let spent = |host: &Host, id: &str, at| {
+        host.effective_personal_spent_today(&host.personal_get(id).unwrap(), at)
+    };
+    assert_eq!(spent(&pair.local(), ID, today), 60);
+    for before in [60, 130] {
+        let offered = pair.offer();
+        assert!(!offered
+            .proof
+            .unwrap()
+            .body
+            .contains("private worker request"));
+        pair.stage();
+        pair.freeze();
+        assert_eq!(spent(&pair.local(), ID, today), before);
+        let target = pair.activate().target_id.unwrap();
+        assert_eq!(spent(&pair.remote(), &target, today), before);
+        settle_worker(&pair.remote(), &target, 70);
+        assert_eq!(spent(&pair.remote(), &target, today), before + 70);
+        pair.release();
+        pair.restore();
+        assert_eq!(spent(&pair.local(), ID, today), before + 70);
+        assert_eq!(spent(&pair.local(), ID, today + 2 * 86_400_000), 0);
+    }
+}
+
+#[tokio::test]
+async fn avatar_reservations_beyond_the_rolling_charge_limit_survive_a_return() {
+    let mut pair = Pair::new();
+    pair.paired = true;
+    record_spend(&pair.local(), ID, 1);
+    pair.local()
+        .change_assistant(ID, |a| {
+            a.costs.resize(personal::MAX_COSTS, a.costs[0].clone());
+            Ok(())
+        })
+        .unwrap();
+    pair.offer();
+    pair.stage();
+    pair.freeze();
+    let target = pair.activate().target_id.unwrap();
+    pair.remote()
+        .change_assistant(&target, |a| {
+            let mut cost = a.costs[0].clone();
+            cost.purpose = "avatar".into();
+            cost.micros = Some(10);
+            a.costs.push(cost);
+            Ok(())
+        })
+        .unwrap();
+    pair.release();
+    pair.restore();
+    let restored = pair.local().personal_get(ID).unwrap();
+    assert_eq!(restored.costs.len(), personal::MAX_COSTS + 1);
+    assert_eq!(
+        restored.spent_today(personal::now()),
+        personal::MAX_COSTS as u64 + 10
+    );
+    assert_eq!(restored.costs[0].endpoint, "PRIVATE_ENDPOINT");
+}
+
+#[tokio::test]
+async fn only_the_current_local_offer_can_be_cancelled_without_the_other_machine() {
+    let mut pair = Pair::new();
+    pair.paired = true;
+    let first = pair.offer().target_id.unwrap();
+    pair.stage();
+    let cancel = |id: &str| Request::CancelOffer {
+        route: pair.route.clone(),
+        target_id: id.to_string(),
+    };
+    assert!(pair
+        .remote()
+        .transfer_command(
+            cancel(&first),
+            Some("server".into()),
+            Some("paired-client".into())
+        )
+        .is_err());
+    assert!(pair
+        .local()
+        .transfer_command(cancel("wrong"), None, None)
+        .is_err());
+    let staged = pair.inspect(Role::Destination).proof.unwrap();
+    let approval = pair.inspect(Role::Source).approval;
+    pair.local()
+        .transfer_command(cancel(&first), None, None)
+        .unwrap();
+    assert!(pair
+        .local()
+        .transfer_command(
+            Request::Freeze {
+                approval,
+                staged,
+                confirm_read_only: true
+            },
+            None,
+            None
+        )
+        .is_err());
+    let mut another = pair.route.clone();
+    another.destination_host_id = "other".into();
+    assert!(pair
+        .local()
+        .transfer_command(Request::InspectRoute { route: another }, None, None)
+        .is_ok());
+    // Reconnecting can retire the abandoned stage. No new write is possible
+    // with its receipts and the old cancellation cannot affect a new visit.
+    pair.release();
+    let second = pair.offer().target_id.unwrap();
+    assert!(pair
+        .local()
+        .transfer_command(cancel(&first), None, None)
+        .is_err());
+    pair.stage();
+    pair.freeze();
+    assert!(pair
+        .local()
+        .transfer_command(cancel(&second), None, None)
+        .is_err());
+    assert_eq!(pair.inspect(Role::Source).approval.phase, Phase::Frozen);
+    pair.activate();
 }
