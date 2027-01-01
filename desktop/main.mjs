@@ -549,7 +549,7 @@ handle('voice:start', ({win}) => {
 });
 handle('voice:warm', () => localVoice.warm().catch(() => false));
 handle('voice:stop', ({win}) => localVoice.stop(win.webContents.id));
-app.on('will-quit', () => void localVoice.shutdown());
+app.on('will-quit', () => void localVoice.shutdown({ permanent: true }));
 // Save each "[voice end]" / "[voice event]" line from Deck windows so dropped calls can be traced.
 const voiceLog = () => path.join(app.getPath('userData'), 'voice-calls.log');
 app.on('web-contents-created', (_event, contents) => {
@@ -999,7 +999,7 @@ async function finishQuit() {
   projects?.shutdown();
   gate.confirm();
   // app.exit() skips will-quit; stop the voice helper on this path too.
-  await localVoice.shutdown();
+  await localVoice.shutdown({ permanent: true });
   // Sign-ins in the docked browser last: app.exit doesn't wait for Chromium to save them.
   await flushProfile();
   // The daemon Deck started ends with it; a daemon it found, or the LaunchAgent, goes on.

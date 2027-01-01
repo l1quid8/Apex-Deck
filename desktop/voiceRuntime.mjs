@@ -18,6 +18,7 @@ const targets = new Map([
 ]);
 export const UNSUPPORTED =
   "Local voice requires Apple Silicon macOS or Windows x64";
+const CANCELED = "Local voice start canceled";
 /** The runtime this build can install, or null when the platform is not one. */
 export function voiceTarget(platform = process.platform, arch = process.arch) {
   return targets.get(`${platform}:${arch}`) ?? null;
@@ -262,6 +263,10 @@ export class VoiceRuntimeManager {
     this.abort = null;
     this.idle = null;
     this.starting = null;
+    // Aborted and replaced by every shutdown, which cancels the starts before it.
+    this.lifetime = new AbortController();
+    this.stopping = null;
+    this.closed = false;
   }
   get windows() {
     return this.platform === "win32";
@@ -432,34 +437,29 @@ export class VoiceRuntimeManager {
   }
   async start(owner) {
     if (!this.target) throw Error(UNSUPPORTED);
+    if (this.closed) throw Error(CANCELED);
     if (this.owner !== null && this.owner !== owner)
       throw Error("A voice call is already open in another window");
     this.owner = owner;
     clearTimeout(this.idle);
-    if (this.starting) return this.starting;
     if (this.connection) return this.connection;
-    this.starting = this.launch();
+    const { signal } = this.lifetime;
     try {
-      return await this.starting;
+      return await this.sharedLaunch();
     } catch (e) {
-      this.owner = null;
+      // After a shutdown the hold may already belong to a newer attempt.
+      if (!signal.aborted && this.owner === owner) this.owner = null;
       throw e;
-    } finally {
-      this.starting = null;
     }
   }
   // Load the models before a call (mic hover) so tapping the mic starts fast.
   async warm() {
+    const { signal } = this.lifetime;
     const status = await this.status();
     if (!status.supported || !status.installed) return false;
-    if (!this.connection && !this.starting) {
-      this.starting = this.launch();
-      try {
-        await this.starting;
-      } finally {
-        this.starting = null;
-      }
-    } else if (this.starting) await this.starting;
+    if (signal.aborted || this.closed) return false;
+    if (!this.connection) await this.sharedLaunch();
+    if (signal.aborted) return false;
     if (this.owner === null) this.armIdle();
     return true;
   }
@@ -468,7 +468,24 @@ export class VoiceRuntimeManager {
     this.idle = setTimeout(() => this.shutdown(), this.idleMs);
     this.idle.unref?.();
   }
-  async launch() {
+  /** The one launch that calls and preloading wait on; shutdown rejects it at once. */
+  sharedLaunch() {
+    if (this.starting) return this.starting;
+    const { signal } = this.lifetime;
+    let cancel;
+    const canceled = new Promise((_, reject) => {
+      cancel = () => reject(Error(CANCELED));
+      signal.addEventListener("abort", cancel, { once: true });
+    });
+    const starting = Promise.race([this.launch(signal), canceled]).finally(() => {
+      signal.removeEventListener("abort", cancel);
+      if (this.starting === starting) this.starting = null;
+    });
+    this.starting = starting;
+    return starting;
+  }
+  async launch(signal = this.lifetime.signal) {
+    while (this.stopping) await this.stopping;
     const target = this.target;
     if (!target) throw Error(UNSUPPORTED);
     if (!(await this.status()).installed)
@@ -479,6 +496,7 @@ export class VoiceRuntimeManager {
     // The entry module is our signed app resource; the private runtime is writable data.
     const bootstrap =
       'import runpy,sys;sys.path.insert(0,sys.argv.pop(1));runpy.run_module("voice_sidecar.server",run_name="__main__")';
+    if (signal.aborted || this.closed) throw Error(CANCELED);
     const child = this.spawn(
       interpreterPath(root, this.platform),
       [
@@ -534,6 +552,8 @@ export class VoiceRuntimeManager {
           try {
             const m = JSON.parse(line);
             if (
+              !settled &&
+              this.child === child &&
               m.type === "ready" &&
               m.protocolVersion === 1 &&
               Number.isInteger(m.port) &&
@@ -569,9 +589,11 @@ export class VoiceRuntimeManager {
       child.once("exit", (code, signal) => {
         clearTimeout(timer);
         this.log(JSON.stringify({ type: "helperExit", code, signal }));
-        this.child = null;
-        this.connection = null;
-        this.owner = null;
+        if (this.child === child) {
+          this.child = null;
+          this.connection = null;
+          this.owner = null;
+        }
         reject(Error("Local voice helper stopped"));
       });
     });
@@ -581,13 +603,26 @@ export class VoiceRuntimeManager {
     this.owner = null;
     this.armIdle();
   }
-  async shutdown() {
+  /** `permanent` is for quitting: no voice start is accepted afterwards. */
+  async shutdown({ permanent = false } = {}) {
+    if (permanent) this.closed = true;
     clearTimeout(this.idle);
     this.abort?.abort();
+    this.lifetime.abort();
+    this.lifetime = new AbortController();
+    this.starting = null;
     const child = this.child;
     this.connection = null;
     this.child = null;
     this.owner = null;
-    await killTree(child, { platform: this.platform, spawn: this.spawn });
+    // Includes any earlier shutdown that is still waiting for its helper.
+    const stopping = Promise.allSettled([
+      this.stopping,
+      killTree(child, { platform: this.platform, spawn: this.spawn }),
+    ]).then(() => {
+      if (this.stopping === stopping) this.stopping = null;
+    });
+    this.stopping = stopping;
+    await stopping;
   }
 }
