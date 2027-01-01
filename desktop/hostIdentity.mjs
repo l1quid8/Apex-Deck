@@ -1,4 +1,5 @@
 import { validHost } from './hosts.mjs';
+import { agentMoveRoute } from './hostLinks.mjs';
 import { normalizeRelayUrl } from '../shared/relayUrl.mjs';
 
 const pairedAlfredCommands = new Map([
@@ -57,7 +58,7 @@ export async function verifiedLink({ open, handlers, accept, remote }) {
   const endpoint = remote?.transport === 'paired' && typeof remote.hostEndpointId === 'string' && remote.hostEndpointId.trim() ? remote.hostEndpointId : null;
   const pairedId = endpoint && remote.daemonHostId;
   let pairedCapabilities = new Set(), fullAccess = false, chatAccess = false;
-  let localHost, localMoves = false;
+  let localHost, localMoves = false, localReturnReceipts = false;
   let hello = null; let ready = false; let link; let ended = false;
   link = await open({
     onClose: reason => { ended = true; handlers.onClose(reason); },
@@ -74,6 +75,7 @@ export async function verifiedLink({ open, handlers, accept, remote }) {
         if (!remote) {
           localHost = frame.ok.host_id;
           localMoves = frame.ok.capabilities?.includes('alfred_agent_location_v1') === true;
+          localReturnReceipts = frame.ok.capabilities?.includes('alfred_return_receipt_v1') === true;
         }
         if (pairedId && pairedId === frame.ok.host_id && Array.isArray(frame.ok.capabilities)) {
           pairedCapabilities = new Set(frame.ok.capabilities);
@@ -97,7 +99,7 @@ export async function verifiedLink({ open, handlers, accept, remote }) {
     },
     localMovePolicy() {
       if (ended || !ready || !localHost) throw new Error('Reconnect this computer to review the move.');
-      return { hostId: localHost, locations: localMoves };
+      return { hostId: localHost, locations: localMoves, returnReceipts: localReturnReceipts };
     },
     acceptsMove(route, current, side = "destination") {
       return !ended && ready && fullAccess && !!pairedId && current?.transport === 'paired' && current.tier === 'full'
@@ -122,12 +124,13 @@ export async function verifiedLink({ open, handlers, accept, remote }) {
         if (frame.cmd === 'personal_transfer' && !pairedCapabilities.has('alfred_return_preview_v1')) return false;
         const request = frame.args.request;
         if (frame.cmd === 'personal_transfer' && request?.step !== (locations ? 'locations' : 'inspect')) {
-          const route = locations && ['inspectRoute', 'cancelOffer'].includes(request?.step) ? request.route : request?.approval?.route;
+          const route = locations ? agentMoveRoute(request) : request?.approval?.route;
           const source = locations && ['destination', 'paired'].includes(route?.controller)
             && route.sourceHostId === pairedId && route.sourceEndpointId === endpoint;
           const destination = route?.controller !== 'destination'
             && route?.destinationHostId === pairedId && route.destinationEndpointId === endpoint;
           if (source === destination || (request?.step === 'cancelOffer' && !source)) return false;
+          if (request?.step === 'returnReceipt' && (!source || !pairedCapabilities.has('alfred_return_receipt_v1'))) return false;
         }
       }
       link.send(JSON.stringify({ id: frame.id, cmd: frame.cmd, args: frame.args }));

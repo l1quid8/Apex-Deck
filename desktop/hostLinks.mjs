@@ -1,3 +1,9 @@
+// These requests identify a route directly, before or outside a move approval.
+export function agentMoveRoute(request) {
+  return ['inspectRoute', 'cancelOffer', 'returnReceipt'].includes(request?.step)
+    ? request.route : request?.approval?.route;
+}
+
 /** Byte pipes are independent for every window and saved host. */
 export function createHostLinks({ open, emit }) {
   const windows = new Map();
@@ -32,14 +38,21 @@ export function createHostLinks({ open, emit }) {
       const changed = () => { throw new Error('The paired computer changed. Reconnect and review the move.'); };
       if (!local?.live || (gen != null && local.gen !== gen) || !local.link) return changed();
       const policy = local.link.localMovePolicy();
+      const receipt = request?.step === 'returnReceipt';
       if (!policy.locations) {
-        if (gen == null || (request?.route ?? request?.approval?.route)?.controller != null) return changed();
+        if (receipt || gen == null || (request?.route ?? request?.approval?.route)?.controller != null) return changed();
         return () => {};
       }
       if (request?.step === 'locations') return () => {};
       const cancel = request?.step === 'cancelOffer';
-      const route = (cancel || request?.step === 'inspectRoute') ? request.route : request?.approval?.route;
+      const route = agentMoveRoute(request);
       if (!route || route.clientEndpointId !== clientId() || route.sourceHostId === route.destinationHostId) return changed();
+      // Only local submissions have a generation here. The source alone signs
+      // a return receipt, and a paired source checks its own capability on send.
+      if (receipt) {
+        const localSource = route.controller == null;
+        if (localSource !== (gen != null) || (localSource && !policy.returnReceipts)) return changed();
+      }
       const check = () => {
         if (local !== slot(windowId, localId) || !local.live || clientId() !== route.clientEndpointId) changed();
         const peer = side => {
