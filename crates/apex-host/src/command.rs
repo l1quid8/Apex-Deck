@@ -272,6 +272,8 @@ pub enum Command {
         #[serde(default)]
         expected_host_id: Option<String>,
         request: crate::owner_transfer::Request,
+        #[serde(skip)]
+        endpoint: Option<String>,
     },
     PersonalArchive {
         assistant_id: String,
@@ -1691,7 +1693,7 @@ impl Command {
         let mut command = Self::from_json(intent)?;
         if let Self::PersonalMachineService { endpoint, .. } | Self::PersonalMachineCopy { endpoint, .. }
             | Self::PersonalProjectBridge { endpoint, .. } | Self::PersonalProjectRequest { endpoint, .. }
-            | Self::DeckViewerPhone { endpoint, .. } = &mut command {
+            | Self::PersonalTransfer { endpoint, .. } | Self::DeckViewerPhone { endpoint, .. } = &mut command {
             *endpoint = Some(peer.to_owned());
         }
         Ok(command)
@@ -2700,11 +2702,9 @@ impl Host {
                 &params_hash,
                 approve,
             )?),
-            PersonalTransfer { request, expected_host_id } => {
-                if let Some(expected) = expected_host_id {
-                    if self.local_host_id()? != expected { return Err("The paired machine changed. Reopen setup.".into()); }
-                }
-                reply(self.personal_transfer(request)?)
+            PersonalTransfer { request, expected_host_id, endpoint } => {
+                let host = Arc::clone(self);
+                blocking(move || host.transfer_command(request, expected_host_id, endpoint)).await
             }
             PersonalArchive {
                 assistant_id,

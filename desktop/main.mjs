@@ -440,7 +440,11 @@ ipcMain.on('daemon:send', async (event, hostId, gen, line, gitClick) => {
   if (needsAttestation(frame.cmd, hostId !== LOCAL)) {
     try {
       if (hostId !== LOCAL) throw new Error('Protected assistant submissions currently require the installed UI on the same Mac as the project host.');
+      const verifyMove = frame.cmd === 'personal_transfer'
+        ? links.bindAgentMove(event.sender.id, LOCAL, gen, frame.args?.request, () => hosts.hosts, () => desktopEndpoint(remoteKey()))
+        : undefined;
       const { folder, hmr: hmrProfile, ordinary } = await localSubmission(frame);
+      verifyMove?.();
       if (hmrProfile) {
         if (event.sender.isDestroyed() || !fromUi(event)) return;
         line = JSON.stringify(frame);
@@ -458,6 +462,7 @@ ipcMain.on('daemon:send', async (event, hostId, gen, line, gitClick) => {
           if (event.sender.isDestroyed() || !fromUi(event)) return;
         }
         const outgoing = ordinary ? frame : await attestFrame(frame, { dataDir: folder });
+        verifyMove?.();
         if (event.sender.isDestroyed() || !fromUi(event)) return;
         line = JSON.stringify(outgoing);
       }

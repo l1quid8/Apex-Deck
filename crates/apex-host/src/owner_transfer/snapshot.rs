@@ -2,8 +2,9 @@ use super::{Plan, Result, Summary};
 use crate::{
     alfred::policy::{self, Attention, Brief, Policy, Preference},
     personal::{
-        now, Budget, Counters, DecisionStatus, EventSource, EventState, Fact, OpPhase,
-        PersonalAssistant, PersonalEvent, PersonalMessage, QuietHours, ScheduleStatus,
+        now, Budget, CostEntry, CostSource, Counters, DecisionStatus, EventSource, EventState,
+        Fact, OpPhase, PersonalAssistant, PersonalEvent, PersonalMessage, QuietHours,
+        ScheduleStatus,
     },
     Host,
 };
@@ -26,6 +27,9 @@ pub(super) struct Copy {
     last_brief_day: u64,
     context_budget_chars: u64,
     budget: Budget,
+    // Older, fixed routes sign a different snapshot. Never change its digest.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    charges: Option<Vec<Charge>>,
     conversation_from: u64,
     counters: Counters,
     messages: Vec<PersonalMessage>,
@@ -33,6 +37,38 @@ pub(super) struct Copy {
     facts: Vec<Fact>,
     history: BTreeMap<String, History>,
     receipts: super::Receipts,
+}
+
+#[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct Charge {
+    at: u64,
+    micros: Option<u64>,
+    source: CostSource,
+}
+
+impl Charge {
+    fn from_cost(entry: &CostEntry) -> Self {
+        Self {
+            at: entry.at,
+            micros: entry.micros,
+            source: entry.source.clone(),
+        }
+    }
+
+    fn portable(&self) -> CostEntry {
+        CostEntry {
+            at: self.at,
+            purpose: "prior use".into(),
+            kind: "text".into(),
+            source: self.source.clone(),
+            micros: self.micros,
+            input_tokens: None,
+            output_tokens: None,
+            bytes_out: 0,
+            endpoint: "Previous machine".into(),
+        }
+    }
 }
 
 #[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -65,6 +101,12 @@ struct Effect {
 pub(super) fn check_drain(host: &Host, a: &PersonalAssistant) -> Result<()> {
     if a.archived_at.is_some() {
         return Err("Restore the archived assistant before starting a move.".into());
+    }
+    if crate::one_alfred::handoff::quiet(a) || crate::one_alfred::handoff::has_history(a) {
+        return Err(
+            "This agent is part of a shared Alfred session. Resolve sharing before moving it."
+                .into(),
+        );
     }
     if a.privacy.local_only || !a.privacy.allowed_endpoints.is_empty() {
         return Err(
@@ -176,7 +218,7 @@ fn transcript(text: &str) -> String {
 }
 
 impl Copy {
-    pub(super) fn read(a: &PersonalAssistant) -> Result<Self> {
+    pub(super) fn read(a: &PersonalAssistant, paired: bool) -> Result<Self> {
         let policy = a.policy.clone().unwrap_or_default();
         let events = a
             .events
@@ -306,6 +348,7 @@ impl Copy {
             last_brief_day: policy.last_brief_day,
             context_budget_chars: a.context_budget_chars,
             budget: a.budget.clone(),
+            charges: paired.then(|| a.costs.iter().map(Charge::from_cost).collect()),
             conversation_from: a.conversation_from,
             counters: a.counters.clone(),
             messages,
@@ -318,6 +361,17 @@ impl Copy {
     }
 
     pub(super) fn verify(&self) -> Result<()> {
+        if let Some(charges) = &self.charges {
+            if charges.len() > crate::personal::MAX_COSTS
+                || charges
+                    .iter()
+                    .filter_map(|c| c.micros)
+                    .try_fold(0u64, u64::checked_add)
+                    .is_none()
+            {
+                return Err("Could not verify prior spending.".into());
+            }
+        }
         let messages = ids(
             self.messages.iter().map(|m| m.id.as_str()),
             "pm-",
@@ -430,6 +484,9 @@ impl Copy {
         mut profile: ParticipantConfig,
     ) -> Result<PersonalAssistant> {
         self.verify()?;
+        if self.charges.is_some() != plan.paired {
+            return Err(super::INVALID.into());
+        }
         profile.access = apex_core::Access::Read;
         profile.persona.clear();
         apex_adapters::assistant_profile_ok(&profile)?;
@@ -446,16 +503,22 @@ impl Copy {
             "previousMachineHistory".into(),
             serde_json::to_value(&self.history).map_err(|_| "Could not save the prior history.")?,
         );
-        let checked = Self::read(&a)?;
+        if let Some(charges) = &self.charges {
+            a.costs = charges.iter().map(Charge::portable).collect();
+        }
+        let checked = Self::read(&a, plan.paired)?;
         if checked != *self {
             return Err("The copy differs from the original.".into());
         }
         Ok(a)
     }
 
-    pub(super) fn restore(&self, a: &mut PersonalAssistant) -> Result<()> {
+    pub(super) fn restore(&self, a: &mut PersonalAssistant, paired: bool) -> Result<()> {
         self.verify()?;
-        let old = Self::read(a)?;
+        if self.charges.is_some() != paired {
+            return Err(super::INVALID.into());
+        }
+        let old = Self::read(a, paired)?;
         if old
             .history
             .iter()
@@ -488,6 +551,20 @@ impl Copy {
         }
         let mut merged = a.clone();
         self.apply(&mut merged);
+        if let (Some(before), Some(after)) = (&old.charges, &self.charges) {
+            // Preserve local detail, append only new spending. The normal cost
+            // ledger may have rotated through MAX_COSTS while away.
+            let overlap = (0..=before.len().min(after.len()))
+                .rev()
+                .find(|&n| before[before.len() - n..] == after[..n])
+                .unwrap_or(0);
+            if overlap < before.len() && after.len() < crate::personal::MAX_COSTS {
+                return Err("The returned spending history is incomplete.".into());
+            }
+            for charge in &after[overlap..] {
+                merged.add_cost(charge.portable());
+            }
+        }
         if old
             .receipts
             .files

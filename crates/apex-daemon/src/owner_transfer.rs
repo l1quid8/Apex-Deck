@@ -1,5 +1,5 @@
 use apex_host::{
-    owner_transfer::{Identity, Role, Route},
+    owner_transfer::{Identity, Pairing, Role, Route},
     Host,
 };
 use base64::{engine::general_purpose::STANDARD, Engine};
@@ -83,7 +83,12 @@ fn route_config(
     serde_json::from_slice(&bytes).map(Some).map_err(|_| ())
 }
 
-pub(crate) fn configure(host: &Host, data: &Path, host_id: &str) {
+pub(crate) fn configure(
+    host: &Host,
+    data: &Path,
+    host_id: &str,
+    devices: Arc<crate::devices::Devices>,
+) {
     let configured = route_config(
         environment_allowed(),
         managed_route(),
@@ -91,7 +96,7 @@ pub(crate) fn configure(host: &Host, data: &Path, host_id: &str) {
     );
     if configured
         .and_then(|route| match route {
-            None => Ok(()),
+            None => enable_pairs(host, data, devices),
             Some(route) => enable(host, data, host_id, route),
         })
         .is_err()
@@ -100,6 +105,21 @@ pub(crate) fn configure(host: &Host, data: &Path, host_id: &str) {
             "Alfred moves disabled. Check the single administrator setting and both paired identities."
         );
     }
+}
+
+pub(crate) fn enable_pairs(
+    host: &Host,
+    data: &Path,
+    devices: Arc<crate::devices::Devices>,
+) -> Result<(), ()> {
+    host.enable_agent_locations(
+        Arc::new(DesktopPairs {
+            data: data.into(),
+            devices,
+        }),
+        crate::protocol::DEVICE_MAX_FRAME - 64 * 1024,
+    )
+    .map_err(|_| ())
 }
 
 fn enable(host: &Host, data: &Path, host_id: &str, route: Route) -> Result<(), ()> {
@@ -124,13 +144,24 @@ fn enable(host: &Host, data: &Path, host_id: &str, route: Route) -> Result<(), (
     } else {
         return Err(());
     };
+    let identity = verified_peer(local, &route, id, peer)?;
+    host.enable_owner_transfer(
+        role,
+        route,
+        Arc::new(identity),
+        crate::protocol::DEVICE_MAX_FRAME - 64 * 1024,
+    )
+    .map_err(|_| ())
+}
+
+fn verified_peer(local: SecretKey, route: &Route, id: &str, peer: &str) -> Result<Peer, ()> {
     let endpoint = peer.parse::<PublicKey>().map_err(|_| ())?;
     let client = route
         .client_endpoint_id
         .parse::<PublicKey>()
         .map_err(|_| ())?;
-    if local.public().to_string() != *id
-        || endpoint.to_string() != *peer
+    if local.public().to_string() != id
+        || endpoint.to_string() != peer
         || client.to_string() != route.client_endpoint_id
         || endpoint == local.public()
         || client == local.public()
@@ -138,17 +169,81 @@ fn enable(host: &Host, data: &Path, host_id: &str, route: Route) -> Result<(), (
     {
         return Err(());
     }
-    let identity = Arc::new(Peer {
+    Ok(Peer {
         local,
         peer: endpoint,
-    });
-    host.enable_owner_transfer(
-        role,
-        route,
-        identity,
-        crate::protocol::DEVICE_MAX_FRAME - 64 * 1024,
-    )
-    .map_err(|_| ())
+    })
+}
+
+struct DesktopPairs {
+    data: std::path::PathBuf,
+    devices: Arc<crate::devices::Devices>,
+}
+
+struct PairedIdentity {
+    signer: Peer,
+    grant: Option<(Arc<crate::devices::Devices>, String, u64)>,
+}
+
+const MOVE: &[u8] = b"apex-deck/paired-agent-move/v2\0";
+
+impl Identity for PairedIdentity {
+    fn sign(&self, bytes: &[u8]) -> String {
+        self.signer.sign(&[MOVE, bytes].concat())
+    }
+    fn verify_peer(&self, bytes: &[u8], signature: &str) -> bool {
+        self.signer.verify_peer(&[MOVE, bytes].concat(), signature)
+    }
+    fn attempt(&self) -> Result<String, String> {
+        self.signer.attempt()
+    }
+    fn commit(&self, save: &mut dyn FnMut() -> Result<(), String>) -> Result<(), String> {
+        match &self.grant {
+            Some((devices, id, revision)) => devices.commit_move(id, *revision, save),
+            None => save(),
+        }
+    }
+}
+
+const CHANGED: &str = "The paired computer changed. Reconnect and review the move again.";
+
+impl Pairing for DesktopPairs {
+    fn endpoint(&self, client: Option<&str>) -> Result<String, String> {
+        if let Some(id) = client {
+            if self.devices.get(id).is_none() || !self.data.join(crate::remote::KEY_FILE).is_file()
+            {
+                return Err(CHANGED.into());
+            }
+        }
+        // Local setup can create its signing identity without opening a listener.
+        Ok(crate::remote::key(&self.data)?.public().to_string())
+    }
+
+    fn identity(&self, route: &Route, role: Role) -> Result<Arc<dyn Identity>, String> {
+        if !self.data.join(crate::remote::KEY_FILE).is_file() {
+            return Err(CHANGED.into());
+        }
+        let local = crate::remote::key(&self.data)?;
+        let (id, peer, grant) = match role {
+            Role::Source => (
+                &route.source_endpoint_id,
+                &route.destination_endpoint_id,
+                None,
+            ),
+            Role::Destination => {
+                let client = &route.client_endpoint_id;
+                let revision = self.devices.revision(client);
+                self.devices.get(client).ok_or(CHANGED)?;
+                (
+                    &route.destination_endpoint_id,
+                    &route.source_endpoint_id,
+                    Some((self.devices.clone(), client.clone(), revision)),
+                )
+            }
+        };
+        let signer = verified_peer(local, route, id, peer).map_err(|_| CHANGED)?;
+        Ok(Arc::new(PairedIdentity { signer, grant }))
+    }
 }
 
 #[cfg(test)]

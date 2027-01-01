@@ -45,11 +45,11 @@ function preferencePatch(record:PersonalAssistantRecord|null,draft:PreferenceDra
  if(draft.contextChars!==base.contextChars){const count=Number(draft.contextChars);if(!Number.isSafeInteger(count)||count<=0)throw new Error('Context budget must be a positive whole number of characters.');patch.contextBudgetChars=count;}
  return patch;
 }
-type EditorProps = { backend:Backend; profiles:ParticipantConfig[]; disabledProviders?:string[]; lane?:PersonalLane; hostId:string; projects:Workspace[]; onCreate?:(input:AssistantCreation)=>Promise<AssistantRef|void>; onSaved?:(created?:AssistantRef)=>void; onCommitted?:()=>void;onArchived?:()=>void; onOpenMemory?:()=>void;onOpenPlace?:(place:Place)=>void;onOpenThread?:(threadId:string)=>void;onPopOut?:()=>void;onOpenBrowser?:()=>void; machinePicker?:ReactNode; machineName?:string;voiceSettings?:VoiceSettings;onVoiceSettings?:(settings:VoiceSettings)=>void };
+type EditorProps = { backend:Backend; profiles:ParticipantConfig[]; disabledProviders?:string[]; lane?:PersonalLane; hostId:string; projects:Workspace[]; onCreate?:(input:AssistantCreation)=>Promise<AssistantRef|void>; onSaved?:(created?:AssistantRef)=>void; onCommitted?:()=>void;onArchived?:()=>void; onOpenMemory?:()=>void;onOpenPlace?:(place:Place)=>void;onOpenThread?:(threadId:string)=>void;onPopOut?:()=>void;onOpenBrowser?:()=>void; onMove?:()=>void; machinePicker?:ReactNode; machineName?:string;voiceSettings?:VoiceSettings;onVoiceSettings?:(settings:VoiceSettings)=>void };
 /** Settings for an assistant that exists; the setup form for a new one. */
 export function AssistantEditor(props:EditorProps) {
  const {lane,backend,machineName,onOpenPlace,onOpenMemory,onOpenThread,onArchived}=props;
- if(lane?.assistant && lane.home)return <AlfredSettings key={lane.assistant.id} lane={lane} backend={backend} machineName={machineName??lane.hostName} open={place=>place==='memory'&&!onOpenPlace?onOpenMemory?.():onOpenPlace?.(place)} openThread={id=>onOpenThread?.(id)} onRemoved={onArchived}/>;
+ if(lane?.assistant && lane.home)return <AlfredSettings onMove={props.onMove} key={lane.assistant.id} lane={lane} backend={backend} machineName={machineName??lane.hostName} open={place=>place==='memory'&&!onOpenPlace?onOpenMemory?.():onOpenPlace?.(place)} openThread={id=>onOpenThread?.(id)} onRemoved={onArchived}/>;
  return <AssistantCreator {...props}/>;
 }
 /** The captured revision is retained after conflicts. */

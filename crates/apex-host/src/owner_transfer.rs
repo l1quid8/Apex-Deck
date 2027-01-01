@@ -1,3 +1,6 @@
+mod locations;
+pub(crate) use locations::Mode;
+pub use locations::{Locations, Pairing};
 mod files;
 mod pieces;
 mod schedules;
@@ -48,6 +51,9 @@ pub trait Identity: Send + Sync {
     fn sign(&self, bytes: &[u8]) -> String;
     fn verify_peer(&self, bytes: &[u8], signature: &str) -> bool;
     fn attempt(&self) -> Result<String>;
+    fn commit(&self, save: &mut dyn FnMut() -> Result<()>) -> Result<()> {
+        save()
+    }
 }
 
 pub(crate) struct Authority {
@@ -55,6 +61,7 @@ pub(crate) struct Authority {
     route: Route,
     identity: Arc<dyn Identity>,
     max_packet: usize,
+    inbox: String,
 }
 
 #[derive(Clone, Serialize, Deserialize, JsonSchema)]
@@ -103,6 +110,10 @@ pub struct Approval {
 #[schemars(rename = "AlfredTransferRequest")]
 pub enum Request {
     Inspect,
+    Locations,
+    InspectRoute {
+        route: Route,
+    },
     ReadPiece {
         approval: Approval,
         index: usize,
@@ -189,6 +200,7 @@ pub struct Summary {
 
 #[derive(Serialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
+#[cfg_attr(test, derive(Deserialize))]
 #[schemars(rename = "AlfredTransferReport")]
 pub struct Report {
     pub role: Role,
@@ -212,9 +224,15 @@ pub struct Report {
     pub accepted_return: Option<String>,
 }
 
+fn fixed(paired: &bool) -> bool {
+    !*paired
+}
+
 #[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct Plan {
+    #[serde(default, skip_serializing_if = "fixed")]
+    paired: bool,
     route: Route,
     attempt: String,
     source_revision: u64,
@@ -346,27 +364,6 @@ fn find<'a>(doc: &'a PersonalDocument, host: &str, id: &str) -> Result<&'a Perso
         })
 }
 
-fn provider<'a>(doc: &'a PersonalDocument, route: &Route) -> Result<(&'a ParticipantConfig, u64)> {
-    let a = find(doc, &route.destination_host_id, &route.profile_assistant_id)?;
-    if a.archived_at.is_some() || a.privacy.local_only || !a.privacy.allowed_endpoints.is_empty() {
-        return Err("Choose a local provider profile that allows this move.".into());
-    }
-    let profile = a
-        .profile
-        .as_ref()
-        .ok_or("Set up the provider on the destination before the move.")?;
-    apex_adapters::assistant_profile_ok(profile)?;
-    Ok((profile, a.revision))
-}
-
-fn check_provider<'a>(doc: &'a PersonalDocument, plan: &Plan) -> Result<&'a ParticipantConfig> {
-    let (profile, revision) = provider(doc, &plan.route)?;
-    if revision != plan.provider_revision || digest(profile)? != plan.provider_digest {
-        return Err("The destination provider changed. Return the copy and preview again.".into());
-    }
-    Ok(profile)
-}
-
 #[derive(Deserialize)]
 struct Transition {
     plan: Plan,
@@ -450,6 +447,20 @@ impl Host {
         identity: Arc<dyn Identity>,
         max_packet: usize,
     ) -> Result<()> {
+        let authority = self.transfer_authority(role, route, identity, max_packet, false)?;
+        self.owner_transfer
+            .set(Mode::Fixed(authority))
+            .map_err(|_| MISMATCH.into())
+    }
+
+    fn transfer_authority(
+        &self,
+        role: Role,
+        route: Route,
+        identity: Arc<dyn Identity>,
+        max_packet: usize,
+        paired: bool,
+    ) -> Result<Authority> {
         let id = self.local_host_id()?;
         if [
             &route.source_host_id,
@@ -469,29 +480,39 @@ impl Host {
         {
             return Err(MISMATCH.into());
         }
-        self.owner_transfer
-            .set(Authority {
-                role,
-                route,
-                identity,
-                max_packet,
-            })
-            .map_err(|_| MISMATCH.into())
+        let inbox = if paired {
+            format!("alfredTransferPiecesV2-{}", digest(&route)?)
+        } else {
+            pieces::INBOX.into()
+        };
+        Ok(Authority {
+            role,
+            route,
+            identity,
+            max_packet,
+            inbox,
+        })
     }
 
     pub fn owner_transfer_admitted(&self, device: Option<&str>) -> bool {
-        self.owner_transfer
-            .get()
-            .is_some_and(|authority| match authority.role {
-                Role::Source => device.is_none(),
-                Role::Destination => device == Some(&authority.route.client_endpoint_id),
-            })
+        let Some(Mode::Fixed(authority)) = self.owner_transfer.get() else {
+            return false;
+        };
+        match authority.role {
+            Role::Source => device.is_none(),
+            Role::Destination => device == Some(&authority.route.client_endpoint_id),
+        }
     }
 
     pub(crate) fn personal_transfer(&self, request: Request) -> Result<Report> {
-        let authority = self.owner_transfer.get().ok_or(
-            "This machine has not enabled Alfred moves. Keep using your current assistant.",
-        )?;
+        let Some(Mode::Fixed(authority)) = self.owner_transfer.get() else {
+            return Err("This machine has not enabled this move.".into());
+        };
+        self.transfer_with(authority, request)
+    }
+
+    fn transfer_with(&self, authority: &Authority, request: Request) -> Result<Report> {
+        let paired = self.supports_agent_locations();
         let route = &authority.route;
         let _admin = match &request {
             Request::Freeze { .. } | Request::Release { .. } | Request::PrepareReturn { .. } => {
@@ -516,9 +537,18 @@ impl Host {
         {
             return Err(MISMATCH.into());
         }
-        let mut doc = self.store().personal()?.ok_or(CHANGED)?;
+        let mut doc = match self.store().personal()? {
+            Some(doc) => doc,
+            None if paired && !source => PersonalDocument {
+                version: 1,
+                ..Default::default()
+            },
+            None => return Err(CHANGED.into()),
+        };
         let mut records = read::<Checkpoint>(&doc)?;
-        let initial = records.iter().rposition(|j| j.plan.route == *route);
+        let initial = records
+            .iter()
+            .rposition(|j| j.plan.route == *route && j.plan.paired == paired);
         let state = initial.map(|index| &records[index]);
         let requested = match &request {
             Request::ReadPiece { index, .. } => Some(*index),
@@ -533,22 +563,10 @@ impl Host {
                 ..Default::default()
             },
         )?;
-        let approval = match &request {
-            Request::Inspect => return Ok(status),
-            Request::ReadPiece { approval, .. }
-            | Request::AcceptPiece { approval, .. }
-            | Request::ClearPieces { approval }
-            | Request::ReviewSchedule { approval, .. }
-            | Request::Offer { approval, .. }
-            | Request::Stage { approval, .. }
-            | Request::Discard { approval }
-            | Request::Freeze { approval, .. }
-            | Request::Activate { approval, .. }
-            | Request::PrepareReturn { approval, .. }
-            | Request::CheckReturn { approval, .. }
-            | Request::Release { approval, .. }
-            | Request::Restore { approval, .. } => approval,
-        };
+        if matches!(request, Request::Inspect | Request::InspectRoute { .. }) {
+            return Ok(status);
+        }
+        let approval = request.approval()?;
         if *approval != status.approval {
             return Err(CHANGED.into());
         }
@@ -580,7 +598,9 @@ impl Host {
                         serde_json::to_value(&records).map_err(|_| INVALID)?,
                     );
                     pieces::document_size(&doc)?;
-                    self.store().save_personal(&doc)?;
+                    authority
+                        .identity
+                        .commit(&mut || self.store().save_personal(&doc))?;
                 }
                 output.preview = true;
                 output.index = *index;
@@ -624,12 +644,16 @@ impl Host {
                 };
                 authority.receive(&mut doc, &proof, index, expected)?;
                 pieces::document_size(&doc)?;
-                self.store().save_personal(&doc)?;
+                authority
+                    .identity
+                    .commit(&mut || self.store().save_personal(&doc))?;
                 return self.report(&doc, authority, state, pieces::Page::default());
             }
             Request::ClearPieces { .. } if !source => {
-                doc.extra.remove(pieces::INBOX);
-                self.store().save_personal(&doc)?;
+                doc.extra.remove(&authority.inbox);
+                authority
+                    .identity
+                    .commit(&mut || self.store().save_personal(&doc))?;
                 return self.report(&doc, authority, state, pieces::Page::default());
             }
             Request::ReviewSchedule {
@@ -662,9 +686,12 @@ impl Host {
                     return Err(reason);
                 }
                 let mut plan = authority.check(&doc, ready, Phase::Ready)?.plan;
+                if plan.paired != paired {
+                    return Err(MISMATCH.into());
+                }
                 let a = find(&doc, &local, &route.source_assistant_id)?;
                 snapshot::check_drain(self, a)?;
-                let copy = snapshot::Copy::read(a)?;
+                let copy = snapshot::Copy::read(a, paired)?;
                 let files = files::capture(self, a, &files, &status.assets)?;
                 plan.assets = files.iter().map(|f| f.asset.clone()).collect();
                 plan.source_paused = a.paused;
@@ -691,7 +718,16 @@ impl Host {
                 let claim = authority.check(&doc, offer, Phase::Offered)?;
                 let plan = claim.plan;
                 let copy = claim.copy.ok_or(INVALID)?;
-                if plan.digest != claim.digest
+                // The attempt becomes part of the destination agent ID.
+                // Only accept the canonical ID format the daemon generates.
+                if plan.paired != paired
+                    || (paired
+                        && (plan.attempt.len() != 32
+                            || !plan
+                                .attempt
+                                .bytes()
+                                .all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c))))
+                    || plan.digest != claim.digest
                     || plan.summary != copy.summary()
                     || claim.revision != plan.source_revision
                     || doc.assistants.iter().any(|a| a.id == plan.target_id())
@@ -707,7 +743,7 @@ impl Host {
                 {
                     return Err(INVALID.into());
                 }
-                let mut candidate = copy.candidate(&plan, check_provider(&doc, &plan)?.clone())?;
+                let mut candidate = copy.candidate(&plan, self.check_provider(&doc, &plan)?)?;
                 files::install(
                     self,
                     &mut candidate,
@@ -715,7 +751,7 @@ impl Host {
                     &claim.files,
                     files::Install::Validate,
                 )?;
-                doc.extra.remove(pieces::INBOX);
+                doc.extra.remove(&authority.inbox);
                 append = true;
                 Checkpoint {
                     phase: Phase::Staged,
@@ -747,7 +783,7 @@ impl Host {
                 if files::capture(self, a, &entry.plan.assets, &status.assets)? != entry.files
                     || a.paused != entry.plan.source_paused
                     || a.revision != entry.plan.source_revision
-                    || digest(&snapshot::Copy::read(a)?)? != entry.plan.digest
+                    || digest(&snapshot::Copy::read(a, paired)?)? != entry.plan.digest
                 {
                     return Err("The original changed after preview. Discard the staged copy and try again.".into());
                 }
@@ -777,7 +813,7 @@ impl Host {
                     return Err(reason);
                 }
                 let copy = entry.staged.as_ref().ok_or(INVALID)?;
-                let mut candidate = copy.candidate(plan, check_provider(&doc, plan)?.clone())?;
+                let mut candidate = copy.candidate(plan, self.check_provider(&doc, plan)?)?;
                 install(
                     self,
                     &mut candidate,
@@ -806,7 +842,7 @@ impl Host {
                     let id = entry.plan.target_id();
                     let a = find(&doc, &local, &id)?;
                     snapshot::check_drain(self, a)?;
-                    let copy = snapshot::Copy::read(a)?;
+                    let copy = snapshot::Copy::read(a, paired)?;
                     entry.files = files::capture(self, a, &files, &status.assets)?;
                     entry.digest = digest(&copy)?;
                     (entry.revision, entry.paused) = lock(&mut doc, &id)?;
@@ -846,12 +882,12 @@ impl Host {
                 if a.archived_at.is_none()
                     || !a.paused
                     || a.revision != entry.revision
-                    || digest(&snapshot::Copy::read(a)?)? != entry.plan.digest
+                    || digest(&snapshot::Copy::read(a, paired)?)? != entry.plan.digest
                 {
                     return Err(INVALID.into());
                 }
                 match claim.copy {
-                    Some(copy) if claim.revision > 1 => copy.restore(a)?,
+                    Some(copy) if claim.revision > 1 => copy.restore(a, paired)?,
                     None if claim.revision == 0 && claim.digest == entry.plan.digest => {}
                     _ => return Err(INVALID.into()),
                 }
@@ -865,7 +901,7 @@ impl Host {
                 a.paused = entry.paused || claim.paused;
                 a.revision = next(a.revision)?;
                 changed = Some((a.id.clone(), a.revision));
-                doc.extra.remove(pieces::INBOX);
+                doc.extra.remove(&authority.inbox);
                 entry.phase = Phase::Restored;
                 entry.revision = a.revision;
                 entry
@@ -922,7 +958,9 @@ impl Host {
             status.proof = report.proof;
             return Ok(status);
         }
-        self.store().save_personal(&doc)?;
+        authority
+            .identity
+            .commit(&mut || self.store().save_personal(&doc))?;
         if let Some((id, revision)) = changed {
             self.emit_personal_changed(&id, revision);
             self.personal_wake.notify_one();
@@ -940,7 +978,7 @@ impl Host {
         let route = &authority.route;
         let phase = entry.map_or(Phase::Ready, |e| e.phase);
         let source = authority.role == Role::Source;
-        let (received_batch, received) = pieces::progress(doc);
+        let (received_batch, received) = pieces::progress(doc, &authority.inbox);
         let mut report = Report {
             assets: vec![],
             selected_files: match entry {
@@ -981,13 +1019,16 @@ impl Host {
             accepted_return: None,
         };
         let mut send = None;
+        if source && self.supports_agent_locations() {
+            self.check_route_available(doc, route)?;
+        }
         if !source && matches!(phase, Phase::Ready | Phase::Released | Phase::Staged) {
-            match provider(doc, route) {
+            match self.move_provider(doc, route) {
                 Ok((profile, revision)) => {
                     report.provider = Some(profile.display_name.clone());
-                    let provider_digest = digest(profile)?;
+                    let provider_digest = digest(&profile)?;
                     if phase == Phase::Staged {
-                        if let Err(why) = check_provider(doc, &entry.ok_or(INVALID)?.plan) {
+                        if let Err(why) = self.check_provider(doc, &entry.ok_or(INVALID)?.plan) {
                             report.blocker = Some(why);
                         }
                     } else {
@@ -998,6 +1039,7 @@ impl Host {
                         report.ready = Some(authority.sign(
                             Claim {
                                 plan: Plan {
+                                    paired: self.supports_agent_locations(),
                                     route: route.clone(),
                                     attempt: String::new(),
                                     source_revision: 0,
@@ -1059,8 +1101,11 @@ impl Host {
             if !source && phase == Phase::Active {
                 report.provider = a.profile.as_ref().map(|p| p.display_name.clone());
             }
-            if report.blocker.is_none() {
-                match snapshot::Copy::read(a) {
+            // A released copy must stay readable even if the provider for
+            // a future import was removed. Never sign a partial return.
+            if locked || report.blocker.is_none() {
+                match snapshot::Copy::read(a, self.supports_agent_locations()) {
+                    Err(why) if locked => return Err(why),
                     Err(why) => report.blocker = Some(why),
                     Ok(copy) => {
                         report.summary = Some(copy.summary());

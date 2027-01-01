@@ -262,3 +262,115 @@ test('schedule replacement requires an active verified pair, a destination grant
   await reviewSchedule(f.live,move,schedule,argv);
   assert.deepEqual(sent,[{step:'reviewSchedule',approval:move.destination.approval,folder:'/synthetic',argv,schedule,confirmReplacement:true}]);
 });
+
+function locationFixture() {
+  const f = fixture();
+  const inspected = [];
+  for (const [id, backend] of Object.entries(f.backends)) {
+    const base = backend.call;
+    backend.supports = cap => ['alfred_agent_location_v1', 'alfred_return_preview_v1'].includes(cap)
+      || (id === 'server' && cap === 'alfred_paired_setup_v1');
+    backend.call = async (cmd, args) => {
+      if (args.request.step === 'locations') {
+        return id === 'local' ? {hostId:'desktop', endpointId:'desktop-key', pending:[], providers:[]}
+          : {hostId:'vps', endpointId:'vps-key', clientEndpointId:'paired-desktop', providers:[{id:'asst-2',name:'Provider'}], pending:[]};
+      }
+      if (args.request.step === 'inspectRoute') {
+        inspected.push(id);
+        assert.deepEqual(args.request.route, route);
+        return base(cmd, {...args,request:{step:'inspect'}});
+      }
+      return base(cmd,args);
+    };
+  }
+  return {...f,inspected};
+}
+
+test('location selection binds a full paired computer and moves and returns under separate reviews', async () => {
+  const {moveLocations, performMove} = await import('../src/alfred/transfer.ts');
+  const f = locationFixture();
+  assert.equal((await moveLocations(f.live)).hostId, 'desktop');
+  assert.equal((await moveLocations(f.live,f.hosts[0])).providers[0].id,'asst-2');
+  const move = await inspectMove(f.live,route);
+  assert.equal(move.sourceName, 'This computer');
+  assert.deepEqual(f.calls, []);
+  const progress = [];
+  const away = await performMove(f.live,move,'offer',[],step=>progress.push(step));
+  assert.deepEqual(progress,['offer','stage','freeze','activate']);
+  assert.deepEqual(availableSteps(away),['release']);
+  const home = await performMove(f.live,away,'release',[],step=>progress.push(step));
+  assert.equal(home.source.approval.phase,'restored');
+  assert.deepEqual(progress.slice(-2),['release','restore']);
+  assert.equal(f.inspected.length,14);
+});
+
+test('location review stops at a dropped activation and only a fresh decision resumes it',async()=>{
+  const {performMove} = await import('../src/alfred/transfer.ts');
+  const f = locationFixture();
+  await assert.rejects(performMove(f.live, await inspectMove(f.live,route),'offer',[],step=>{
+    if(step==='activate') f.hosts[0].tier = 'chat';
+  }),/full access/);
+  assert.deepEqual(f.state,{source:'frozen',destination:'staged'});
+  f.hosts[0].tier='full';
+  const pending = await inspectMove(f.live,route);
+  assert.deepEqual(availableSteps(pending),['activate','release']);
+  assert.equal(f.calls.length,3);
+  await performMove(f.live,pending,'activate',[],()=>{});
+  assert.equal(f.state.destination,'active');
+});
+
+test('location checks refuse a replaced endpoint, wrong route, offline or ambiguous target', async () => {
+  const {destinationProblem, moveLocations} = await import('../src/alfred/transfer.ts');
+  const f=locationFixture();
+  const entry=f.hosts[0];
+  assert.match(destinationProblem(f.live(),{...entry,transport:undefined}),/pair/i);
+  assert.match(destinationProblem(f.live(),{...entry,tier:'chat'}),/full/i);
+  f.hosts.push({...entry,id:'second'});
+  assert.match(destinationProblem(f.live(),entry),/duplicate/i);
+  f.hosts.pop();
+  const base = f.backends.server.call;
+  f.backends.server.call = async (...args)=>{
+    const pending=base(...args);
+    f.hosts[0]={...entry,hostEndpointId:'new-key'};
+    return pending;
+  };
+  await assert.rejects(moveLocations(f.live,entry),/changed/);
+  assert.equal(f.calls.length,0);
+  f.hosts[0]=entry;
+  f.backends.server.call = base;
+  f.backends.local.call = async ()=>({role:'source',approval:{route:{...route,sourceAssistantId:'other'}}});
+  await assert.rejects(inspectMove(f.live,route),/changed/);
+  assert.equal(f.calls.length,0);
+  f.backends.server.host.connection.get = ()=>({status:{kind:'offline'}});
+  assert.equal(destinationProblem(f.live(),entry),'Offline');
+});
+
+test('closing a location review after staging leaves the original writable until reviewed again', async () => {
+  const {performMove} = await import('../src/alfred/transfer.ts');
+  const f = locationFixture();
+  let closed = false;
+  const live = () => {
+    if (closed) throw new Error('Move closed');
+    return f.live();
+  };
+  await assert.rejects(performMove(live, await inspectMove(live, route), 'offer', [], step => {
+    if (step === 'freeze') closed = true;
+  }), /closed/);
+  assert.deepEqual(f.state, {source:'offered',destination:'staged'});
+  assert.deepEqual(availableSteps(await inspectMove(f.live, route)), ['freeze','release']);
+  assert.deepEqual(f.calls, [['source','offer'],['destination','stage']]);
+});
+
+test('a different move attempt during an automatic sequence stops before staging', async () => {
+  const {performMove} = await import('../src/alfred/transfer.ts');
+  const f = locationFixture();
+  const initial = await inspectMove(f.live, route);
+  const call = f.backends.local.call;
+  f.backends.local.call = async (cmd, args) => {
+    const report = await call(cmd, args);
+    if (args.request.step === 'inspectRoute') report.approval.attempt = 'another';
+    return report;
+  };
+  await assert.rejects(performMove(f.live, initial, 'offer', [], () => {}), /Another move/);
+  assert.deepEqual(f.calls, [['source','offer']]);
+});

@@ -36,11 +36,10 @@ impl Identity for Link {
             .is_some_and(|packet| packet.as_slice() == bytes)
     }
     fn attempt(&self) -> Result<String> {
-        Ok(self
-            .local
-            .serial
-            .fetch_add(1, Ordering::Relaxed)
-            .to_string())
+        Ok(format!(
+            "{:032x}",
+            self.local.serial.fetch_add(1, Ordering::Relaxed)
+        ))
     }
 }
 
@@ -50,6 +49,7 @@ struct Pair {
     destination: Arc<TestSigner>,
     route: Route,
     max_packet: usize,
+    paired: bool,
 }
 impl Pair {
     fn new() -> Self {
@@ -58,6 +58,7 @@ impl Pair {
             source: Default::default(),
             destination: Default::default(),
             max_packet: 8 * 1024 * 1024,
+            paired: false,
             route: Route {
                 source_host_id: "laptop".into(),
                 destination_host_id: "server".into(),
@@ -86,7 +87,11 @@ impl Pair {
     fn boot(&self, role: Role, enabled: bool) -> Arc<Host> {
         let (name, local, peer) = match role {
             Role::Source => ("laptop", &self.source, &self.destination),
-            Role::Destination => ("server", &self.destination, &self.source),
+            Role::Destination => (
+                self.route.destination_host_id.as_str(),
+                &self.destination,
+                &self.source,
+            ),
         };
         let path = self.home.path().join(name);
         std::fs::create_dir_all(&path).unwrap();
@@ -98,7 +103,17 @@ impl Pair {
             },
             tokio::runtime::Handle::current(),
         );
-        if enabled {
+        if self.paired && enabled {
+            host.enable_agent_locations(
+                Arc::new(TrialPair {
+                    name: name.to_string(),
+                    local: local.clone(),
+                    peer: peer.clone(),
+                }),
+                self.max_packet,
+            )
+            .unwrap();
+        } else if enabled {
             host.enable_owner_transfer(
                 role,
                 self.route.clone(),
@@ -119,7 +134,26 @@ impl Pair {
         self.boot(Role::Destination, true)
     }
     fn run(&self, role: Role, request: Request) -> Report {
-        self.boot(role, true).personal_transfer(request).unwrap()
+        let host = self.boot(role, true);
+        if self.paired {
+            let request = match request {
+                Request::Inspect => Request::InspectRoute {
+                    route: self.route.clone(),
+                },
+                other => other,
+            };
+            let remote = role == Role::Destination;
+            let answer = host
+                .transfer_command(
+                    request,
+                    remote.then(|| self.route.destination_host_id.clone()),
+                    remote.then(|| self.route.client_endpoint_id.clone()),
+                )
+                .unwrap();
+            serde_json::from_value(answer).unwrap()
+        } else {
+            host.personal_transfer(request).unwrap()
+        }
     }
     fn inspect(&self, role: Role) -> Report {
         self.run(role, Request::Inspect)
@@ -1357,19 +1391,250 @@ async fn replacement_needs_local_folder_and_exact_review_then_new_decision_and_f
 
 #[tokio::test]
 async fn an_ignored_setting_offer_never_blocks_a_move() {
-    use crate::alfred::{home::Card, policy::Attention, proposals::{Change, Proposal}};
+    use crate::alfred::{
+        home::Card,
+        policy::Attention,
+        proposals::{Change, Proposal},
+    };
     let pair = Pair::new();
     let host = pair.local();
     let blocker = || pair.inspect(Role::Source).blocker;
     assert_eq!(blocker(), None);
     chat(&host, ID, "offer", "keep me posted");
     host.change_assistant(ID, |a| {
-        let change = Change::Attention { attention: Attention::Posted };
-        a.messages.last_mut().unwrap().card = Some(Card::Proposal { proposal: Proposal { change, words: "keep me posted".into(), accepted: None } });
+        let change = Change::Attention {
+            attention: Attention::Posted,
+        };
+        a.messages.last_mut().unwrap().card = Some(Card::Proposal {
+            proposal: Proposal {
+                change,
+                words: "keep me posted".into(),
+                accepted: None,
+            },
+        });
         Ok(())
     })
     .unwrap();
-    assert!(blocker().unwrap().contains("Finish pending"), "it was only just asked");
+    assert!(
+        blocker().unwrap().contains("Finish pending"),
+        "it was only just asked"
+    );
     chat(&host, ID, "next", "What is running?");
     assert_eq!(blocker(), None);
+}
+
+struct TrialPair {
+    name: String,
+    local: Arc<TestSigner>,
+    peer: Arc<TestSigner>,
+}
+
+impl Pairing for TrialPair {
+    fn endpoint(&self, _: Option<&str>) -> Result<String> {
+        Ok(format!("{}-key", self.name))
+    }
+
+    fn identity(&self, _: &Route, _: Role) -> Result<Arc<dyn Identity>> {
+        Ok(Arc::new(Link {
+            local: self.local.clone(),
+            peer: self.peer.clone(),
+        }))
+    }
+}
+
+fn record_spend(host: &Host, id: &str, micros: u64) {
+    host.change_assistant(id, |a| {
+        a.budget.daily_limit_micros = Some(200);
+        a.add_cost(personal::CostEntry {
+            at: personal::now(),
+            purpose: "reply".into(),
+            kind: "text".into(),
+            source: personal::CostSource::Reported,
+            micros: Some(micros),
+            input_tokens: None,
+            output_tokens: None,
+            bytes_out: 0,
+            endpoint: "PRIVATE_ENDPOINT".into(),
+        });
+        Ok(())
+    })
+    .unwrap();
+}
+
+#[tokio::test]
+async fn paired_desktop_roundtrip_then_empty_vps_preserves_agent_and_daily_spending() {
+    let mut pair = Pair::new();
+    pair.paired = true;
+    let host = pair.local();
+    chat(&host, ID, "before", "first");
+    host.personal_memory_add(ID, "the first fact").unwrap();
+    record_spend(&host, ID, 120);
+    let offered = pair.offer();
+    assert!(!offered.proof.unwrap().body.contains("PRIVATE_ENDPOINT"));
+    let resume = pair
+        .local()
+        .transfer_command(Request::Locations, None, None)
+        .unwrap();
+    assert_eq!(resume["pending"][0]["route"], json!(pair.route));
+    let mut different = pair.route.clone();
+    different.destination_host_id = "another".into();
+    assert!(pair
+        .local()
+        .transfer_command(Request::InspectRoute { route: different }, None, None)
+        .is_err());
+    pair.stage();
+    pair.freeze();
+    assert_eq!(
+        pair.local()
+            .transfer_command(Request::Locations, None, None)
+            .unwrap()["pending"],
+        resume["pending"]
+    );
+    let id = pair.activate().target_id.unwrap();
+    let remote = pair.remote();
+    let moved = remote.personal_get(&id).unwrap();
+    assert_eq!(moved.spent_today(personal::now()), 120);
+    assert_eq!(moved.budget.daily_limit_micros, Some(200));
+    assert_eq!(moved.facts[0].text, "the first fact");
+    let mut nested = pair.route.clone();
+    nested.source_host_id = pair.route.destination_host_id.clone();
+    nested.source_assistant_id = id.clone();
+    nested.destination_host_id = "other".into();
+    assert!(remote
+        .transfer_command(Request::InspectRoute { route: nested }, None, None)
+        .is_err());
+    chat(&remote, &id, "while-away", "second");
+    record_spend(&remote, &id, 80);
+    remote
+        .personal_memory_add(&id, "remember the return")
+        .unwrap();
+    // Removing the provider offered for the original move must prevent a
+    // fresh import without stranding the live agent or its signed return.
+    remote
+        .change_assistant(ID, |a| {
+            a.privacy.local_only = true;
+            Ok(())
+        })
+        .unwrap();
+    let release = pair.release();
+    assert!(release.ready.is_none());
+    assert!(release.proof.unwrap().count > 0);
+    pair.restore();
+    let restored = pair.local().personal_get(ID).unwrap();
+    assert_eq!(restored.spent_today(personal::now()), 200);
+    assert_eq!(restored.costs[0].endpoint, "PRIVATE_ENDPOINT");
+    assert_eq!(restored.facts.last().unwrap().text, "remember the return");
+    assert_eq!(restored.messages.last().unwrap().text, "Reply to second");
+    assert_eq!(
+        pair.local()
+            .transfer_command(Request::Locations, None, None)
+            .unwrap()["pending"],
+        json!([])
+    );
+
+    pair.route.destination_host_id = "vps".into();
+    pair.route.destination_endpoint_id = "vps-key".into();
+    pair.destination = Default::default();
+    let empty = pair.remote();
+    assert!(empty.store().personal().unwrap().is_none());
+    let profile = restored.profile.unwrap();
+    empty
+        .store()
+        .save_session(&json!({"profiles":[profile]}))
+        .unwrap();
+    let choices = empty
+        .transfer_command(
+            Request::Locations,
+            Some("vps".into()),
+            Some("paired-client".into()),
+        )
+        .unwrap();
+    assert!(!choices.to_string().contains("PRIVATE_PERSONA"));
+    assert_eq!(choices["providers"][0]["name"], "Synthetic provider");
+    pair.route.profile_assistant_id = choices["providers"][0]["id"].as_str().unwrap().into();
+    pair.offer();
+    pair.stage();
+    pair.freeze();
+    let target = pair.activate().target_id.unwrap();
+    let migrated = empty.personal_get(&target).unwrap();
+    assert_eq!(migrated.facts, restored.facts);
+    assert_eq!(migrated.messages, restored.messages);
+    assert_eq!(migrated.spent_today(personal::now()), 200);
+    assert_eq!(empty.store().personal().unwrap().unwrap().version, 1);
+    pair.release();
+    pair.restore();
+    // A repeat visit to the very same pair gets a new identity. An offline
+    // message addressed to the previous visit must not reach the next one.
+    pair.offer();
+    pair.stage();
+    pair.freeze();
+    let again = pair.activate().target_id.unwrap();
+    assert_ne!(again, target);
+    assert!(empty.personal_send(&target, "old", "stale").is_err());
+    assert_eq!(
+        empty.personal_get(&again).unwrap().messages,
+        restored.messages
+    );
+    pair.release();
+    pair.restore();
+    assert_eq!(
+        pair.local()
+            .personal_get(ID)
+            .unwrap()
+            .spent_today(personal::now()),
+        200
+    );
+}
+
+#[tokio::test]
+async fn a_paired_request_cannot_claim_another_client_or_export_the_hosts_own_agent() {
+    let mut pair = Pair::new();
+    pair.paired = true;
+    let inspect = || Request::InspectRoute {
+        route: pair.route.clone(),
+    };
+    let client = || Some(pair.route.client_endpoint_id.clone());
+    let dest = || Some(pair.route.destination_host_id.clone());
+    assert!(pair
+        .remote()
+        .transfer_command(inspect(), dest(), client())
+        .is_ok());
+    assert!(pair
+        .remote()
+        .transfer_command(inspect(), None, None)
+        .is_err());
+    assert!(pair
+        .remote()
+        .transfer_command(inspect(), dest(), Some("other".into()))
+        .is_err());
+    assert!(pair
+        .remote()
+        .transfer_command(inspect(), None, client())
+        .is_err());
+    assert!(pair
+        .remote()
+        .transfer_command(inspect(), Some("wrong".into()), client())
+        .is_err());
+    assert!(pair
+        .local()
+        .transfer_command(inspect(), Some("laptop".into()), client())
+        .is_err());
+    assert!(pair
+        .local()
+        .transfer_command(Request::Inspect, None, None)
+        .is_err());
+    pair.offer();
+    pair.stage();
+    pair.freeze();
+    pair.remote()
+        .change_assistant(ID, |a| {
+            a.privacy.local_only = true;
+            Ok(())
+        })
+        .unwrap();
+    let blocked = pair.inspect(Role::Destination);
+    assert!(blocked.blocker.is_some());
+    pair.release();
+    pair.restore();
+    assert!(pair.local().personal_get(ID).unwrap().archived_at.is_none());
 }

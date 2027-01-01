@@ -57,12 +57,15 @@ pub mod close {
 
 /// Load the endpoint's key from `<data>/iroh-key`, making one the first time.
 pub fn key(data: &Path) -> Result<SecretKey, String> {
+    // The first local move and turning on remote access may race to create this identity.
+    static KEY_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _guard = KEY_LOCK.lock().map_err(|_| "Endpoint identity unavailable.")?;
     let path = data.join(KEY_FILE);
     match std::fs::read_to_string(&path) {
         Ok(text) => {
             let text = text.trim();
             let mut bytes = [0u8; 32];
-            if text.len() != 64 {
+            if text.len() != 64 || !text.is_ascii() {
                 return Err(format!("{} must hold 64 hex characters", path.display()));
             }
             for (i, byte) in bytes.iter_mut().enumerate() {

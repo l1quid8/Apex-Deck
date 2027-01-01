@@ -1,19 +1,20 @@
 import type { Backend, HostEntry } from "../backend";
-import type { AlfredScheduleReview, AlfredTransferAsset, AlfredTransferReport as Report, AlfredTransferRequest as Request, AlfredTransferRoute as Route } from "../generated/protocol.ts";
+import type { AlfredTransferLocations as Locations, AlfredScheduleReview, AlfredTransferAsset, AlfredTransferReport as Report, AlfredTransferRequest as Request, AlfredTransferRoute as Route } from "../generated/protocol.ts";
 
+export const LOCATIONS = "alfred_agent_location_v1";
 export const TRANSFER = "alfred_owner_transfer_v1";
 export type Connections = { hosts: HostEntry[]; backend(id: string): Backend };
 export type Move = {
   source: Report; destination: Report;
   sourceName: string; destinationName: string;
-  local: Backend; remote: Backend;
+  local: Backend; remote: Backend; selected?: Route;
 };
-export type Step = Exclude<Request["step"], "inspect" | "readPiece" | "acceptPiece" | "clearPieces" | "reviewSchedule" | "prepareReturn" | "checkReturn">;
+export type Step = Exclude<Request["step"], "inspect" | "locations" | "inspectRoute" | "readPiece" | "acceptPiece" | "clearPieces" | "reviewSchedule" | "prepareReturn" | "checkReturn">;
 
-function owner(backend: Backend): string {
+function owner(backend: Backend, paired = false): string {
   const status = backend.host?.connection.get().status;
-  if (status?.kind !== "connected" || !status.hostId || status.hostId === "local" || !backend.supports?.(TRANSFER)) {
-    throw new Error("Connect both machines and enable Alfred moves on each one. Your current assistant stays on its machine.");
+  if (status?.kind !== "connected" || !status.hostId || status.hostId === "local" || !backend.supports?.(paired ? LOCATIONS : TRANSFER)) {
+    throw new Error("Reconnect both machines and update Deck to move this agent.");
   }
   if (!backend.supports("alfred_return_preview_v1")) {
     throw new Error("Update both machines to verify the return copy before stopping Alfred.");
@@ -35,31 +36,70 @@ function sameRoute(a: Route, b: Route): boolean {
     && a.clientEndpointId === b.clientEndpointId;
 }
 
-function check(connections: Connections, move: Pick<Move, "source" | "local" | "remote">) {
+function check(connections: Connections, move: Pick<Move, "source" | "local" | "remote" | "selected">) {
   const route = move.source.approval.route;
   const entry = destination(connections, route);
   if (!move.remote.supports?.("alfred_paired_setup_v1")) throw new Error("Update the paired destination before moving Alfred.");
   if (connections.backend("local") !== move.local || connections.backend(entry.id) !== move.remote
-      || owner(move.local) !== route.sourceHostId || owner(move.remote) !== route.destinationHostId) {
+      || owner(move.local, !!move.selected) !== route.sourceHostId || owner(move.remote, !!move.selected) !== route.destinationHostId) {
     throw new Error("The connected machine changed. Review the move again.");
   }
 }
 
-export async function inspectMove(live: () => Connections): Promise<Move> {
+export function destinationProblem(connections: Connections, entry: HostEntry): string | undefined {
+  if (entry.transport !== "paired" || entry.tier !== "full" || !entry.daemonHostId || !entry.hostEndpointId)
+    return "Pair with full access";
+  if (connections.hosts.some(h => h.id !== entry.id && (h.daemonHostId === entry.daemonHostId || h.hostEndpointId === entry.hostEndpointId)))
+    return "Check duplicate connections";
+  try {
+    const route = connections.backend(entry.id);
+    const status = route.host?.connection.get().status;
+    if (status?.kind !== "connected") return "Offline";
+    if (status.hostId !== entry.daemonHostId) return "Identity changed";
+    if (![LOCATIONS, "alfred_return_preview_v1", "alfred_paired_setup_v1"].every(cap => route.supports?.(cap))) return "Update Deck";
+  } catch { return "Reconnect"; }
+}
+
+export async function moveLocations(live: () => Connections, entry?: HostEntry): Promise<Locations> {
+  const key = entry?.id ?? "local";
+  const backend = live().backend(key);
+  const hostId = owner(backend, true);
+  const verify = () => {
+    const current = live().hosts.find(host => host.id === key);
+    if (live().backend(key) !== backend || owner(backend, true) !== hostId ||
+      (entry && (!current || current.hostEndpointId !== entry.hostEndpointId || current.daemonHostId !== entry.daemonHostId ||
+        destinationProblem(live(), current)))) throw new Error("The connection changed. Check your machines again.");
+  };
+  verify();
+  const result = await backend.call<Locations>("personal_transfer", {
+    request: { step: "locations" }, ...(entry ? { expectedHostId: hostId } : {}),
+  });
+  verify();
+  if (result.hostId !== hostId || !result.endpointId || (entry
+      ? result.endpointId !== entry.hostEndpointId || !result.clientEndpointId
+      : result.clientEndpointId != null)) throw new Error("The machine identity changed. Check your machines again.");
+  return result;
+}
+
+export async function inspectMove(live: () => Connections, selected?: Route): Promise<Move> {
   const local = live().backend("local");
-  const id = owner(local);
-  const source = await local.call<Report>("personal_transfer", { request: { step: "inspect" } });
+  const id = owner(local, !!selected);
+  const request: Request = selected ? { step: "inspectRoute", route: selected } : { step: "inspect" };
+  if (selected && (id !== selected.sourceHostId || destinationProblem(live(), destination(live(), selected))))
+    throw new Error("Reconnect the original and the paired destination before continuing.");
+  const source = await local.call<Report>("personal_transfer", { request });
+  if (selected && !sameRoute(selected, source.approval.route)) throw new Error("The selected route changed.");
   if (source.role !== "source" || source.approval.route.sourceHostId !== id) throw new Error("Check the original machine's identity.");
   const entry = destination(live(), source.approval.route);
   const remote = live().backend(entry.id);
-  const pair = { source, local, remote };
+  const pair = { source, local, remote, selected };
   check(live(), pair);
-  const other = await call(pair, "destination", { step: "inspect" });
+  const other = await call(pair, "destination", request);
   check(live(), pair);
   if (other.role !== "destination" || !sameRoute(source.approval.route, other.approval.route)) {
     throw new Error("The two machines disagree about which assistant to move. Review both settings.");
   }
-  return { ...pair, destination: other, sourceName: local.host?.name || "This computer", destinationName: entry.name };
+  return { ...pair, destination: other, sourceName: "This computer", destinationName: entry.name };
 }
 
 export function availableSteps(move: Move): Step[] {
@@ -118,7 +158,7 @@ export async function reviewSchedule(live: () => Connections, move: Move, schedu
   }
   await call(move, "destination", { step: "reviewSchedule", approval: target.approval, schedule, folder, argv, confirmReplacement: true });
   check(live(), move);
-  return inspectMove(live);
+  return inspectMove(live, move.selected);
 }
 
 export async function advanceMove(live: () => Connections, move: Move, step: Step, files: AlfredTransferAsset[] = []): Promise<Move> {
@@ -133,8 +173,9 @@ export async function advanceMove(live: () => Connections, move: Move, step: Ste
     await call(move, "destination", { step: "clearPieces", approval: target.approval });
     check(live(), move);
   }
+  let offered: Report | undefined;
   switch (step) {
-    case "offer": await call(move, "source", { step, approval: source.approval, ready: target.ready!, files, confirmCopy: true }); break;
+    case "offer": offered = await call(move, "source", { step, approval: source.approval, ready: target.ready!, files, confirmCopy: true }); break;
     case "stage": await call(move, "destination", { step, approval: target.approval, offer: source.proof! }); break;
     case "discard": await call(move, "source", { step, approval: source.approval }); break;
     case "freeze": await call(move, "source", { step, approval: source.approval, staged: target.proof!, confirmReadOnly: true }); break;
@@ -160,5 +201,27 @@ export async function advanceMove(live: () => Connections, move: Move, step: Ste
     case "restore": await call(move, "source", { step, approval: source.approval, released: target.proof!, confirmRestore: true }); break;
   }
   check(live(), move);
-  return inspectMove(live);
+  const next = await inspectMove(live, move.selected);
+  const attempt = offered?.approval.attempt ?? source.approval.attempt;
+  if (move.selected && (!attempt || next.source.approval.attempt !== attempt ||
+      next.local !== move.local || next.remote !== move.remote)) {
+    throw new Error("Another move changed this agent. Review both machines again.");
+  }
+  return next;
+}
+
+/** One explicit review authorizes this specific sequence. A disconnect or
+ * stale checkpoint ends the sequence. Reopening never resumes writes. */
+export async function performMove(live: () => Connections, move: Move, step: Step,
+  files: AlfredTransferAsset[], progress: (step: Step) => void) {
+  const forward: Step[] = ["offer", "stage", "freeze", "activate"];
+  const plan: Step[] = !move.selected ? [step]
+    : forward.includes(step) ? forward.slice(forward.indexOf(step))
+    : step === "release" && move.destination.approval.phase === "active" ? ["release", "restore"]
+    : [step];
+  for (const action of plan) {
+    progress(action);
+    move = await advanceMove(live, move, action, files);
+  }
+  return move;
 }

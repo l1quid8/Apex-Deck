@@ -25,6 +25,28 @@ export function createHostLinks({ open, emit }) {
       } catch (error) { stop(state); throw error; }
     },
     send(windowId, hostId, gen, line, gitClick) { const s = slot(windowId, hostId); if (s?.live && s.gen === gen) s.link?.send(line, gitClick); },
+    // A protected local move may only name an independently connected full
+    // pairing in this window. Recheck both generations after broker approval.
+    bindAgentMove(windowId, localId, gen, request, currentHosts, clientId) {
+      const local = slot(windowId, localId);
+      const changed = () => { throw new Error('The paired computer changed. Reconnect and review the move.'); };
+      if (!local?.live || local.gen !== gen || !local.link) return changed();
+      const policy = local.link.localMovePolicy();
+      if (!policy.locations || request?.step === 'locations') return () => {};
+      const route = request?.step === 'inspectRoute' ? request.route : request?.approval?.route;
+      if (!route || route.sourceHostId !== policy.hostId || route.clientEndpointId !== clientId()) return changed();
+      const destination = () => {
+        const matches = currentHosts().filter(h => h.daemonHostId === route.destinationHostId || h.hostEndpointId === route.destinationEndpointId);
+        if (matches.length !== 1) return changed();
+        const host = matches[0], peer = slot(windowId, host.id);
+        if (!peer?.live || !peer.link?.acceptsMove(route, host)) return changed();
+        return peer;
+      };
+      const peer = destination();
+      return () => {
+        if (local !== slot(windowId, localId) || !local.live || destination() !== peer || clientId() !== route.clientEndpointId) changed();
+      };
+    },
     sendPairedAlfred(windowId, hostId, gen, frame, current) {
       const s = slot(windowId, hostId);
       if (s?.live && s.gen === gen && current?.id === hostId && s.link?.sendPairedAlfred(frame, current)) return true;

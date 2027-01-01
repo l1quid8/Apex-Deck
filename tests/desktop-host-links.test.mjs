@@ -236,3 +236,49 @@ test('task responses, moves and setup require the live full pairing, verified ho
   assert.equal(trySend(gen, cancel), false);
   assert.deepEqual(sent, [answer, cancel, stop, chat, ...setup, ...workActions]);
 });
+
+test('the installed move checks both live generations, desktop identity and target before and after issuing a receipt',async()=>{
+  const {verifiedLink,checkWelcome}=await import('../desktop/hostIdentity.mjs');
+  const entry={id:'desk',daemonHostId:'computer',hostEndpointId:'pin',transport:'paired',tier:'full'};
+  const route={sourceHostId:'this-machine',destinationHostId:'computer',destinationEndpointId:'pin',clientEndpointId:'controller'};
+  const request={step:'inspectRoute',route};
+  const writes=[];
+  const pool=mod.createHostLinks({
+    open:(id,handlers)=>verifiedLink({
+      remote:id==='local'?null:entry,handlers,accept:welcome=>checkWelcome(undefined,welcome),
+      open:async callbacks=>({send(line){
+        const frame=JSON.parse(line);
+        if(frame.cmd!=='hello') {writes.push(frame);return;}
+        callbacks.onLine(JSON.stringify({id:1,ok:{host_id:id==='local'?'this-machine':'computer',protocol:1,
+          capabilities:['alfred_return_preview_v1','alfred_paired_setup_v1','alfred_agent_location_v1'],access:{tier:'full'}}}));
+      },close(){}}),
+    }),emit(){},
+  });
+  async function connect(id) {
+    const gen=await pool.connect(1,id);
+    pool.send(1,id,gen,JSON.stringify({id:1,cmd:'hello'}));
+    return gen;
+  }
+  const local=await connect('local');
+  let current=entry;
+  const bind=(client='controller')=>pool.bindAgentMove(1,'local',local,request,()=>[current],()=>client);
+  assert.throws(()=>bind(),/changed/);
+  const remote=await connect('desk');
+  assert.throws(()=>bind('another-client'),/changed/);
+  bind()();
+  const validate=bind();
+  current={...entry,tier:'read_only'};
+  assert.throws(validate,/changed/);
+  current=entry;
+  const send=req=>pool.sendPairedAlfred(1,'desk',remote,{id:8,cmd:'personal_transfer',args:{expectedHostId:'computer',request:req}},entry);
+  assert.ok(send({step:'locations'}));
+  assert.ok(send(request));
+  assert.equal(send({step:'inspectRoute',route:{...route,destinationEndpointId:'wrong'}}),false);
+  assert.equal(send({step:'inspect'}),false);
+  assert.equal(writes.length,2);
+  await connect('desk');
+  assert.throws(validate,/changed/);
+  const sameWindow=bind();
+  await connect('local');
+  assert.throws(sameWindow,/changed/);
+});
