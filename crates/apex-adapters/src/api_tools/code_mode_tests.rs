@@ -1441,3 +1441,57 @@ async fn code_mode_aggregate_does_not_split_one_filename_into_unrelated_files() 
     assert_eq!(report["steps"][1]["status"], "blocked");
     std::fs::remove_dir_all(dir).unwrap();
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn code_mode_aggregate_never_trims_a_filename_or_expands_a_glob_result_as_home() {
+    let dir = scratch("aggregate-path-roundtrip");
+    std::fs::write(dir.join(" data.log"), "S {\"n\":4}\n").unwrap();
+    std::fs::write(dir.join("data.log"), "S {\"n\":8}\n").unwrap();
+    std::fs::write(dir.join("index"), "R {\"file\":\" data.log\"}\n").unwrap();
+    std::fs::create_dir(dir.join("~")).unwrap();
+    std::fs::write(dir.join("~/relative.txt"), "S {\"n\":2}\n").unwrap();
+    let tools = toolbox(&dir);
+    let answers = approver(Decision::Reject);
+    let mut turn = Turn::new(&tools, Access::Ask, false, Access::Ask, &answers, &|_| {});
+    for spec in [
+        json!({"glob":"*.log","prefix":"S ","sum":"n"}),
+        json!({"files":[" data.log"],"prefix":"S ","sum":"n"}),
+        json!({"files":["data.log "],"prefix":"S ","sum":"n"}),
+        json!({"manifest":{"path":"index","prefix":"R ","field":"file"},"prefix":"S ","sum":"n"}),
+        json!({"glob":"**/*.txt","prefix":"S ","sum":"n"}),
+    ] {
+        let result = turn.run(&call("deck_code_mode", json!({"aggregate":spec}))).await;
+        let report: Value = serde_json::from_str(&result.text).expect(&result.text);
+        assert_eq!(report["status"], "partial", "{}", result.text);
+        assert!(report["output"].is_null());
+    }
+    assert!(answers.asked.lock().unwrap().is_empty());
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[tokio::test]
+async fn code_mode_aggregate_never_rounds_overflowed_json_integers_into_a_result() {
+    let dir = scratch("aggregate-large-values");
+    let tools = toolbox(&dir);
+    let answers = approver(Decision::Reject);
+    let mut turn = Turn::new(&tools, Access::Read, false, Access::Read, &answers, &|_| {});
+    for (rows, config, expected) in [
+        ("{\"n\":18446744073709551617}\n{\"n\":-9223372036854775808}\n{\"n\":-9223372036854775808}", json!({"sum":"n"}), Value::Null),
+        ("{\"n\":9007199254740993.0}\n{\"n\":-9007199254740992}", json!({"sum":"n"}), Value::Null),
+        ("{\"n\":2251799813685248}\n{\"n\":0.125}", json!({"sum":"n"}), Value::Null),
+        ("{\"n\":9007199254740993}\n{\"n\":0.5}\n{\"n\":-9007199254740992}", json!({"sum":"n"}), json!({"count":3,"total":1.5})),
+        ("{\"id\":1,\"n\":18446744073709551617}", json!({"latestBy":{"field":"id","order":"n"}}), Value::Null),
+        ("{\"n\":18446744073709551617}", json!({"groupBy":"n"}), Value::Null),
+        ("{\"n\":18446744073709551617}", json!({"where":{"n":1}}), Value::Null),
+    ] {
+        std::fs::write(dir.join("a"), rows).unwrap();
+        let mut spec = json!({"files":["a"],"prefix":""});
+        spec.as_object_mut().unwrap().extend(config.as_object().unwrap().clone());
+        let result = turn.run(&call("deck_code_mode", json!({"aggregate":spec}))).await;
+        let report: Value = serde_json::from_str(&result.text).expect(&result.text);
+        assert_eq!(report["output"], expected, "{}", result.text);
+        assert_eq!(report["status"] == "partial", expected.is_null());
+    }
+    std::fs::remove_dir_all(dir).unwrap();
+}

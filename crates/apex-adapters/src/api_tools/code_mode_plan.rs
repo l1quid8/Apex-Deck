@@ -537,38 +537,50 @@ fn compare_numbers(left: &Number, right: &Number) -> Ordering {
     }
 }
 
-// Accumulate integer-only inputs exactly, including cancellation. The size
-// limit on input bounds their i128 subtotal well below its overflow point.
-enum NumericTotal {
-    Integer(i128),
-    Float(f64),
+// serde_json falls back to f64 for integers outside i64/u64. In that
+// range a rounded value can silently change a sum, key or ordering.
+fn check_number(value: &Number) -> Result<(), String> {
+    if value.is_f64() && value.as_f64().unwrap().abs() > (1u64 << 53) as f64 {
+        return Err("number outside the supported exact range; use i64 or u64 integers".into());
+    }
+    Ok(())
+}
+
+// Keep integer contributions separate even when fractional rows occur.
+// The bounded input cannot overflow an i128 subtotal of i64/u64 values.
+#[derive(Default)]
+struct NumericTotal {
+    whole: i128,
+    fraction: f64,
 }
 
 impl NumericTotal {
     fn add(&mut self, value: &Number) -> Result<(), String> {
-        if let (Self::Integer(total), Some(n)) = (&mut *self, value.as_i128()) {
-            *total += n;
-            return Ok(());
+        if let Some(n) = value.as_i128() {
+            self.whole += n;
+        } else {
+            check_number(value)?;
+            let n = value.as_f64().expect("JSON numbers are finite");
+            self.whole += n.trunc() as i128;
+            self.fraction += n.fract();
         }
-        let previous = match self {
-            Self::Integer(total) => *total as f64,
-            Self::Float(total) => *total,
-        };
-        let total = previous + value.as_f64().expect("JSON numbers are finite");
-        if !total.is_finite() {
-            return Err("the total overflowed".into());
-        }
-        *self = Self::Float(total);
         Ok(())
     }
 
     fn finish(self) -> Result<Number, String> {
-        match self {
-            Self::Integer(total) => Number::from_i128(total),
-            // Preserve the existing integer representation of whole sums.
-            Self::Float(total) => serde_json::from_str(&total.to_string()).ok(),
+        let whole = self.whole + self.fraction.trunc() as i128;
+        let fraction = self.fraction.fract();
+        if fraction == 0.0 {
+            return Number::from_i128(whole)
+                .ok_or_else(|| "the total is outside the supported JSON numeric range".into());
         }
-        .ok_or_else(|| "the total is outside the supported JSON numeric range".into())
+        // A small fraction can disappear below the adjacent float spacing
+        // even when the whole number itself is exactly representable.
+        let total = whole as f64 + fraction;
+        if whole.abs() >= 1i128 << 52 || total == whole as f64 {
+            return Err("mixed total is too large to preserve fractional precision".into());
+        }
+        serde_json::from_str(&total.to_string()).map_err(|_| "the total overflowed".into())
     }
 }
 
@@ -578,15 +590,19 @@ fn latest_rows(value: &Value, op: &Value) -> Result<Value, String> {
     let rows = value.as_array().ok_or("expected a list of rows")?;
     let key = op["field"].as_str().ok_or("invalid key")?;
     let order = op["order"].as_str().ok_or("invalid order field")?;
-    let mut positions = HashMap::new();
+    let mut positions: HashMap<&Value, usize> = HashMap::new();
     let mut winners: Vec<(&Number, &Value, bool)> = Vec::new();
     for (index, row) in rows.iter().enumerate() {
         let id = row.get(key).filter(|id| id.is_string() || id.is_number() || id.is_boolean())
             .ok_or_else(|| format!("row {index}: expected a non-null scalar key"))?;
         let revision = row.get(order).and_then(Value::as_number)
             .ok_or_else(|| format!("row {index}: expected a numeric order field"))?;
+        if let Some(number) = id.as_number() {
+            check_number(number)?;
+        }
+        check_number(revision)?;
         if let Some(&position) = positions.get(id) {
-            let winner: &mut (&Number, &Value, bool) = &mut winners[position];
+            let winner = &mut winners[position];
             match compare_numbers(revision, winner.0) {
                 Ordering::Greater => *winner = (revision, row, false),
                 Ordering::Equal => winner.2 |= winner.1 != row,
@@ -623,6 +639,9 @@ fn group_rows(value: &Value, op: &Value) -> Result<Value, String> {
             .get(field)
             .filter(|key| !key.is_array() && !key.is_object())
             .ok_or_else(|| format!("row {index}: the grouping field must contain a scalar"))?;
+        if let Some(number) = key.as_number() {
+            check_number(number)?;
+        }
         let position = match positions.get(key) {
             Some(position) => *position,
             None => {
@@ -633,7 +652,7 @@ fn group_rows(value: &Value, op: &Value) -> Result<Value, String> {
                 }
                 let position = groups.len();
                 positions.insert(key, position);
-                groups.push((key, 0, NumericTotal::Integer(0)));
+                groups.push((key, 0, NumericTotal::default()));
                 position
             }
         };
@@ -708,6 +727,9 @@ fn filter(value: &Value, op: &Value) -> Result<Value, String> {
         Some("fieldEquals" | "fieldCompare") => {
             let rows = value.as_array().ok_or("expected a list of rows")?;
             let key = op["field"].as_str().ok_or("invalid field")?;
+            if let Some(number) = op["value"].as_number() {
+                check_number(number)?;
+            }
             let cmp = if op["op"] == "fieldCompare" {
                 Some((
                     op["cmp"].as_str().ok_or("invalid comparison")?,
@@ -724,6 +746,9 @@ fn filter(value: &Value, op: &Value) -> Result<Value, String> {
                 let fields = row
                     .as_object()
                     .ok_or_else(|| format!("row {index}: expected an object"))?;
+                if let Some(number) = fields.get(key).and_then(Value::as_number) {
+                    check_number(number)?;
+                }
                 let keep = match cmp {
                     None => fields.get(key) == op.get("value"),
                     Some((cmp, threshold)) => {
@@ -782,7 +807,7 @@ fn filter(value: &Value, op: &Value) -> Result<Value, String> {
             if stats && op.get("field").is_none() {
                 return Ok(json!({"count":rows.len()}));
             }
-            let mut total = NumericTotal::Integer(0);
+            let mut total = NumericTotal::default();
             for (index, row) in rows.iter().enumerate() {
                 let number = match op.get("field") {
                     // The usual slip: $collect of per-call rows is a list of

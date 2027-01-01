@@ -60,8 +60,11 @@ fn expand(spec: &Value) -> Result<Value, String> {
     let mut path = json!({"$item":true});
     let files = match (spec.get("glob"), spec.get("files"), spec.get("manifest")) {
         (Some(_), None, None) => {
-            stages
-                .push(json!([{"id":"source","tool":"glob","args":{"pattern":name(spec,"glob")?}}]));
+            let pattern = name(spec, "glob")?;
+            if pattern.trim() != pattern {
+                return Err("glob must not have surrounding whitespace".into());
+            }
+            stages.push(json!([{"id":"source","tool":"glob","args":{"pattern":pattern}}]));
             json!({"$ref":"source","pipe":[{"op":"lines","requireMatch":true}]})
         }
         (None, Some(Value::Array(files)), None) => {
@@ -76,9 +79,11 @@ fn expand(spec: &Value) -> Result<Value, String> {
         }
         (None, None, Some(index)) => {
             only(index, "manifest", &["path", "prefix", "where", "field"])?;
-            stages.push(
-                json!([{"id":"source","tool":"read_file","args":{"path":name(index,"path")?}}]),
-            );
+            let index_path = name(index, "path")?;
+            if index_path.trim() != index_path {
+                return Err("manifest path must not have surrounding whitespace".into());
+            }
+            stages.push(json!([{"id":"source","tool":"read_file","args":{"path":index_path}}]));
             // Project a field from the matched row as data at execution time.
             // The normal path resolution and permission check run per child.
             path["path"] = json!([name(index, "field")?]);

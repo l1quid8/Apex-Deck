@@ -7,6 +7,7 @@ import sys
 import tempfile
 from types import SimpleNamespace
 import unittest
+import urllib.error
 from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -49,6 +50,86 @@ else:
         answer = json.dumps({"count":1,"total":-4})
     print(json.dumps({"event": "result", "result": {"status": "SUCCESS", "response": answer}}))
 '''
+
+
+class IncludedClaudeModels(unittest.TestCase):
+    premium = ("claude-fable-5-2", "claude-mythos-5-2")
+
+    def check(self, model, *, tier="max", version="2.1.353", listed=True, updates=None):
+        login = dict(authMethod="claude.ai", loggedIn=True, apiProvider="firstParty", subscriptionType=tier)
+        usage = dict(five_hour={"utilization": 10}, seven_day={"utilization": 20},
+                     extra_usage={"is_enabled": False}, spend={"enabled": False})
+        usage.update(updates or {})
+        catalog = {"data": [{"id": model if listed else "claude-opus-5-5"}]}
+
+        def metadata(args, env):
+            if args[1] == "auth":
+                return json.dumps(login).encode()
+            if args[1] == "--version":
+                return version.encode()
+            raise AssertionError("Unexpected launch")
+
+        with (patch.object(subscription, "metadata", side_effect=metadata),
+              patch.object(subscription, "claude_metadata") as read):
+            read.side_effect = lambda env, ver, path: catalog if path.startswith("/v1/models") else usage
+            subscription.check("claude_code", model, {})
+            paths = [call.args[2] for call in read.call_args_list]
+            expected = ["/api/oauth/usage"]
+            if model in self.premium:
+                expected.insert(0, "/v1/models?limit=1000")
+            self.assertEqual(paths, expected)
+
+    def test_read_only_checks_retry_transient_responses_with_backoff(self):
+        def response(code, delay):
+            return urllib.error.HTTPError("", code, "", {"Retry-After": delay}, None)
+
+        path = "/api/oauth/usage"
+        with (patch.object(subscription, "claude_metadata", side_effect=[
+            response(429, "0"), response(503, "16"), {"ok": True}]) as fetch,
+              patch("time.sleep") as pause):
+            self.assertEqual(subscription.claude_read({}, "2.1.353", path), {"ok": True})
+            self.assertEqual(fetch.call_count, 3)
+            self.assertEqual([c.args[0] for c in pause.call_args_list], [5, 16])
+
+        for code, delay, attempts in [(401, "1", 1), (403, "1", 1), (429, "90", 1),
+                                       (429, "bad", 1), (429, "0", 3)]:
+            with (self.subTest(code=code, delay=delay),
+                  patch.object(subscription, "claude_metadata", side_effect=response(code, delay)) as fetch,
+                  patch("time.sleep") as pause):
+                with self.assertRaises(subscription.EnrollmentError):
+                    subscription.claude_read({}, "2.1.353", path)
+                self.assertEqual(fetch.call_count, attempts)
+                self.assertEqual(pause.call_count, attempts - 1)
+
+    def test_opus_has_its_own_quota_and_no_shared_catalog_requirement(self):
+        self.check("claude-opus-5-5", tier="pro", updates={"seven_day": {"utilization": 60}})
+        with self.assertRaises(subscription.EnrollmentError):
+            self.check("claude-opus-5-5", updates={"seven_day_opus": {"utilization": 100}})
+
+    def test_included_tier_and_exact_catalog_entry_are_required(self):
+        for model in self.premium:
+            for tier in ("max", "ultra"):
+                with self.subTest(model=model, tier=tier):
+                    self.check(model, tier=tier)
+            for options in [{"tier": "pro"}, {"tier": "team"}, {"listed": False},
+                            {"version": "2.1.320"}, {"version": "unknown"}, {"version": ""}]:
+                with self.subTest(model=model, options=options), self.assertRaises(subscription.EnrollmentError):
+                    self.check(model, **options)
+        with self.assertRaises(subscription.EnrollmentError):
+            self.check("claude-mythos-5-2-other")
+
+    def test_overage_and_unverified_shared_quota_block_the_turn(self):
+        for model in self.premium:
+            for updates in [
+                {"spend": {"enabled": True}}, {"extra_usage": {"is_enabled": True}},
+                {"spend": None}, {"extra_usage": {}}, {"five_hour": None}, {"seven_day": None},
+                {"seven_day_fable": {"utilization": 100}}, {"seven_day_mythos": {"utilization": False}},
+                {"seven_day_fable": {}}, {"seven_day_fable": None},
+                {"seven_day_fable_mythos": {"utilization": 100}},
+                *({"seven_day": {"utilization": n}} for n in (False, -1, "3", 50, 100, float("nan"), float("inf"))),
+            ]:
+                with self.subTest(model=model, updates=updates), self.assertRaises(subscription.EnrollmentError):
+                    self.check(model, updates=updates)
 
 
 @unittest.skipUnless(os.name == "posix", "The provider meter uses a shebang")

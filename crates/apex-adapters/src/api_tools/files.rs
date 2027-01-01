@@ -375,11 +375,14 @@ pub(super) fn glob(root: &Path, pattern: &str) -> Result<Output, String> {
         if matches(&matcher, rel) {
             // Batch callers split this display on newlines and reuse paths.
             // A lossy name cannot safely stand for the original file.
-            lossy |= rel.to_str().is_none_or(|s| {
-                s.contains(['\r', '\n']) || (cfg!(unix) && s.contains('\\'))
-            });
+            let name = rel.to_string_lossy().replace('\\', "/");
+            lossy |= rel.to_str().is_none()
+                || (cfg!(unix) && rel.to_string_lossy().contains('\\'))
+                || name.contains(['\r', '\n'])
+                || name.trim() != name
+                || name == "~" || name.starts_with("~/");
             let modified = entry.metadata().ok().and_then(|m| m.modified().ok()).unwrap_or(SystemTime::UNIX_EPOCH);
-            found.push((modified, rel.to_string_lossy().replace('\\', "/")));
+            found.push((modified, name));
         }
     }
     incomplete |= lossy;

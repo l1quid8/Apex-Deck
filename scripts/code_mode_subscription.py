@@ -5,17 +5,21 @@ consumes a reset grant, or changes billing preferences.
 """
 import json
 import os
+import re
 from pathlib import Path
 import shutil
 import subprocess
 import sys
 from threading import Timer
+import time
+import urllib.error
 import urllib.request
 
 
+SHARED_CLAUDE_MODELS = ("claude-fable-5-2", "claude-mythos-5-2")
 MODELS = {
     "codex": ("gpt-6.2-sol", "gpt-6.2-astra"),
-    "claude_code": ("claude-opus-5-5",),
+    "claude_code": ("claude-opus-5-5", *SHARED_CLAUDE_MODELS),
     "gemini": ("gemini-4-neon-low", "gemini-4-neon-medium", "gemini-4-neon-high",
                "gemini-4-neon-xhigh"),
 }
@@ -106,33 +110,80 @@ def codex_check(model, env):
             "Codex included quota unavailable")
 
 
-def claude_check(env):
-    login = json.loads(metadata(["claude", "auth", "status", "--json"], env))
-    require(login.get("authMethod") == "claude.ai" and login.get("loggedIn") is True
-            and login.get("apiProvider") == "firstParty" and login.get("subscriptionType"),
-            "Claude is not using a first-party subscription")
+def claude_metadata(env, version, path):
+    require(path in ("/api/oauth/usage", "/v1/models?limit=1000"), "Unknown Claude metadata request")
     config = Path(env.get("CLAUDE_CONFIG_DIR", Path.home() / ".claude"))
     if sys.platform == "darwin" and "CLAUDE_CONFIG_DIR" not in env:
         saved = metadata(["security", "find-generic-password", "-s", "Claude Code-credentials", "-w"], env)
     else:
         saved = (config / ".credentials.json").read_bytes()
     token = json.loads(saved)["claudeAiOauth"]["accessToken"]
-    version = metadata(["claude", "--version"], env).decode().split()[0]
-    request = urllib.request.Request("https://api.anthropic.com/api/oauth/usage", headers={
+    request = urllib.request.Request("https://api.anthropic.com" + path, headers={
         "Authorization": "Bearer " + token, "anthropic-beta": "oauth-2025-04-20",
-        "User-Agent": f"claude-cli/{version} (external, cli)"})
+        "anthropic-version": "2023-06-01", "User-Agent": f"claude-cli/{version} (external, cli)"})
     class FixedOrigin(urllib.request.HTTPRedirectHandler):
         def redirect_request(self, req, fp, code, msg, headers, newurl):
             raise EnrollmentError("Claude usage endpoint redirected")
 
     with urllib.request.build_opener(FixedOrigin).open(request, timeout=15) as reply:
-        usage = json.load(reply)
+        return json.load(reply)
+
+
+def claude_read(env, version, path):
+    # Only retry transient metadata reads. Never replay an inference or use
+    # stale eligibility. A longer server delay stops this stream for review.
+    for backoff in (5, 15, None):
+        try:
+            return claude_metadata(env, version, path)
+        except urllib.error.HTTPError as error:
+            code = error.code
+            delay = (error.headers or {}).get("Retry-After", "0")
+            error.close()
+            if (code not in (429, 502, 503, 504) or backoff is None
+                    or not re.fullmatch(r"[0-9]{1,2}", delay) or int(delay) > 30):
+                raise EnrollmentError(f"Claude subscription preflight unavailable (HTTP {code})") from None
+            time.sleep(max(backoff, int(delay)))
+
+
+def claude_check(env, model):
+    login = json.loads(metadata(["claude", "auth", "status", "--json"], env))
+    tier = login.get("subscriptionType")
+    require(login.get("authMethod") == "claude.ai" and login.get("loggedIn") is True
+            and login.get("apiProvider") == "firstParty" and tier,
+            "Claude is not using a first-party subscription")
+    version = metadata(["claude", "--version"], env).decode().split()[0]
+    shared = model in SHARED_CLAUDE_MODELS
+    if shared:
+        require(tier in ("max", "ultra"), "Claude tier does not confirm included model usage")
+        require(re.fullmatch(r"[0-9]+[.][0-9]+[.][0-9]+", version)
+                and tuple(map(int, version.split("."))) >= (2, 1, 321),
+                "Claude CLI cannot confirm support for this study model")
+        catalog = claude_read(env, version, "/v1/models?limit=1000")
+        require(any(entry.get("id") == model for entry in catalog["data"]),
+                "Requested model absent from the Claude account catalog")
+
+    # Check immediately before inference. Never enable overage or redeem a reset.
+    usage = claude_read(env, version, "/api/oauth/usage")
     require((usage.get("extra_usage") or {}).get("is_enabled") is False
             and (usage.get("spend") or {}).get("enabled") is False,
             "Claude pay-as-you-go usage is enabled or unknown")
-    windows = [usage[k] for k in ("five_hour", "seven_day", "seven_day_opus") if usage.get(k)]
-    require(windows and all(0 <= w["utilization"] < 100 for w in windows),
+
+    def available(key, ceiling=100):
+        data = usage.get(key)
+        used = data.get("utilization") if isinstance(data, dict) else None
+        return type(used) in (int, float) and 0 <= used < ceiling
+
+    # On Max/Ultra, Fable and Mythos share at most half of the weekly
+    # allowance. Even without separate model counters their combined use
+    # cannot exceed overall use. Stop conservatively at half overall.
+    # https://support.claude.com/en/articles/14604842-cyber-verification-program
+    require(available("five_hour") and available("seven_day", 50 if shared else 100),
             "Claude included quota unavailable")
+    if shared:
+        for key in ("seven_day_fable", "seven_day_mythos", "seven_day_fable_mythos"):
+            require(key not in usage or available(key), "Claude shared quota unavailable or unverified")
+    elif usage.get("seven_day_opus") is not None:
+        require(available("seven_day_opus"), "Claude Opus included quota unavailable")
 
 
 def _check(family, model, env):
@@ -140,7 +191,7 @@ def _check(family, model, env):
     if family == "codex":
         codex_check(model, env)
     elif family == "claude_code":
-        claude_check(env)
+        claude_check(env, model)
     else:
         # The study's provider meter also turns off AI credit overages in the
         # launch's --settings, preserving Deck's read-only permission rules.
@@ -157,6 +208,6 @@ def check(family, model, env):
         _check(family, model, env)
     except EnrollmentError:
         raise
-    except (OSError, subprocess.SubprocessError, ValueError, KeyError, TypeError, AttributeError) as error:
+    except (OSError, subprocess.SubprocessError, ValueError, KeyError, IndexError, TypeError, AttributeError) as error:
         # Provider output and exception strings can include account data.
         raise EnrollmentError(f"Subscription preflight unavailable ({type(error).__name__})") from None

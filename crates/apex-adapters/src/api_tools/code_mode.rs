@@ -196,8 +196,13 @@ impl Turn<'_> {
                 for (slot, item) in items.iter().enumerate() {
                     index += 1;
                     match expressions::resolve(call.args, &results, item.as_ref()) {
-                        Ok(args) if call.tool == "read_file" && args["path"].as_str().is_none_or(|s| s.trim().is_empty()) => {
-                            trace["error"] = json!("read_file requires a nonempty path string for each item");
+                        // Roots trims input before resolution. Reject paths which would
+                        // silently change files instead of aggregating the wrong input.
+                        Ok(args) if call.tool == "read_file"
+                            && args["path"].as_str().is_none_or(|s| {
+                                s.trim().is_empty() || (call.for_each.is_some() && s.trim() != s)
+                            }) => {
+                            trace["error"] = json!("read_file needs a nonempty path without surrounding whitespace");
                         }
                         Ok(args) if args.is_object() => children.push((
                             position,
