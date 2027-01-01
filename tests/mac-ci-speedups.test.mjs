@@ -13,10 +13,33 @@ const read = (rel) => fs.readFileSync(path.join(ROOT, rel), 'utf8');
 test('pick-mac-runner overflows to GitHub-hosted when the self-hosted Mac is busy', () => {
   const text = read('.github/workflows/pick-mac-runner.yml');
   const parsed = yaml.load(text);
-  const run = parsed.jobs.pick.steps[0].run;
+  const step = parsed.jobs.pick.steps[0];
+  const run = step.run;
+  assert.equal(step.env.RUN_ATTEMPT, '${{ github.run_attempt }}');
+  assert.match(run, /elif \[ "\$\{RUN_ATTEMPT:-1\}" -gt 1 \]; then\s+pick "\$hosted"/);
   assert.match(run, /select\(\.status == "online" and any\(\.labels\[\]; \.name == "apex-mac"\)\)/);
   assert.match(run, /select\(\.busy == false\)/);
   assert.match(run, /overflowing to GitHub's runner/);
+});
+
+test('Mac workflows stay Mac-first on attempt 1 and fall back to GitHub-hosted on retries even for failed-job reruns', () => {
+  const iphone = yaml.load(read('.github/workflows/iphone-build.yml'));
+  assert.equal(
+    iphone.jobs.build['runs-on'],
+    "${{ github.run_attempt != '1' && 'macos-latest' || fromJSON(needs.pick-runner.outputs.runner) }}",
+  );
+
+  const daemon = yaml.load(read('.github/workflows/daemon.yml'));
+  assert.equal(
+    daemon.jobs.test['runs-on'],
+    "${{ matrix.os == 'macos-latest' && github.run_attempt == '1' && (github.event_name != 'pull_request' || matrix.suite == 'host') && fromJSON(needs.pick-runner.outputs.runner) || matrix.os }}",
+  );
+
+  const nightly = yaml.load(read('.github/workflows/nightly-macos.yml'));
+  assert.equal(
+    nightly.jobs['build-macos']['runs-on'],
+    "${{ github.run_attempt != '1' && 'macos-15' || fromJSON(needs.pick-runner.outputs.runner) }}",
+  );
 });
 
 test('iphone-build cancels superseded PR runs and keeps caches local on self-hosted Macs', () => {
@@ -49,7 +72,10 @@ test('only the hosted Mac runs the phone Electron fixture, in parallel with the 
   assert.equal(electron.needs, 'changes');
   assert.equal(electron['runs-on'], 'macos-latest');
   assert.deepEqual(build.needs, ['changes', 'pick-runner']);
-  assert.equal(build['runs-on'], '${{ fromJSON(needs.pick-runner.outputs.runner) }}');
+  assert.equal(
+    build['runs-on'],
+    "${{ github.run_attempt != '1' && 'macos-latest' || fromJSON(needs.pick-runner.outputs.runner) }}",
+  );
   for (const job of [electron, build]) assert.equal(job.if, "needs.changes.outputs.phone == 'true'");
 
   const commands = (job) => job.steps.map((step) => step.run).join('\n');

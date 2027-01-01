@@ -89,7 +89,9 @@ jobs:
   build-macos:
     needs: [plan, pick-runner]
     if: needs.plan.outputs.should_build == 'true'
-    runs-on: ${{ fromJSON(needs.pick-runner.outputs.runner) }}
+    # Attempt 1 uses pick-runner (Mac when online and idle, else hosted); retries always
+    # fall back to hosted even on rerun-failed-jobs where pick-runner is not re-run.
+    runs-on: ${{ github.run_attempt != '1' && 'macos-15' || fromJSON(needs.pick-runner.outputs.runner) }}
     timeout-minutes: 60
     environment: macos-nightly-signing
     env:
