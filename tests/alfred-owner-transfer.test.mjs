@@ -385,6 +385,60 @@ test('manual return checks reject a different visit and recognize cleanup that w
   }
 });
 
+test('return cleanup after another move requests only the saved receipt and rechecks the connection', async t => {
+  const {watchActivationReceipts} = await import('../src/alfred/transfer.ts');
+  t.mock.timers.enable({apis:['setTimeout']});
+  for (const switched of [false, true]) {
+    const f = locationFixture();
+    const targetId = 'alfred-id1';
+    const restored = {body:'saved return',signature:'signed',count:0};
+    const remote = f.backends.server.call;
+    const requests = [];
+    for (const backend of Object.values(f.backends)) backend.host.connection.subscribe = () => () => {};
+    f.backends.local.call = async (cmd, {request}) => {
+      if (request.step === 'locations') return {hostId:'desktop',endpointId:'desktop-key',pending:[]};
+      requests.push(request);
+      if (request.step === 'inspectRoute') throw new Error('Resume the existing move for this agent first.');
+      if (switched) f.connections.server = 'replacement';
+      return restored;
+    };
+    f.backends.server.call = async (cmd,args) => {
+      if (args.request.step !== 'locations') return requests.push(args.request);
+      const locations = await remote(cmd,args);
+      return {...locations,returnReceipts:[{route,targetId,revision:7,digest:'returned'}]};
+    };
+    const stop = watchActivationReceipts(f.live(),id=>f.backends[id].host.connection);
+    await new Promise(resolve => setImmediate(resolve));
+    stop();
+    assert.deepEqual(requests, [
+      {step:'returnReceipt',route,targetId},
+      ...(switched ? [] : [{step:'acknowledgeReturn',approval:{route,phase:'released',attempt:'id1',revision:7,digest:'returned'},restored}]),
+    ]);
+  }
+});
+
+test('return cleanup on an older destination still verifies the saved visit before acknowledging', async t => {
+  const {watchActivationReceipts} = await import('../src/alfred/transfer.ts');
+  t.mock.timers.enable({apis:['setTimeout']});
+  for (const targetId of ['alfred-id1','alfred-old']) {
+    const f = locationFixture();
+    f.state.source = 'restored';
+    f.state.destination = 'released';
+    for (const backend of Object.values(f.backends)) backend.host.connection.subscribe = () => () => {};
+    const remote = f.backends.server.call;
+    f.backends.server.call = async (cmd,args) => {
+      const result = await remote(cmd,args);
+      if (args.request.step === 'locations') result.returnReceipts = [{route,targetId}];
+      return result;
+    };
+    const stop = watchActivationReceipts(f.live(),id=>f.backends[id].host.connection);
+    await new Promise(resolve => setImmediate(resolve));
+    stop();
+    assert.deepEqual(f.inspected,['local','server']);
+    assert.deepEqual(f.calls,targetId === 'alfred-id1' ? [['destination','acknowledgeReturn']] : []);
+  }
+});
+
 test('return cleanup survives dialog closure, early scans and reconnect without restoring twice', async t => {
   const {watchActivationReceipts} = await import('../src/alfred/transfer.ts');
   t.mock.timers.enable({apis:['setTimeout']});
@@ -397,6 +451,10 @@ test('return cleanup survives dialog closure, early scans and reconnect without 
   const reply = Promise.withResolvers();
   let commit, closed = false, acknowledgements = 0;
   f.backends.local.call = async (cmd,args) => {
+    if (args.request.step === 'returnReceipt') {
+      if (f.state.source !== 'restored') throw new Error('Still frozen');
+      return {body:'saved return',signature:'signed',count:0};
+    }
     if (args.request.step !== 'restore') return local(cmd,args);
     commit = () => local(cmd,args);
     return reply.promise;
@@ -405,7 +463,7 @@ test('return cleanup survives dialog closure, early scans and reconnect without 
     if (args.request.step === 'acknowledgeReturn' && ++acknowledgements === 1) throw new Error('lost receipt');
     const result = await remote(cmd,args);
     if (args.request.step === 'locations' && f.state.destination === 'released' && acknowledgements < 2)
-      result.returnReceipts = [{route,targetId:'alfred-id1'}];
+      result.returnReceipts = [{route,targetId:'alfred-id1',revision:3,digest:'history'}];
     return result;
   };
   t.after(watchActivationReceipts(f.live(),id=>f.backends[id].host.connection));

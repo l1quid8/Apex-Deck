@@ -207,6 +207,10 @@ pub enum Request {
         approval: Approval,
         confirm_read_only: bool,
     },
+    ReturnReceipt {
+        route: Route,
+        target_id: String,
+    },
     AcknowledgeReturn {
         approval: Approval,
         restored: Proof,
@@ -532,6 +536,8 @@ fn find<'a>(doc: &'a PersonalDocument, host: &str, id: &str) -> Result<&'a Perso
 
 #[derive(Deserialize)]
 struct Transition {
+    digest: String,
+    restored: Option<Restoration>,
     folded: Option<String>,
     #[serde(default)]
     compacted: bool,
@@ -725,9 +731,31 @@ impl Host {
         // Never consult a replacement grant for a queued read or mutation.
         authority.identity.commit(peer, &mut || Ok(()))?;
         let mut records = read::<Checkpoint>(&doc)?;
-        let initial = records
-            .iter()
-            .rposition(|j| j.plan.route == *route && j.plan.paired == paired);
+        // Only receipt delivery can address an older visit. All other
+        // commands still operate on the most recent checkpoint for the route.
+        let cleanup_index = match &request {
+            Request::AcknowledgeReturn { approval, .. }
+                if paired && !source && approval.phase == Phase::Released =>
+            {
+                Some(
+                    records
+                        .iter()
+                        .position(|entry| {
+                            entry.plan.paired
+                                && entry.plan.route == *route
+                                && entry.phase == Phase::Released
+                                && entry.plan.attempt == approval.attempt
+                        })
+                        .ok_or(CHANGED)?,
+                )
+            }
+            _ => None,
+        };
+        let initial = cleanup_index.or_else(|| {
+            records
+                .iter()
+                .rposition(|j| j.plan.route == *route && j.plan.paired == paired)
+        });
         let state = initial.map(|index| &records[index]);
         // Serialize both legs with the same personal document lock. An old
         // return approval cannot release a host while it forwards the agent.
@@ -1196,7 +1224,8 @@ impl Host {
         let activated =
             paired && !source && phase == Phase::Staged && checkpoint.phase == Phase::Active;
         let restored = checkpoint.restored.clone();
-        records.push(checkpoint);
+        // Replacing a released visit must not make it the current visit.
+        records.insert(cleanup_index.unwrap_or(records.len()), checkpoint);
         doc.extra.insert(
             KEY.into(),
             serde_json::to_value(&records).map_err(|_| INVALID)?,

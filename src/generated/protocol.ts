@@ -248,6 +248,10 @@ export type AlfredTransferRequest = {
   files?: Array<AlfredTransferAsset>;
   step: "release";
 } | {
+  route: AlfredTransferRoute;
+  step: "returnReceipt";
+  targetId: string;
+} | {
   approval: AlfredTransferApproval;
   restored: AlfredTransferProof;
   step: "acknowledgeReturn";
@@ -1109,6 +1113,8 @@ export type PendingMove = {
 };
 
 export type PendingReturnReceipt = {
+  digest: string;
+  revision: number;
   route: AlfredTransferRoute;
   targetId: string;
 };

@@ -42,6 +42,8 @@ pub struct Locations {
 #[derive(Serialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
 struct PendingReturnReceipt {
+    revision: u64,
+    digest: String,
     route: Route,
     target_id: String,
 }
@@ -67,7 +69,9 @@ impl Request {
     fn route(&self) -> Result<&Route> {
         match self {
             Self::Locations | Self::Inspect => Err(MISMATCH.into()),
-            Self::InspectRoute { route } | Self::CancelOffer { route, .. } => Ok(route),
+            Self::InspectRoute { route }
+            | Self::ReturnReceipt { route, .. }
+            | Self::CancelOffer { route, .. } => Ok(route),
             _ => Ok(&self.approval()?.route),
         }
     }
@@ -77,6 +81,7 @@ impl Request {
             Self::Locations
             | Self::Inspect
             | Self::InspectRoute { .. }
+            | Self::ReturnReceipt { .. }
             | Self::CancelOffer { .. } => Err(MISMATCH.into()),
             Self::ReadPiece { approval, .. }
             | Self::AcceptPiece { approval, .. }
@@ -265,6 +270,7 @@ impl Host {
                         request,
                         Request::Locations
                             | Request::ActivationReceipt { .. }
+                            | Request::ReturnReceipt { .. }
                             | Request::InspectRoute { .. }
                             | Request::CancelOffer { .. }
                     )
@@ -296,6 +302,32 @@ impl Host {
         }
         let identity = pairing.identity(route, role)?;
         let authority = self.transfer_authority(role, route.clone(), identity, *limit, true)?;
+        if let Request::ReturnReceipt { target_id, .. } = &request {
+            // A later move can lock the agent again. Sign only the exact
+            // saved restoration, without inspecting or opening the current copy.
+            if role != Role::Source {
+                return Err(MISMATCH.into());
+            }
+            let _guard = personal::authority_guard(self.store().folder());
+            let doc = self.store().personal()?.ok_or(CHANGED)?;
+            let records = read::<Transition>(&doc)?;
+            let restored = records
+                .iter()
+                .find(|entry| {
+                    entry.plan.paired
+                        && entry.plan.route == *route
+                        && entry.plan.target_id() == *target_id
+                        && entry.phase == Phase::Restored
+                })
+                .and_then(|entry| entry.restored.as_ref())
+                .ok_or(CHANGED)?;
+            let mut receipt = None;
+            authority.identity.commit(peer.as_ref(), &mut || {
+                receipt = Some(restored.proof(&authority)?);
+                Ok(())
+            })?;
+            return serde_json::to_value(receipt.ok_or(CHANGED)?).map_err(|_| INVALID.into());
+        }
         if let Request::ActivationReceipt { approval } = &request {
             // A forwarded agent may be frozen on this machine. Prove only the
             // earlier commit, without opening its current state for a return.
@@ -368,6 +400,8 @@ impl Host {
                 && route.accepts(Role::Destination, client)
             {
                 return_receipts.push(PendingReturnReceipt {
+                    revision: entry.revision,
+                    digest: entry.digest.clone(),
                     route: route.clone(),
                     target_id,
                 });

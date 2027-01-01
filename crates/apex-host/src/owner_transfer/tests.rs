@@ -1889,6 +1889,174 @@ async fn only_the_current_local_offer_can_be_cancelled_without_the_other_machine
 }
 
 #[tokio::test]
+async fn delayed_return_receipt_only_proves_the_completed_visit_after_moving_onward() {
+    let mut pair = Pair::new();
+    pair.paired = true;
+    chat(&pair.local(), ID, "before", "portable");
+    pair.offer();
+    pair.stage();
+    pair.freeze();
+    let old = pair.activate().target_id.unwrap();
+    let released = pair.release();
+    let receipt = |route: Route, target_id: String| Request::ReturnReceipt { route, target_id };
+    let request = || receipt(pair.route.clone(), old.clone());
+    assert!(pair
+        .local()
+        .transfer_command(request(), None, None)
+        .is_err());
+    let committed = pair.restore().proof.unwrap();
+
+    let mut onward = Pair {
+        home: pair.home.clone(),
+        source: pair.source.clone(),
+        destination: Default::default(),
+        route: Route {
+            destination_host_id: "vps".into(),
+            destination_endpoint_id: "vps-key".into(),
+            ..pair.route.clone()
+        },
+        max_packet: pair.max_packet,
+        paired: true,
+    };
+    let profile = pair.local().personal_get(ID).unwrap().profile.unwrap();
+    onward.route.profile_assistant_id = format!("profile:{}", digest(&profile.id).unwrap());
+    onward
+        .remote()
+        .store()
+        .save_session(&json!({"profiles":[profile]}))
+        .unwrap();
+    onward.offer();
+    onward.stage();
+    onward.freeze();
+    let current = onward.activate().target_id.unwrap();
+
+    let local = pair.local();
+    assert!(local
+        .transfer_command(
+            Request::InspectRoute {
+                route: pair.route.clone()
+            },
+            None,
+            None
+        )
+        .unwrap_err()
+        .contains("Resume the existing move"));
+    assert!(local
+        .transfer_command(receipt(pair.route.clone(), current.clone()), None, None)
+        .is_err());
+    assert!(local
+        .transfer_command(receipt(onward.route.clone(), old.clone()), None, None)
+        .is_err());
+    assert!(local
+        .transfer_command(request(), Some("laptop".into()), Some(device("other")))
+        .is_err());
+    assert!(pair
+        .remote()
+        .transfer_command(
+            request(),
+            Some("server".into()),
+            Some(device("paired-client"))
+        )
+        .is_err());
+    *pair.source.deny_on.lock().unwrap() = 1;
+    assert!(local.transfer_command(request(), None, None).is_err());
+    let proof = local.transfer_command(request(), None, None).unwrap();
+    let restored: Proof = serde_json::from_value(proof).unwrap();
+    assert_eq!(restored.body, committed.body);
+    pair.run(
+        Role::Destination,
+        Request::AcknowledgeReturn {
+            approval: released.approval,
+            restored,
+        },
+    );
+    assert!(pair
+        .remote()
+        .personal_get(&old)
+        .unwrap()
+        .messages
+        .is_empty());
+    assert!(local.personal_send(ID, "late", "locked").is_err());
+    chat(&onward.remote(), &current, "after", "still active");
+}
+
+#[tokio::test]
+async fn delayed_return_cleanup_preserves_a_newer_visit_on_the_same_route() {
+    let mut pair = Pair::new();
+    pair.paired = true;
+    chat(&pair.local(), ID, "first", "original chat");
+    pair.offer();
+    pair.stage();
+    pair.freeze();
+    let old = pair.activate().target_id.unwrap();
+    let released = pair.release();
+    pair.restore();
+
+    pair.offer();
+    pair.stage();
+    pair.freeze();
+    let newer = pair.activate();
+    let proof = pair
+        .local()
+        .transfer_command(
+            Request::ReturnReceipt {
+                route: pair.route.clone(),
+                target_id: old.clone(),
+            },
+            None,
+            None,
+        )
+        .unwrap();
+    let restored: Proof = serde_json::from_value(proof).unwrap();
+    let ack = |approval| {
+        pair.remote().transfer_command(
+            Request::AcknowledgeReturn {
+                approval,
+                restored: restored.clone(),
+            },
+            Some("server".into()),
+            Some(device("paired-client")),
+        )
+    };
+    let mut wrong = released.approval.clone();
+    wrong.revision += 1;
+    assert!(ack(wrong).is_err());
+    let mut wrong = released.approval.clone();
+    wrong.digest.clear();
+    assert!(ack(wrong).is_err());
+    assert!(!pair
+        .remote()
+        .personal_get(&old)
+        .unwrap()
+        .messages
+        .is_empty());
+    ack(released.approval.clone()).unwrap();
+    assert!(ack(released.approval).is_err());
+    assert!(pair
+        .remote()
+        .personal_get(&old)
+        .unwrap()
+        .messages
+        .is_empty());
+    assert!(pair.inspect(Role::Destination).approval == newer.approval);
+    chat(
+        &pair.remote(),
+        &newer.target_id.unwrap(),
+        "new",
+        "still active",
+    );
+    pair.release();
+    pair.restore();
+    assert!(pair
+        .local()
+        .personal_get(ID)
+        .unwrap()
+        .messages
+        .iter()
+        .any(|m| m.text == "still active"));
+}
+
+#[tokio::test]
 async fn only_a_signed_durable_return_compacts_duplicate_history_and_keeps_old_ids_locked() {
     let mut pair = Pair::new();
     pair.paired = true;
@@ -1921,7 +2089,8 @@ async fn only_a_signed_durable_return_compacts_duplicate_history_and_keeps_old_i
         let restored = pair.restore().proof.unwrap();
         assert_eq!(
             locations("paired-client")["returnReceipts"],
-            json!([{"route":pair.route,"targetId":target}])
+            json!([{"route":pair.route,"targetId":target,
+                "revision":released.approval.revision,"digest":released.approval.digest}])
         );
         assert!(locations("another-client").get("returnReceipts").is_none());
         let persisted = pair.inspect(Role::Source).proof.unwrap();

@@ -144,7 +144,7 @@ test('transfer deadlines retire only unanswered request IDs and leave unrelated 
   const transfer = step => client.call('personal_transfer', { request: { step } });
   const unrelated = client.call('session_load');
   const unrelatedId = link.sent.at(-1).id;
-  for (const step of ['locations', 'inspect', 'inspectRoute', 'activationReceipt', 'acknowledgeActivation', 'acknowledgeReturn',
+  for (const step of ['locations', 'inspect', 'inspectRoute', 'activationReceipt', 'acknowledgeActivation', 'returnReceipt', 'acknowledgeReturn',
     'offer', 'stage', 'readPiece', 'acceptPiece', 'freeze', 'prepareReturn', 'checkReturn', 'release', 'restore']) {
     const first = transfer(step);
     const id = link.sent.at(-1).id;

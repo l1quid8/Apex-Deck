@@ -10,7 +10,7 @@ export type Move = {
   sourceName: string; destinationName: string;
   sourceBackend: Backend; destinationBackend: Backend; selected?: Route;
 };
-export type Step = Exclude<Request["step"], "activationReceipt" | "acknowledgeReturn" | "acknowledgeActivation" | "cancelOffer" | "inspect" | "locations" | "inspectRoute" | "readPiece" | "acceptPiece" | "clearPieces" | "reviewSchedule" | "prepareReturn" | "checkReturn">;
+export type Step = Exclude<Request["step"], "returnReceipt" | "activationReceipt" | "acknowledgeReturn" | "acknowledgeActivation" | "cancelOffer" | "inspect" | "locations" | "inspectRoute" | "readPiece" | "acceptPiece" | "clearPieces" | "reviewSchedule" | "prepareReturn" | "checkReturn">;
 
 function owner(backend: Backend, paired = false): string {
   const status = backend.host?.connection.get().status;
@@ -148,6 +148,33 @@ async function acknowledgeReturn(live: () => Connections, move: Move) {
   await call(move, "destination", {step: "acknowledgeReturn", approval: move.destination.approval, restored});
 }
 
+// The original machine may already be forwarding the agent. Its ordinary
+// route inspection must stay closed until that newer move is resolved.
+async function recoverReturn(live: () => Connections, backend: Backend,
+    item: NonNullable<Locations["returnReceipts"]>[number]) {
+  const {route, targetId, revision, digest} = item;
+  if (revision == null || digest == null) {
+    // Older hosts advertise only the route and target.
+    const saved = await inspectMove(live, route);
+    if (saved.destinationBackend !== backend || !sameAttempt(saved, targetId) ||
+        saved.destination.approval.phase !== "released" || !saved.destination.proof) return;
+    if (saved.source.approval.phase === "frozen") throw new Error("Waiting for the return.");
+    return acknowledgeReturn(live, saved);
+  }
+  const attempt = targetId?.startsWith("alfred-") && targetId.slice("alfred-".length);
+  if (!attempt || !digest || !Number.isSafeInteger(revision) || revision <= 0) return;
+  const source = resolve(live(), route, "source", true).backend;
+  if (resolve(live(), route, "destination", true).backend !== backend) return;
+  const restored = await submit<NonNullable<Report["proof"]>>(source, "source", route,
+    {step: "returnReceipt", route, targetId});
+  if (resolve(live(), route, "source", true).backend !== source ||
+      resolve(live(), route, "destination", true).backend !== backend) throw new Error("Connection changed.");
+  if (!restored?.body || !restored.signature || restored.count !== 0 || restored.part != null)
+    throw new Error("Missing return receipt.");
+  await submit(backend, "destination", route, {step: "acknowledgeReturn", restored,
+    approval: {route, phase: "released", attempt, revision, digest}});
+}
+
 // A wake carries no approval or dialog state. Re-read the locked machine's
 // checkpoint and the writer's receipt even if the original dialog has closed.
 const receiptWakes = new Set<(machine: Backend) => void>();
@@ -184,18 +211,13 @@ function watchMachineReceipts(connections: Connections, connected: HostEntry[], 
     try {
       const owner = await moveLocations(live, entry);
       for (const item of owner.returnReceipts ?? []) {
-        const {route, targetId} = item;
+        const {route} = item;
         if (route.destinationHostId !== owner.hostId || route.destinationEndpointId !== owner.endpointId ||
             pairedSide(route, "destination") !== !!entry || (entry && owner.clientEndpointId !== route.clientEndpointId)) continue;
         if (pairedSide(route, "source") && !connected.some(h => h.daemonHostId === route.sourceHostId
             && h.hostEndpointId === route.sourceEndpointId)) continue;
-        try {
-          const saved = await inspectMove(live, route);
-          if (saved.destinationBackend !== backend || !sameAttempt(saved, targetId) ||
-              saved.destination.approval.phase !== "released" || !saved.destination.proof) continue;
-          if (saved.source.approval.phase === "frozen") requested = true;
-          else await acknowledgeReturn(live, saved);
-        } catch { requested = true; }
+        try { await recoverReturn(live, backend, item); }
+        catch { requested = true; } // Still restoring or a receipt was lost.
       }
       for (const item of owner.pending) {
         const route = item.route;
