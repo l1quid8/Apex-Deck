@@ -796,6 +796,24 @@ pub enum Command {
     ProviderModels {
         id: String,
     },
+    /// The coding tools here and whether each is signed in to a subscription. Never the login.
+    ProviderLoginList {},
+    /// Start signing a tool in. The answer has the page to open.
+    ProviderLoginStart {
+        tool: AgentTool,
+        store: apex_adapters::provider_login::LoginStore,
+    },
+    ProviderLoginStatus {
+        id: String,
+    },
+    /// Hand over the code that the tool's page showed.
+    ProviderLoginSubmit {
+        id: String,
+        code: crate::provider_logins::CodeText,
+    },
+    ProviderLoginCancel {
+        id: String,
+    },
     RoomDelete {
         id: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1636,6 +1654,8 @@ pub enum Command {
     RoomRunnersList {},
     /// Every thread's active `task run` background commands, keyed by room id.
     RoomBackgroundCommandsList {},
+    /// Every thread's pending approvals (IDs only), keyed by room id.
+    RoomApprovalsList {},
     QuitHeard {
         request: u64,
     },
@@ -1898,6 +1918,7 @@ impl Command {
             | RoomRunnerState { .. }
             | RoomRunnersList {}
             | RoomBackgroundCommandsList {}
+            | RoomApprovalsList {}
             | RoomDismissAgentCopy { .. }
             | UsageSnapshot { .. }
             | UsagePlanReset { .. }
@@ -2011,6 +2032,11 @@ impl Command {
             | ProviderKeySet { .. }
             | ProviderKeyRemove { .. }
             | ProviderModels { .. }
+            | ProviderLoginList { .. }
+            | ProviderLoginStart { .. }
+            | ProviderLoginStatus { .. }
+            | ProviderLoginSubmit { .. }
+            | ProviderLoginCancel { .. }
             | ApiModels { .. }
             | ApiBalance { .. }
             | ApiQuote { .. } => Policy::OPEN,
@@ -3332,6 +3358,14 @@ impl Host {
                 reply(blocking(move || host.provider_key_remove(id)).await?)
             }
             ProviderModels { id } => reply(self.provider_models(id).await?),
+            ProviderLoginList {} => reply(self.provider_login_list().await),
+            ProviderLoginStart { tool, store } => reply(self.provider_login_start(tool, store).await?),
+            ProviderLoginStatus { id } => reply(self.provider_login_status(&id)?),
+            ProviderLoginSubmit { id, code } => reply(self.provider_login_submit(&id, code)?),
+            ProviderLoginCancel { id } => {
+                self.provider_login_cancel(&id);
+                Ok(Value::Null)
+            }
             RoomDelete { id, confirmation_token } => {
                 reply(self.room_delete_owned_confirmed(id, confirmation_token).await?)
             }
@@ -3959,6 +3993,7 @@ impl Host {
             RoomRunnerState { id } => reply(self.room_runner_state(id)?),
             RoomRunnersList {} => reply(self.room_runners_list()?),
             RoomBackgroundCommandsList {} => reply(self.room_background_commands_list()),
+            RoomApprovalsList {} => reply(self.room_approvals_list()),
             QuitHeard { request } => {
                 self.quit_heard(request);
                 reply(())
@@ -4686,7 +4721,7 @@ mod tests {
     #[test]
     fn names_lists_every_command() {
         let names = names();
-        assert_eq!(names.len(), 346);
+        assert_eq!(names.len(), 352);
         for name in [
             "personal_push_info",
             "alfred_selection",
@@ -4725,6 +4760,11 @@ mod tests {
             "provider_key_set",
             "provider_key_remove",
             "provider_models",
+            "provider_login_list",
+            "provider_login_start",
+            "provider_login_status",
+            "provider_login_submit",
+            "provider_login_cancel",
             "finance_snapshot",
             "finance_keys_save",
             "finance_keys_remove",
@@ -4824,6 +4864,7 @@ mod tests {
         assert!(names.contains(&"room_plan_reset".to_string()));
         assert!(names.contains(&"room_runners_list".to_string()));
         assert!(names.contains(&"room_background_commands_list".to_string()));
+        assert!(names.contains(&"room_approvals_list".to_string()));
         assert!(names.contains(&"voice_capabilities".to_string()));
         assert!(names.contains(&"post_capabilities".to_string()));
         assert!(names.contains(&"room_stop_request".to_string()));

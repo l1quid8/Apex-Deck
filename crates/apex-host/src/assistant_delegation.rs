@@ -283,7 +283,7 @@ pub(crate) fn local_cost_inflight(assistant: &PersonalAssistant, settled: &[&str
 
 /// A saved daily limit is judged here from the live record, not from the policy
 /// hash, so changing it doesn't cancel queued work that still fits.
-fn standing_authority(assistant: &PersonalAssistant, project: &ProjectRef, profiles: &[apex_core::ParticipantConfig], mode: TaskMode, settled: &[&str]) -> Result<Option<crate::assistant_tasks::StandingHandoffAuthority>,String> {
+pub(crate) fn standing_authority(assistant: &PersonalAssistant, project: &ProjectRef, profiles: &[apex_core::ParticipantConfig], mode: TaskMode, settled: &[&str]) -> Result<Option<crate::assistant_tasks::StandingHandoffAuthority>,String> {
     if !crate::personal::permissions::full_access(assistant)
         || !assistant.projects.iter().any(|binding|binding.project==*project&&binding.tools==ProjectTools::Full) {return Ok(None)}
     // Starting work on the Always ask list stays a proposal for the user to start.

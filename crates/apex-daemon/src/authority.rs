@@ -175,7 +175,9 @@ pub fn command_needs(command: &Command) -> Need {
         ApiKeyStatus { .. } | ApiKeySave { .. } | ApiKeyRemove { .. } => Need::Never,
         // Keys by provider, not by name: a device can't name a key, read one back, or
         // send one anywhere but the address it was made for (`provider_connections`).
-        ProviderList {} | ProviderSave { .. } | ProviderRemove { .. } | ProviderKeySet { .. } | ProviderKeyRemove { .. } | ProviderModels { .. } => Need::Paired,
+        ProviderList {} | ProviderSave { .. } | ProviderRemove { .. } | ProviderKeySet { .. } | ProviderKeyRemove { .. } | ProviderModels { .. }
+        // A sign-in answers with a page and a code for it, never the login that results.
+        | ProviderLoginList {} | ProviderLoginStart { .. } | ProviderLoginStatus { .. } | ProviderLoginSubmit { .. } | ProviderLoginCancel { .. } => Need::Paired,
         OpenTarget { .. } => Need::Never,
         QuitHeard { .. } | QuitApp {} => Need::Never,
         // Fetch arbitrary addresses.
@@ -194,6 +196,7 @@ pub fn command_needs(command: &Command) -> Need {
         RoomRunnerState { .. } => Need::Paired,
         RoomRunnersList { .. } => Need::Paired,
         RoomBackgroundCommandsList {} => Need::Paired,
+        RoomApprovalsList {} => Need::Paired,
         FolderAccept { .. } => Need::Paired,
         FolderWithdraw { .. } => Need::Paired,
         TrustStatus {} => Need::Paired,
@@ -463,7 +466,10 @@ pub fn access_effect(command: &Command) -> AccessEffect {
         ApiKeyRemove { .. } => None,
         // Moving a provider takes saved agents to another address, whatever access they have.
         ProviderSave { id: Some(_), .. } => Raises,
-        ProviderList {} | ProviderSave { .. } | ProviderRemove { .. } | ProviderKeySet { .. } | ProviderKeyRemove { .. } | ProviderModels { .. } => None,
+        ProviderList {} | ProviderSave { .. } | ProviderRemove { .. } | ProviderKeySet { .. } | ProviderKeyRemove { .. } | ProviderModels { .. }
+        // A sign-in moves agents to another account, never to more access. Whoever has
+        // this user's socket could run the tool's own sign-in anyway.
+        | ProviderLoginList {} | ProviderLoginStart { .. } | ProviderLoginStatus { .. } | ProviderLoginSubmit { .. } | ProviderLoginCancel { .. } => None,
         RoomDelete { .. } => None,
         StartupFolders {} => None,
         AgentsDetect {} => None,
@@ -585,6 +591,7 @@ pub fn access_effect(command: &Command) -> AccessEffect {
         RoomRunnerState { .. } => None,
         RoomRunnersList { .. } => None,
         RoomBackgroundCommandsList {} => None,
+        RoomApprovalsList {} => None,
         QuitHeard { .. } => None,
         QuitApp {} => None,
         ModRead { .. } => None,
@@ -917,6 +924,11 @@ pub(crate) mod tests {
             ("provider_key_set", true, json!({ "id": "p-1", "baseUrl": "https://p.example/v1", "key": "k" })),
             ("provider_key_remove", true, json!({ "id": "p-1" })),
             ("provider_models", true, json!({ "id": "p-1" })),
+            ("provider_login_list", true, json!({})),
+            ("provider_login_start", true, json!({ "tool": "codex", "store": "person" })),
+            ("provider_login_status", true, json!({ "id": "l-1" })),
+            ("provider_login_submit", true, json!({ "id": "l-1", "code": "c" })),
+            ("provider_login_cancel", true, json!({ "id": "l-1" })),
             ("open_target", false, json!({ "target": "x" })),
             ("quit_heard", false, json!({ "request": 1 })),
             ("quit_app", false, json!({})),
@@ -967,6 +979,7 @@ pub(crate) mod tests {
             ("room_runner_state", true, json!({ "id": "mine" })),
             ("room_runners_list", true, json!({})),
             ("room_background_commands_list", true, json!({})),
+            ("room_approvals_list", true, json!({})),
             ("folder_accept", true, json!({ "path": "/tmp/p", "who": "user" })),
             ("folder_withdraw", true, json!({ "path": "/tmp/p" })),
             ("trust_status", true, json!({})),

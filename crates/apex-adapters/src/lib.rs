@@ -51,6 +51,7 @@ mod owned_process;
 mod phone_env;
 mod plan_cache;
 mod presets;
+pub mod provider_login;
 mod step_labels;
 mod work_feed;
 #[cfg(windows)]

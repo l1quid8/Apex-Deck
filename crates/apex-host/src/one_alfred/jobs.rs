@@ -1,5 +1,5 @@
-//! Staged One Alfred routing, home queue and target receipts. Only the native status
-//! adapter can dispatch a read. No production listener.
+//! Staged One Alfred routing, home queue and target receipts. Only the native
+//! adapter can admit signed thread actions. No production listener.
 use apex_provenance::alfred_membership::roster::work::Scope;
 use apex_provenance::{verify, Signed, DOMAIN};
 use ring::rand::{SecureRandom, SystemRandom};

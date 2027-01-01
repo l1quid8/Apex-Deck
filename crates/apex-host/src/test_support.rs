@@ -208,3 +208,43 @@ pub fn seed_alfred_status_thread(host: &Host, assistant: &str, thread: &str) -> 
         Ok(())
     })
 }
+
+/// A local, fully authorized workspace for the headless One Alfred trial.
+/// Only disposable hosts can change these fixture permissions.
+pub fn seed_alfred_worker(
+    host: &Host,
+    assistant: &str,
+    backend: serde_json::Value,
+) -> Result<(), String> {
+    if !isolated(host.data_dir()) {
+        return Err("Expected an isolated Alfred fixture".into());
+    }
+    let mut session = host.store().session()?.ok_or("Missing fixture project")?;
+    session["profiles"] = serde_json::json!([{
+        "id":"coder","display_name":"Coder","persona":"","access":"read","backend":backend
+    }]);
+    host.store().save_session(&session)?;
+    host.change_assistant(assistant, |a| {
+        a.workspace_config_version = Some(4);
+        a.profile.as_mut().unwrap().access = apex_core::Access::Full;
+        a.policy = Some(Default::default());
+        Ok(())
+    })
+}
+
+pub fn alfred_worker_threads(host: &Host) -> Result<Vec<apex_core::RoomSnapshot>, String> {
+    if !isolated(host.data_dir()) {
+        return Err("Expected an isolated Alfred fixture".into());
+    }
+    host.store()
+        .room_ids()?
+        .into_iter()
+        .filter(|id| id.starts_with("alfred-"))
+        .map(|id| {
+            host.store()
+                .room(&id)?
+                .map(|r| r.snapshot)
+                .ok_or_else(|| "Missing trial thread".into())
+        })
+        .collect()
+}

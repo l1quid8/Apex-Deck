@@ -250,3 +250,70 @@ test('the first open window’s unsaved file, or null', () => {
   assert.equal(unsavedFile(new Map([[1, 'a.md'], [2, 'b.md']]), (id) => id === 2), 'b.md');
   assert.equal(unsavedFile(new Map([[1, 'a.md']]), () => false), null);
 });
+
+/** The real last-window close handler and tray `onIdle` from main.mjs, with background mode as `background` says. */
+function backgroundQuitting({ popoutWindows, background }) {
+  const source = readFileSync(new URL('../desktop/main.mjs', import.meta.url), 'utf8');
+  const close = source.match(/win\.on\('close', \(event\) => \{\s*if \(folders\?\.background\(\)[\s\S]*?\n  \}\);/)?.[0];
+  const onIdle = source.match(/onIdle: \(\) => \{[\s\S]*?\n  \},/)?.[0];
+  assert.ok(close && onIdle);
+  const sent = [], warned = [], exposed = {};
+  const windows = new Map([[1, deckWindow(1, sent)]]);
+  const { handlers, exits } = quitting({
+    windows, popoutWindows, exposed,
+    systemQuitting: false,
+    folders: { shutdown() {}, background: () => background },
+    dialog: { showMessageBox: async (_win, options) => { warned.push(options.detail); } },
+    tail: `const entry = windows.get(1);
+      const win = { on: (_name, run) => { exposed.close = run; } };
+      ${close}
+      exposed.onIdle = ({ ${onIdle} }).onIdle;`,
+  });
+  const closeWindow = () => {
+    let prevented = false;
+    exposed.close({ preventDefault: () => { prevented = true; } });
+    return prevented;
+  };
+  return { handlers, exits, windows, sent, warned, closeWindow, onIdle: exposed.onIdle };
+}
+
+test('edits discarded with a closed pop-out don’t turn closing the last window into Quit', async () => {
+  const popout = { win: { id: 2 }, role: 'popout' };
+  const popoutWindows = new Map([[2, popout]]);
+  const { handlers, sent, warned, closeWindow } = backgroundQuitting({ popoutWindows, background: true });
+  await handlers.get('updates:unsavedEdit')(popout, 'plan.md');
+  popoutWindows.delete(2); // Leave: the page is gone without clearing its edit.
+  assert.equal(closeWindow(), false, 'the window just closes');
+  assert.deepEqual(sent, [], 'no quit question');
+  assert.deepEqual(warned, []);
+});
+
+test('edits discarded with a closed pop-out don’t keep Deck running once background mode ends', async () => {
+  const popout = { win: { id: 2 }, role: 'popout' };
+  const popoutWindows = new Map([[2, popout]]);
+  const { handlers, exits, windows, onIdle } = backgroundQuitting({ popoutWindows, background: false });
+  await handlers.get('updates:unsavedEdit')(popout, 'plan.md');
+  popoutWindows.delete(2);
+  windows.clear();
+  onIdle();
+  await new Promise((done) => setImmediate(done));
+  assert.deepEqual(exits, [0]);
+});
+
+test('an open pop-out’s unsaved edits still stop the last window closing in background mode', async () => {
+  const popout = { win: { id: 2 }, role: 'popout' };
+  const { handlers, warned, closeWindow } = backgroundQuitting({ popoutWindows: new Map([[2, popout]]), background: true });
+  await handlers.get('updates:unsavedEdit')(popout, 'plan.md');
+  assert.equal(closeWindow(), true, 'Deck stays open');
+  assert.deepEqual(warned, ['plan.md has unsaved changes in another Deck window. Save or discard them there first.']);
+});
+
+test('an open pop-out’s unsaved edits keep Deck running once background mode ends', async () => {
+  const popout = { win: { id: 2 }, role: 'popout' };
+  const { handlers, exits, windows, onIdle } = backgroundQuitting({ popoutWindows: new Map([[2, popout]]), background: false });
+  await handlers.get('updates:unsavedEdit')(popout, 'plan.md');
+  windows.clear();
+  onIdle();
+  await new Promise((done) => setImmediate(done));
+  assert.deepEqual(exits, []);
+});

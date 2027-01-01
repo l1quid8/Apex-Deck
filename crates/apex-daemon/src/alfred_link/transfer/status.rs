@@ -1,12 +1,12 @@
-//! Native read-only routing. A status exchange uses a separate
+//! Native signed work routing. A status exchange uses a separate
 //! protocol and exporter, never the ordinary pairing or transfer listener.
 use super::*;
 #[cfg(test)]
 use apex_host::one_alfred::status::Offer;
 pub use apex_host::one_alfred::status::Resolution;
 use apex_host::one_alfred::status::{
-    Admission, Channel as WorkChannel, Home as Queue, ResultStep, Schedule, Search, Ticket, Worker,
-    MAX_FRAME,
+    Admission, Channel as WorkChannel, Home as Queue, Pending, ResultStep, Schedule, Search,
+    Ticket, Worker, MAX_FRAME,
 };
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -15,6 +15,7 @@ use std::sync::Arc;
 pub enum Progress {
     Idle,
     Deferred,
+    Running,
     WaitingForComputer,
     Searched(Resolution),
     Advanced,
@@ -27,7 +28,18 @@ struct Rotation {
     last_ticket: Option<Ticket>,
     last_search: Option<Key>,
     prefer_work: bool,
+    scan: Scan,
+}
+
+#[derive(Default)]
+struct Scan {
     skipped: BTreeMap<Key, Resolution>,
+    // A fresh Stop gets a turn even if we already polled the running
+    // job in this scan. The ledger bounds the size of this list.
+    polled: Vec<(Ticket, bool)>,
+    failed: Vec<(Ticket, bool)>,
+    search_failed: bool,
+    error: Option<String>,
 }
 
 // Session owners supply connections oldest first. Prefer a replacement
@@ -167,27 +179,40 @@ impl<'a, F: FnMut(&mut Journal) -> Result<(), String>> Home<'a, F> {
         assistant: &str,
         connections: &[Connection],
     ) -> Result<Progress, String> {
-        let mut skipped = self
+        let mut scan = self
             .rotation
             .get_mut(assistant)
-            .map(|r| std::mem::take(&mut r.skipped))
+            .map(|r| std::mem::take(&mut r.scan))
             .unwrap_or_default();
         for _ in 0..DRAIN_LIMIT {
-            match self.step_once(assistant, connections, &mut skipped).await? {
-                Progress::Advanced | Progress::Searched(_) => (),
-                Progress::Idle if skipped.values().any(|r| *r == Resolution::Ambiguous) => {
+            // A refused peer must not stop the polling timer for a sibling.
+            // Skip only the failed exchange for this scan. Fail immediately
+            // on a local scheduling/authority error.
+            let before = scan.failed.len() + usize::from(scan.search_failed);
+            let step = self.step_once(assistant, connections, &mut scan).await;
+            let progress = match step {
+                Err(why) if scan.failed.len() + usize::from(scan.search_failed) > before => {
+                    scan.error = Some(why);
+                    continue;
+                }
+                other => other?,
+            };
+            match progress {
+                Progress::Advanced | Progress::Searched(_) | Progress::Running => (),
+                Progress::WaitingForComputer if !scan.polled.is_empty() => {
+                    return Ok(Progress::Running)
+                }
+                _ if scan.error.is_some() => return Err(scan.error.unwrap()),
+                Progress::Idle if scan.skipped.values().any(|r| *r == Resolution::Ambiguous) => {
                     return Ok(Progress::Searched(Resolution::Ambiguous))
                 }
-                Progress::Idle if !skipped.is_empty() => {
+                Progress::Idle if !scan.skipped.is_empty() => {
                     return Ok(Progress::Searched(Resolution::NoMatch))
                 }
                 other => return Ok(other),
             }
         }
-        self.rotation
-            .entry(assistant.to_owned())
-            .or_default()
-            .skipped = skipped;
+        self.rotation.entry(assistant.to_owned()).or_default().scan = scan;
         Ok(Progress::Yielded)
     }
 
@@ -200,9 +225,9 @@ impl<'a, F: FnMut(&mut Journal) -> Result<(), String>> Home<'a, F> {
         connections: &[Connection],
     ) -> Result<Progress, String> {
         if let Some(cursor) = self.rotation.get_mut(assistant) {
-            cursor.skipped.clear();
+            cursor.scan = Scan::default();
         }
-        self.step_once(assistant, connections, &mut BTreeMap::new())
+        self.step_once(assistant, connections, &mut Scan::default())
             .await
     }
 
@@ -210,16 +235,17 @@ impl<'a, F: FnMut(&mut Journal) -> Result<(), String>> Home<'a, F> {
         &mut self,
         assistant: &str,
         connections: &[Connection],
-        skipped: &mut BTreeMap<Key, Resolution>,
+        scan: &mut Scan,
     ) -> Result<Progress, String> {
         let last = self.rotation.get(assistant).and_then(|r| r.last_search);
         let Schedule {
-            waiting,
+            mut waiting,
             search,
             deferred,
-        } = self
-            .local
-            .access(|roster| self.queue.schedule(roster, assistant, last, skipped))?;
+        } = self.local.access(|roster| {
+            self.queue
+                .schedule(roster, assistant, last, &mut scan.skipped)
+        })?;
         if waiting.is_empty() && search.is_none() {
             self.rotation.remove(assistant);
             return Ok(if deferred {
@@ -229,14 +255,21 @@ impl<'a, F: FnMut(&mut Journal) -> Result<(), String>> Home<'a, F> {
             });
         }
         let cursor = self.rotation.entry(assistant.to_owned()).or_default();
-        if let Some(search) = search {
+        waiting.retain(|p| {
+            let key = (p.ticket, p.stopping);
+            !scan.polled.contains(&key) && !scan.failed.contains(&key)
+        });
+        let urgent = waiting
+            .iter()
+            .any(|p| p.stopping && connected(connections, &p.peer).is_some());
+        if let Some(search) = search.filter(|_| !urgent && !scan.search_failed) {
             let peers = search
                 .endpoints()
                 .map(|peer| connected(connections, peer))
                 .collect::<Option<Vec<_>>>();
             let has_work = waiting
                 .iter()
-                .any(|(_, peer)| connected(connections, peer).is_some());
+                .any(|p| connected(connections, &p.peer).is_some());
             if let Some(peers) = peers.filter(|_| !cursor.prefer_work || !has_work) {
                 let id = search.request();
                 cursor.last_search = Some(id);
@@ -249,48 +282,51 @@ impl<'a, F: FnMut(&mut Journal) -> Result<(), String>> Home<'a, F> {
                         _ => Err(String::from("Expected an Alfred search response")),
                     }
                 }))
-                .await?;
+                .await
+                .inspect_err(|_| scan.search_failed = true)?;
                 let result = self
                     .local
                     .access(|roster| self.queue.finish_search(roster, search, results))?;
                 if result != Resolution::Assigned {
-                    skipped.insert(id, result);
+                    scan.skipped.insert(id, result);
                 }
                 return Ok(Progress::Searched(result));
             }
         }
-        Ok(if self.advance(assistant, waiting, connections).await? {
-            Progress::Advanced
-        } else {
-            Progress::WaitingForComputer
-        })
+        self.advance(assistant, waiting, connections, scan).await
     }
 
     async fn advance(
         &mut self,
         assistant: &str,
-        mut waiting: Vec<(Ticket, Key)>,
+        mut waiting: Vec<Pending>,
         connections: &[Connection],
-    ) -> Result<bool, String> {
-        let (ticket, connection) = {
+        scan: &mut Scan,
+    ) -> Result<Progress, String> {
+        let (ticket, stopping, connection) = {
             let cursor = self.rotation.entry(assistant.to_owned()).or_default();
             if let Some(index) = waiting
                 .iter()
-                .position(|(t, _)| Some(*t) == cursor.last_ticket)
+                .position(|p| Some(p.ticket) == cursor.last_ticket)
             {
                 waiting.rotate_left(index + 1);
             }
+            waiting.sort_by_key(|p| !p.stopping);
             let Some(next) = waiting
                 .iter()
-                .find_map(|(ticket, peer)| connected(connections, peer).map(|c| (*ticket, c)))
+                .find_map(|p| connected(connections, &p.peer).map(|c| (p.ticket, p.stopping, c)))
             else {
-                return Ok(false);
+                return Ok(Progress::WaitingForComputer);
             };
             cursor.last_ticket = Some(next.0);
             cursor.prefer_work = false;
             next
         };
         let step = self.round_trip(connection, Some(ticket), None).await;
+        if matches!(step, Ok(ResultStep::Running)) {
+            scan.polled.push((ticket, stopping));
+            return Ok(Progress::Running);
+        }
         if !matches!(step, Ok(ResultStep::Pending)) {
             self.local.access(|roster| {
                 self.queue
@@ -298,8 +334,8 @@ impl<'a, F: FnMut(&mut Journal) -> Result<(), String>> Home<'a, F> {
                     .map(|_| ())
             })?;
         }
-        step?;
-        Ok(true)
+        step.inspect_err(|_| scan.failed.push((ticket, stopping)))?;
+        Ok(Progress::Advanced)
     }
 
     #[cfg(test)]
@@ -351,7 +387,7 @@ impl<'a, F: FnMut(&mut Journal) -> Result<(), String>> Home<'a, F> {
 
 pub struct Computer<'a, F> {
     local: Local<'a, F>,
-    host: &'a Host,
+    host: &'a Arc<Host>,
     assistant: &'a str,
     service: Installation<'a>,
     key: Installation<'a>,
@@ -364,7 +400,7 @@ impl<'a, F: FnMut(&mut Journal) -> Result<(), String>> Computer<'a, F> {
     /// Only the local installation can select first-join initialization.
     /// The worker and its boot identity survive every stream and reconnect.
     pub fn new(
-        host: &'a Host,
+        host: &'a Arc<Host>,
         store: &'a Mutex<Store<F>>,
         assistant: &'a str,
         service: Installation<'a>,
