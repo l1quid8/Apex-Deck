@@ -6,6 +6,7 @@ import path from 'node:path';
 import os from 'node:os';
 import { installProjectService } from '../desktop/projectDesktop.mjs';
 import { installMachineService } from '../desktop/machineDesktop.mjs';
+import { unsavedFile } from '../desktop/quit.mjs';
 import { runInNewContext } from 'node:vm';
 import { candidates, checkBinding, createPreparation } from '../desktop/projectBinding.mjs';
 import { createProjectBridge, taskStatus } from '../desktop/projectBridge.mjs';
@@ -329,7 +330,7 @@ async function projectTray(t, { platform = 'win32', broken, locked = false, seed
   const win = new EventEmitter();
   let asked = 0;
   runInNewContext(close, {
-    win, entry:{}, folders:desktop.folders, unsavedEdits:new Set(), gate:{confirmed:false},
+    win, entry:{}, folders:desktop.folders, unsavedEdits:new Map(), unsavedFile, openWindow:() => true, gate:{confirmed:false},
     windows:new Set([win]), askToQuit() { asked++; return true; },
   });
   return { ...desktop, tray, closeWindow() {
