@@ -236,6 +236,13 @@ fn validate_pipe(pipe: Option<&Value>) -> Result<(), String> {
                 if !op["prefix"].is_string() {
                     return Err("jsonLines needs a literal prefix (empty string for JSONL)".into());
                 }
+                if let Some(keys) = op.get("requireFields") {
+                    if keys.as_array().is_none_or(|fields| {
+                        fields.len() > 8 || fields.iter().any(|k| k.as_str().is_none_or(str::is_empty))
+                    }) {
+                        return Err("requireFields must list at most 8 nonempty field names".into());
+                    }
+                }
             }
             Some("latestBy") => {
                 if op["field"].as_str().is_none_or(str::is_empty)
@@ -778,6 +785,18 @@ fn filter(value: &Value, op: &Value) -> Result<Value, String> {
                 && !value.as_array().is_some_and(Vec::is_empty) {
                 return Err("no records matched. Check the literal prefix on a sample line".into());
             }
+            // An empty selection has no schema. Otherwise even a sparse
+            // field or explicit null establishes that the key exists.
+            if !rows.is_empty() {
+                for field in op["requireFields"].as_array().into_iter().flatten() {
+                    let key = field.as_str().ok_or("invalid field name")?;
+                    if !rows.iter().any(|row| row.get(key).is_some()) {
+                        return Err(format!(
+                            "no input row has field {field}. Check the exact key on a sample row"
+                        ));
+                    }
+                }
+            }
             Ok(Value::Array(rows))
         }
         Some("fieldEquals" | "fieldCompare") => {
@@ -896,6 +915,30 @@ fn filter(value: &Value, op: &Value) -> Result<Value, String> {
 #[cfg(test)]
 mod field_equals_tests {
     use super::*;
+
+    #[test]
+    fn filter_fields_only_require_presence_when_requested() {
+        let text = json!(r#"{"id":1,"rev":1,"flag":null}
+{"id":1,"rev":2}"#);
+        let parse = json!({"op":"jsonLines","prefix":"","requireFields":["flag"]});
+        let latest = json!({"op":"latestBy","field":"id","order":"rev"});
+        let is_null = json!({"op":"fieldEquals","field":"flag","value":null});
+        let stats = json!({"op":"stats","field":"id"});
+        for (ops, expected) in [
+            (json!([parse, is_null, stats]), json!({"count":1,"total":1})),
+            (json!([parse, latest, is_null, stats]), json!({"count":0,"total":0})),
+            (json!([{"op":"jsonLines","prefix":""},
+                    {"op":"fieldEquals","field":"unknown","value":true}, stats]),
+             json!({"count":0,"total":0})),
+        ] {
+            validate_pipe(Some(&ops)).unwrap();
+            assert_eq!(pipe(&text, Some(&ops)).unwrap(), expected);
+        }
+        for keys in [json!("x"), json!([null]), json!([""]), json!(vec!["x"; 9])] {
+            let ops = json!([{"op":"jsonLines","prefix":"","requireFields":keys}]);
+            assert!(validate_pipe(Some(&ops)).is_err());
+        }
+    }
 
     #[test]
     fn conditional_count_and_sum_preserve_types_and_skip_missing_fields() {

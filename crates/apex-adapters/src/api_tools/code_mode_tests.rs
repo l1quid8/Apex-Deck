@@ -1398,6 +1398,56 @@ async fn code_mode_aggregate_rejects_ambiguous_inputs_before_any_child_runs() {
 }
 
 #[tokio::test]
+async fn code_mode_filter_fields_distinguish_unknown_keys_from_empty_selections() {
+    let dir = scratch("aggregate-filter-fields");
+    std::fs::write(dir.join("data"), concat!(
+        "R {\"state\":\"posted\",\"n\":4,\"team\":1,\"note\":\"PRIVATE\"}\n",
+        "R {\"n\":6,\"team\":2}\n",
+    )).unwrap();
+    std::fs::write(dir.join("index"), "M {\"active\":false,\"file\":\"absent\"}\n").unwrap();
+    let tools = toolbox(&dir);
+    let answers = approver(Decision::Reject);
+    let mut turn = Turn::new(&tools, Access::Read, false, Access::Read, &answers, &|_| {});
+    for (conditions, expected) in [
+        (json!({"status":"posted"}), Value::Null),
+        (json!({"n":0,"status":"posted"}), Value::Null),
+        (json!({"state":"open"}), json!({"count":0,"total":0})),
+        (json!({"n":6,"state":"posted"}), json!({"count":0,"total":0})),
+        (json!({"state":"posted"}), json!({"count":1,"total":4})),
+    ] {
+        let spec = json!({"files":["data"],"prefix":"R ","where":conditions,
+                          "groupBy":"team","sum":"n","having":{"gt":0}});
+        let result = turn.run(&call("deck_code_mode", json!({"aggregate":spec}))).await;
+        let report: Value = serde_json::from_str(&result.text).unwrap();
+        assert!(!result.text.contains("PRIVATE"));
+        if expected.is_null() {
+            assert_eq!(report["status"], "partial", "{}", result.text);
+            assert!(report["outputError"].as_str().unwrap().contains("\"status\""));
+        } else {
+            assert_eq!(report["status"], "ok", "{}", result.text);
+        }
+        assert_eq!(report["output"], expected);
+    }
+    for key in ["enabled", "active"] {
+        let spec = json!({"manifest":{"path":"index","prefix":"M ","field":"file","where":{(key):true}},
+                          "prefix":"R ","where":{"state":"posted"},"sum":"n"});
+        let result = turn.run(&call("deck_code_mode", json!({"aggregate":spec}))).await;
+        let report: Value = serde_json::from_str(&result.text).unwrap();
+        if key == "enabled" {
+            assert_eq!(report["status"], "partial", "{}", result.text);
+            assert_eq!(report["steps"][1]["status"], "blocked");
+            assert!(report["steps"][1]["error"].as_str().unwrap().contains("\"enabled\""));
+            assert!(report["output"].is_null());
+        } else {
+            assert_eq!(report["status"], "ok");
+            assert_eq!(report["steps"][1]["items"], 0);
+            assert_eq!(report["output"], json!({"count":0,"total":0}));
+        }
+    }
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[tokio::test]
 async fn code_mode_aggregate_rejects_invalid_sources_instead_of_silent_zeroes() {
     let dir = scratch("aggregate-input-shape");
     std::fs::write(dir.join("data"), "S {\"id\":1,\"n\":3}\n").unwrap();

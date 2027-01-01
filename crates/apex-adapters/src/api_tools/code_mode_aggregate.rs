@@ -38,6 +38,9 @@ fn rows(spec: &Value) -> Result<Vec<Value>, String> {
         let fields = conditions
             .as_object()
             .ok_or("where must map field names to exact scalar values")?;
+        // Check every key against the original records, before latestBy
+        // or a different condition can discard its only occurrence.
+        pipe[0]["requireFields"] = json!(fields.keys().collect::<Vec<_>>());
         for (key, value) in fields {
             if key.is_empty() || value.is_array() || value.is_object() {
                 return Err("where must map field names to exact scalar values".into());

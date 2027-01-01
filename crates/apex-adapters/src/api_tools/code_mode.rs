@@ -38,7 +38,7 @@ pub(super) fn definition() -> Value {
             "For multi-file JSON records send just aggregate, e.g. ",
             r#"{"aggregate":{"glob":"meters/**/*.log","prefix":"USE ","where":{"day":true},"sum":"watts"}}. "#,
             "One source: glob, files (paths), or manifest {path,prefix,where?,field} with field naming the row's path key. ",
-            "Literal prefix before JSON (empty for JSONL). Missing files or no matching prefix gives partial. Optional latestBy {field,order} takes the highest numeric order per key BEFORE where (exact scalar matches, AND). ",
+            "Literal prefix before JSON (empty for JSONL). Missing files, unmatched prefix or unknown where keys give partial. latestBy {field,order} takes the highest numeric order per key BEFORE where (exact scalar matches, AND). ",
             "Returns count and optional total. groupBy returns groups. Adding having {gt:number} (also gte,lt,lte) returns count and total of qualifying group sums. ",
             "Up to 128 keys and 128 calls including discovery. ",
             "Alternatively send stages + output. Checked reads run four at a time. Writes require separate stages without forEach. ",
@@ -55,7 +55,7 @@ pub(super) fn definition() -> Value {
                 }), &["prefix"]),
                 "stages": {
                     "type":"array","minItems":1,"maxItems":128,
-                    "description":"[[call,...], ...] in dependency order. Ordinary file args. forEach accepts a list or earlier reference. In args use {$item:true,path?:[keys]}.",
+                    "description":"[[call,...], ...] in dependency order. forEach takes a list. For glob output use {\"$ref\":\"paths\",\"pipe\":[{\"op\":\"lines\"}]}. In args use {$item:true,path?:[keys]}.",
                     "items":{"type":"array","minItems":1,"maxItems":128,"items":object(json!({
                         "id":{"type":"string","pattern":"^[a-z0-9_-]{1,40}$"},
                         "tool":{"type":"string","enum":TOOLS},"forEach":{},"args":{"type":"object"}
