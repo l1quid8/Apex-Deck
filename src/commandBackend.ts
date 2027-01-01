@@ -241,6 +241,7 @@ export function commandBackend(transport: Transport, shell: Shell): Backend {
         hostNow: res && typeof res === "object" && typeof res.hostNow === "number" ? res.hostNow : Date.now(),
       }))
       .catch(() => ({ commands: {}, hostNow: Date.now() })),
+    roomApprovalsList: () => call("room_approvals_list", {}),
     roomRunnerStart: (roomId, _runnerId, revision, requestId, payload) => call("room_runner_start", { id: roomId, requestId, expectedRoomRevision:revision, runner: payload }),
     roomRunnerAction: (roomId, runnerId, revision, requestId, action) => call("room_runner_action", { id: roomId, runnerId, expectedRevision: revision, requestId, action }),
     onRoomEvent: (cb) => transport.listen<{ room: string; event: RoomEvent; recovery_seq?: number }>("room-event", (p) => cb(p.room, p.recovery_seq == null ? p.event : { ...p.event, recovery_seq: p.recovery_seq })),

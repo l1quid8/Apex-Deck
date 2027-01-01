@@ -3056,7 +3056,7 @@ async fn paired_reply_stop_checks_owner_event_and_original_request_atomically() 
     let invoke = |cmd: &str, args| f.host.call_from_confined_device(
         json!({"cmd":cmd,"args":args}),
         crate::Caller::in_process(apex_core::GeneratedUiCapability::Unsupported),
-        "paired-phone".into(), Arc::new(|| Ok(())),
+        "paired-phone".into(), 1, Arc::new(|| Ok(())),
     );
     let sent = invoke("personal_send_checked", json!({
         "assistantId":f.id, "expectedHostId":"vps-test", "afterEvent":0,

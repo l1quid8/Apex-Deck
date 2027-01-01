@@ -84,8 +84,8 @@ fn hash(bytes: &[u8]) -> String {
     format!("{:x}", Sha256::digest(bytes))
 }
 
-pub(super) fn progress(doc: &PersonalDocument) -> (Option<String>, usize) {
-    let state = doc.extra.get(INBOX);
+pub(super) fn progress(doc: &PersonalDocument, inbox: &str) -> (Option<String>, usize) {
+    let state = doc.extra.get(inbox);
     let key = state.and_then(|s| s["batch"].as_str()).map(String::from);
     let count = state
         .and_then(|s| s["parts"].as_array())
@@ -110,7 +110,9 @@ impl Authority {
     }
 
     pub(super) fn sign(&self, claim: Claim, page: Page) -> Result<Proof> {
-        let desktop = self.role == super::Role::Destination;
+        // A paired move may be controlled by the receiving desktop. Its
+        // attested submission has the smaller frame budget in either direction.
+        let desktop = self.role == super::Role::Destination || claim.plan.paired;
         let limit = if desktop {
             self.max_packet.min(DESKTOP_FRAME - COMMAND_RESERVE)
         } else {
@@ -217,7 +219,7 @@ impl Authority {
             return Err(INVALID.into());
         }
         let batch = proof.body.clone();
-        let (previous, count) = progress(doc);
+        let (previous, count) = progress(doc, &self.inbox);
         if index == 0 && previous.as_ref() != Some(&batch) {
             if expect.is_some() {
                 if let Some(old) = previous.as_deref() {
@@ -230,14 +232,16 @@ impl Authority {
                     }
                 }
             }
-            doc.extra
-                .insert(INBOX.into(), serde_json::json!({"batch":batch,"parts":[]}));
+            doc.extra.insert(
+                self.inbox.clone(),
+                serde_json::json!({"batch":batch,"parts":[]}),
+            );
             let projected = (encoded.len() + 8).saturating_mul(manifest.hashes.len());
             require_space(document_size(doc)?.saturating_add(projected))?;
         } else if previous.as_ref() != Some(&batch) || index != count {
             return Err(CHANGED.into());
         }
-        doc.extra.get_mut(INBOX).ok_or(INVALID)?["parts"]
+        doc.extra.get_mut(&self.inbox).ok_or(INVALID)?["parts"]
             .as_array_mut()
             .ok_or(INVALID)?
             .push(serde_json::Value::String(encoded.clone()));
@@ -277,11 +281,11 @@ impl Authority {
             serde_json::from_str(&proof.body).map_err(|_| INVALID)?
         } else {
             let manifest = self.signed_manifest(&proof, phase, preparing)?;
-            let (previous, count) = progress(doc);
+            let (previous, count) = progress(doc, &self.inbox);
             if previous != Some(proof.body.clone()) || count != manifest.hashes.len() {
                 return Err("The copy is incomplete. Resume the verified transfer.".into());
             }
-            let parts = doc.extra[INBOX]["parts"].as_array().ok_or(INVALID)?;
+            let parts = doc.extra[&self.inbox]["parts"].as_array().ok_or(INVALID)?;
             let mut bytes = vec![];
             for (part, digest) in parts.iter().zip(&manifest.hashes) {
                 let data = STANDARD

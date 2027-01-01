@@ -166,6 +166,7 @@ pub(crate) fn may_finish(a: &PersonalAssistant) -> bool {
 
 pub(crate) fn client_extra(a: &PersonalAssistant) -> serde_json::Map<String, serde_json::Value> {
     let mut extra = a.extra.clone();
+    extra.remove("ownerTransferCreator");
     extra.remove(SOURCE);
     extra.remove(IMPORTS);
     extra.remove(INBOX);
@@ -685,9 +686,12 @@ pub fn page(
                     agreement: route.agreement,
                 })
         },
-        |alfred, key| {
+        |alfred, key, index, withdrawals| {
             if roster.read_home()? != (alfred, key) || roster.current_until(now())?.is_none() {
                 return Err("Wrong Alfred history for this home or expired membership".into());
+            }
+            for manifest in index {
+                memory::check_withdrawals(roster, manifest, withdrawals)?;
             }
             Ok(())
         },
@@ -709,7 +713,7 @@ pub fn fixture_page(
         size,
         chat::ChatSelection::History,
         |_| true,
-        authorize,
+        |alfred, key, _, _| authorize(alfred, key),
     )
 }
 
@@ -728,7 +732,7 @@ pub fn exchange_page(
         2,
         chat::ChatSelection::Exact(message),
         |_| false,
-        authorize,
+        |alfred, key, _, _| authorize(alfred, key),
     )
 }
 
@@ -739,7 +743,7 @@ fn read_page(
     size: usize,
     selection: chat::ChatSelection,
     current_source: impl Fn(&Route) -> bool,
-    authorize: impl FnOnce([u8; 16], Key) -> Result<(), String>,
+    authorize: impl FnOnce([u8; 16], Key, &[Manifest], &[memory::Reconcile]) -> Result<(), String>,
 ) -> Result<Page, String> {
     let limit = if matches!(selection, chat::ChatSelection::Catchup) {
         2 * MAX_CATCHUP_EXCHANGES
@@ -842,7 +846,7 @@ fn read_page(
         .take(size)
         .map(|(_, _, row)| row.clone())
         .collect();
-    authorize(scope.alfred, scope.home)?;
+    authorize(scope.alfred, scope.home, &index, &withdrawals)?;
     Ok(Page {
         quotes,
         memories,

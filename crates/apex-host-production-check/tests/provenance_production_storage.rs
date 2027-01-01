@@ -159,7 +159,7 @@ async fn production_local_socket_cannot_grant_phone_authority_without_ui_receipt
         else { assert!(reply.get("ok").is_some(),"{reply}"); }
     }
     assert!(daemon.devices.get(&"ab".repeat(32)).is_none());
-    assert!(daemon.host.call_from_device(serde_json::json!({"cmd":"room_create","args":{"id":"forged","participants":[],"options":{"policy":"mention","max_bot_hops":0}}}),"ab".repeat(32),"cd".repeat(16),1,apex_host::GeneratedUiCapability::Unsupported).await.is_err());
+    assert!(daemon.host.call_from_device(serde_json::json!({"cmd":"room_create","args":{"id":"forged","participants":[],"options":{"policy":"mention","max_bot_hops":0}}}),"ab".repeat(32), 1,"cd".repeat(16),1,apex_host::GeneratedUiCapability::Unsupported).await.is_err());
     assert!(daemon.host.room_state("forged".into()).is_err());
     drop(writer);drop(reader); serving.abort(); let _=serving.await;
     daemon.host.shutdown(); drop(daemon); std::fs::remove_dir_all(root).unwrap();
@@ -214,7 +214,7 @@ async fn linux_phone_keeps_the_existing_host_command_gate() {
     use apex_host::GeneratedUiCapability;
     let root = std::env::temp_dir().join(format!("apex-linux-phone-gate-{}", std::process::id()));
     let host = Host::new(HostPaths { data: root.clone(), downloads: None }, tokio::runtime::Handle::current());
-    let call = |intent| host.call_from_device(intent, "ab".repeat(32), "cd".repeat(16), 1, GeneratedUiCapability::Unsupported);
+    let call = |intent| host.call_from_device(intent, "ab".repeat(32), 1, "cd".repeat(16), 1, GeneratedUiCapability::Unsupported);
     assert!(call(serde_json::json!({"cmd":"session_load","args":{}})).await.is_ok());
     let refused = call(serde_json::json!({"cmd":"room_create","args":{"id":"no-grant","participants":[],"options":{"policy":"mention","max_bot_hops":0}}})).await.unwrap_err();
     assert!(refused.contains("protected provenance receipt"), "{refused}");

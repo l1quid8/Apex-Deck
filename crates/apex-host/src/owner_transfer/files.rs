@@ -1,4 +1,4 @@
-use super::{Result, CHANGED, INVALID};
+use super::{Result, INVALID};
 use crate::{
     host::MAX_ATTACHMENT,
     personal::{EventSource, PersonalAssistant},
@@ -193,7 +193,12 @@ fn managed(
     ))
 }
 
-pub(super) fn list(host: &Host, a: &PersonalAssistant, history: &[Receipt]) -> Vec<Asset> {
+pub(super) fn list(
+    host: &Host,
+    a: &PersonalAssistant,
+    history: &[Receipt],
+    returning: Option<&str>,
+) -> Vec<Asset> {
     let Ok(dir) = directory(host, &a.id, false) else {
         return vec![];
     };
@@ -201,9 +206,11 @@ pub(super) fn list(host: &Host, a: &PersonalAssistant, history: &[Receipt]) -> V
     for message in a.messages.iter().filter(|m| m.role == "human") {
         for (line, marker) in message.text.lines().enumerate() {
             if !marker.starts_with("Attached ")
-                || history
-                    .iter()
-                    .any(|r| r.message_id == message.id && r.line == line)
+                || history.iter().any(|r| {
+                    Some(r.attempt.as_str()) == returning
+                        && r.message_id == message.id
+                        && r.line == line
+                })
             {
                 continue;
             }
@@ -279,7 +286,6 @@ pub(super) fn verify(files: &[Blob]) -> Result<()> {
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Install {
-    Validate,
     CheckReturn,
     Publish,
 }
@@ -337,17 +343,26 @@ fn link(text: &mut String, index: usize, new_line: &str) -> Result<()> {
     Ok(())
 }
 
-pub(super) fn install(
+pub(super) fn write(host: &Host, id: &str, files: &[Blob], mode: Install) -> Result<()> {
+    for file in files {
+        let (bytes, name) = file.decode()?;
+        let dir = directory(host, id, true)?;
+        save(&dir, &name, &bytes, mode)?;
+    }
+    Ok(())
+}
+
+/// Resolve links and validate receipts in memory, with no filesystem effects.
+pub(super) fn prepare(
     host: &Host,
     a: &mut PersonalAssistant,
     attempt: &str,
     files: &[Blob],
-    mode: Install,
 ) -> Result<Vec<Receipt>> {
     verify(files)?;
     let mut receipts = vec![];
     for file in files {
-        let (bytes, name) = file.decode()?;
+        let (_, name) = file.decode()?;
         let asset = &file.asset;
         let message = a
             .messages
@@ -374,16 +389,12 @@ pub(super) fn install(
             };
             link(text, asset.line, &marker)?;
         }
-        if mode != Install::Validate {
-            let dir = directory(host, &a.id, true)?;
-            save(&dir, &name, &bytes, mode)?;
-        }
         receipts.push(Receipt {
             attempt: attempt.into(),
             message_id: asset.message_id.clone(),
             line: asset.line,
             hash: asset.sha256.clone(),
-            bytes: bytes.len(),
+            bytes: asset.bytes,
         });
     }
     Ok(receipts)

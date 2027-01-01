@@ -33,6 +33,8 @@ const ENDED: &str = "The verified Alfred home session ended";
 mod changes;
 pub use changes::notify_home;
 
+type LiveGrant<'a> = &'a dyn Fn(&Endpoint, &apex_provenance::Signed) -> Result<(), String>;
+
 /// Installation inputs only. No serialized form, command, environment
 /// override or endpoint fallback. The caller owns the store across restarts.
 pub struct Joined<'a, F> {
@@ -43,11 +45,15 @@ pub struct Joined<'a, F> {
     pub roots: Roots,
     pub pinned_ssh: Key,
     pub assistant: &'a str,
+    pub(in crate::alfred_link) grant: LiveGrant<'a>,
 }
 
 #[derive(PartialEq, Eq)]
 struct Membership {
     head: Head,
+    // A listed computer can relay Off without contributing to this
+    // assistant. Keep it out of data access and queue synchronization.
+    suspension_peers: BTreeSet<Key>,
     sources: BTreeSet<Key>,
 }
 
@@ -77,7 +83,7 @@ impl Membership {
 }
 
 impl<F: FnMut(&mut Journal) -> Result<(), String>> Joined<'_, F> {
-    fn check(&self, endpoint: &Endpoint) -> Result<(), String> {
+    pub(super) fn check(&self, endpoint: &Endpoint) -> Result<(), String> {
         if endpoint.is_closed()
             || !self.owner.covers(&self.daemon.data)
             || !self.daemon.uses_linux_device_policy()
@@ -86,13 +92,13 @@ impl<F: FnMut(&mut Journal) -> Result<(), String>> Joined<'_, F> {
         }
         // The historical receipt is not authority. Check both signatures
         // against the independent pins and today's paired phone revision.
-        recover(
+        let receipt = recover(
             &self.daemon.devices,
             endpoint.secret_key(),
             self.roots,
             self.pinned_ssh,
         )?;
-        Ok(())
+        (self.grant)(endpoint, &receipt)
     }
 
     fn membership(&self, folder: &str) -> Result<Membership, String> {
@@ -110,6 +116,7 @@ impl<F: FnMut(&mut Journal) -> Result<(), String>> Joined<'_, F> {
                 }
                 Ok(Membership {
                     head: r.head(),
+                    suspension_peers: r.suspension_peers(),
                     sources: sources.into_keys().collect(),
                 })
             })
@@ -139,13 +146,12 @@ impl<F: FnMut(&mut Journal) -> Result<(), String>> Joined<'_, F> {
         let mut revoked = daemon.devices.subscribe();
         daemon.require_confinement().await?;
         updates.has_changed().map_err(|_| ENDED)?;
-        let (endpoint, membership, mut registration) = daemon
+        let endpoint = daemon
             .remote
-            .with_alfred(|endpoint, router| {
+            .with_alfred(|endpoint, _| {
                 self.check(endpoint)?;
-                let members = self.membership(folder)?;
-                let registration = router.register(endpoint, true)?;
-                Ok::<_, String>((endpoint.clone(), members, registration))
+                self.membership(folder)?;
+                Ok::<_, String>(endpoint.clone())
             })
             .await
             .ok_or(ENDED)??;
@@ -157,6 +163,21 @@ impl<F: FnMut(&mut Journal) -> Result<(), String>> Joined<'_, F> {
             roots: self.roots,
         };
         let mut service = service::Home::open(chat, self.assistant, endpoint.secret_key(), first)?;
+        // Never advertise the data protocols until the existing work ledger
+        // has opened. The endpoint can be replaced even under the same ID.
+        let (membership, mut registration) = daemon
+            .remote
+            .with_alfred(|current, router| {
+                updates.has_changed().map_err(|_| ENDED)?;
+                if !std::ptr::eq(current.secret_key(), endpoint.secret_key()) {
+                    return Err(ENDED.into());
+                }
+                self.check(current)?;
+                let members = self.membership(folder)?;
+                Ok::<_, String>((members, router.register(current, true)?))
+            })
+            .await
+            .ok_or(ENDED)??;
         let (queues, queue_feed) = watch::channel(Vec::new());
         let (workers, worker_feed) = watch::channel(Vec::new());
         let (readers, reader_feed) = watch::channel(Vec::new());
@@ -236,12 +257,7 @@ impl<F: FnMut(&mut Journal) -> Result<(), String>> Joined<'_, F> {
                 incoming = registration.pending.recv() => {
                     let link = incoming.ok_or(ENDED)?;
                     if link.alpn() == crate::alfred_link::ALPN {
-                        let peer = *link.remote_id().as_bytes();
-                        if peer == phone || membership.sources.contains(&peer) {
-                            changes.accept(link);
-                        } else {
-                            link.close(close::NOT_PAIRED.into(), b"");
-                        }
+                        changes.admit(link, phone, &membership.suspension_peers);
                         continue;
                     }
                     if !membership.allows(&link, phone) {

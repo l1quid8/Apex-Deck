@@ -1,5 +1,5 @@
 use apex_host::{
-    owner_transfer::{Identity, Role, Route},
+    owner_transfer::{DevicePeer, Identity, Pairing, Role, Route},
     Host,
 };
 use base64::{engine::general_purpose::STANDARD, Engine};
@@ -9,9 +9,20 @@ use std::{path::Path, sync::Arc};
 struct Peer {
     local: SecretKey,
     peer: PublicKey,
+    devices: Arc<crate::devices::Devices>,
 }
 
 impl Identity for Peer {
+    fn commit(
+        &self,
+        peer: Option<&DevicePeer>,
+        save: &mut dyn FnMut() -> Result<(), String>,
+    ) -> Result<(), String> {
+        match peer {
+            Some(peer) => self.devices.commit_move(&peer.id, peer.revision, save),
+            None => save(),
+        }
+    }
     fn sign(&self, bytes: &[u8]) -> String {
         STANDARD.encode(self.local.sign(bytes).to_bytes())
     }
@@ -83,7 +94,12 @@ fn route_config(
     serde_json::from_slice(&bytes).map(Some).map_err(|_| ())
 }
 
-pub(crate) fn configure(host: &Host, data: &Path, host_id: &str) {
+pub(crate) fn configure(
+    host: &Host,
+    data: &Path,
+    host_id: &str,
+    devices: Arc<crate::devices::Devices>,
+) {
     let configured = route_config(
         environment_allowed(),
         managed_route(),
@@ -91,8 +107,15 @@ pub(crate) fn configure(host: &Host, data: &Path, host_id: &str) {
     );
     if configured
         .and_then(|route| match route {
-            None => Ok(()),
-            Some(route) => enable(host, data, host_id, route),
+            None => {
+                enable_pairs(host, data, devices)?;
+                #[cfg(target_os = "linux")]
+                if recover_owner(host).is_err() {
+                    tracing::warn!("Agent owner recovery refused. Check the administrator grant and current pairing.");
+                }
+                Ok(())
+            },
+            Some(route) => enable(host, data, host_id, route, devices),
         })
         .is_err()
     {
@@ -102,7 +125,28 @@ pub(crate) fn configure(host: &Host, data: &Path, host_id: &str) {
     }
 }
 
-fn enable(host: &Host, data: &Path, host_id: &str, route: Route) -> Result<(), ()> {
+pub(crate) fn enable_pairs(
+    host: &Host,
+    data: &Path,
+    devices: Arc<crate::devices::Devices>,
+) -> Result<(), ()> {
+    host.enable_agent_locations(
+        Arc::new(DesktopPairs {
+            data: data.into(),
+            devices,
+        }),
+        crate::protocol::DEVICE_MAX_FRAME - 64 * 1024,
+    )
+    .map_err(|_| ())
+}
+
+fn enable(
+    host: &Host,
+    data: &Path,
+    host_id: &str,
+    route: Route,
+    devices: Arc<crate::devices::Devices>,
+) -> Result<(), ()> {
     if !data.join(crate::remote::KEY_FILE).is_file() {
         return Err(());
     }
@@ -124,13 +168,30 @@ fn enable(host: &Host, data: &Path, host_id: &str, route: Route) -> Result<(), (
     } else {
         return Err(());
     };
+    let identity = verified_peer(local, &route, id, peer, devices)?;
+    host.enable_owner_transfer(
+        role,
+        route,
+        Arc::new(identity),
+        crate::protocol::DEVICE_MAX_FRAME - 64 * 1024,
+    )
+    .map_err(|_| ())
+}
+
+fn verified_peer(
+    local: SecretKey,
+    route: &Route,
+    id: &str,
+    peer: &str,
+    devices: Arc<crate::devices::Devices>,
+) -> Result<Peer, ()> {
     let endpoint = peer.parse::<PublicKey>().map_err(|_| ())?;
     let client = route
         .client_endpoint_id
         .parse::<PublicKey>()
         .map_err(|_| ())?;
-    if local.public().to_string() != *id
-        || endpoint.to_string() != *peer
+    if local.public().to_string() != id
+        || endpoint.to_string() != peer
         || client.to_string() != route.client_endpoint_id
         || endpoint == local.public()
         || client == local.public()
@@ -138,17 +199,102 @@ fn enable(host: &Host, data: &Path, host_id: &str, route: Route) -> Result<(), (
     {
         return Err(());
     }
-    let identity = Arc::new(Peer {
+    Ok(Peer {
         local,
         peer: endpoint,
-    });
-    host.enable_owner_transfer(
-        role,
-        route,
-        identity,
-        crate::protocol::DEVICE_MAX_FRAME - 64 * 1024,
-    )
-    .map_err(|_| ())
+        devices,
+    })
+}
+
+struct DesktopPairs {
+    data: std::path::PathBuf,
+    devices: Arc<crate::devices::Devices>,
+}
+
+struct PairedIdentity {
+    signer: Peer,
+}
+
+const MOVE: &[u8] = b"apex-deck/paired-agent-move/v2\0";
+
+impl Identity for PairedIdentity {
+    fn sign(&self, bytes: &[u8]) -> String {
+        self.signer.sign(&[MOVE, bytes].concat())
+    }
+    fn verify_peer(&self, bytes: &[u8], signature: &str) -> bool {
+        self.signer.verify_peer(&[MOVE, bytes].concat(), signature)
+    }
+    fn attempt(&self) -> Result<String, String> {
+        self.signer.attempt()
+    }
+    fn commit(
+        &self,
+        peer: Option<&DevicePeer>,
+        save: &mut dyn FnMut() -> Result<(), String>,
+    ) -> Result<(), String> {
+        self.signer.commit(peer, save)
+    }
+}
+
+const CHANGED: &str = "The paired computer changed. Reconnect and review the move again.";
+
+#[cfg(target_os = "linux")]
+fn recover_owner(host: &Host) -> Result<(), String> {
+    use std::os::unix::fs::MetadataExt;
+    let path = Path::new("/etc/apex-deck/agent-owner.json");
+    if matches!(path.symlink_metadata(), Err(e) if e.kind() == std::io::ErrorKind::NotFound) {
+        return Ok(());
+    }
+    host.recover_agent_owner(|| {
+        let file = path.symlink_metadata().map_err(|_| CHANGED)?;
+        if !file.is_file() || file.nlink() != 1 {
+            return Err(CHANGED.into());
+        }
+        let bytes = apex_provenance::io::root_file_limit(path, 4096)?;
+        serde_json::from_slice(&bytes).map_err(|_| CHANGED.into())
+    })
+}
+
+impl Pairing for DesktopPairs {
+    #[cfg(target_os = "linux")]
+    fn recovery_uid(&self) -> Option<u32> {
+        // SAFETY: geteuid reads the daemon process identity, with no arguments.
+        Some(unsafe { libc::geteuid() })
+    }
+
+    fn commit_creation(
+        &self,
+        peer: &DevicePeer,
+        save: &mut dyn FnMut() -> Result<(), String>,
+    ) -> Result<(), String> {
+        self.devices.commit_move(&peer.id, peer.revision, save)
+    }
+
+    fn endpoint(&self, client: Option<&DevicePeer>) -> Result<String, String> {
+        if let Some(peer) = client {
+            self.devices
+                .commit_move(&peer.id, peer.revision, &mut || Ok(()))?;
+            if !self.data.join(crate::remote::KEY_FILE).is_file() {
+                return Err(CHANGED.into());
+            }
+        }
+        // Local setup can create its signing identity without opening a listener.
+        Ok(crate::remote::key(&self.data)?.public().to_string())
+    }
+
+    fn identity(&self, route: &Route, role: Role) -> Result<Arc<dyn Identity>, String> {
+        if !self.data.join(crate::remote::KEY_FILE).is_file() {
+            return Err(CHANGED.into());
+        }
+        let local = crate::remote::key(&self.data)?;
+        let (id, peer) = match role {
+            Role::Source => (&route.source_endpoint_id, &route.destination_endpoint_id),
+            Role::Destination => (&route.destination_endpoint_id, &route.source_endpoint_id),
+        };
+        let signer =
+            verified_peer(local, route, id, peer, self.devices.clone()).map_err(|_| CHANGED)?;
+        Ok(Arc::new(PairedIdentity { signer }))
+    }
 }
 
 #[cfg(test)]
@@ -200,20 +346,26 @@ mod tests {
 
     #[test]
     fn receipt_is_bound_to_the_existing_endpoint_and_identical_bytes() {
+        let devices = Arc::new(crate::devices::Devices::open(
+            &std::env::temp_dir().join(SecretKey::generate().public().to_string()),
+        ));
         let first = SecretKey::generate();
         let second = SecretKey::generate();
         let wrong = SecretKey::generate();
         let source = Peer {
             local: first.clone(),
             peer: second.public(),
+            devices: devices.clone(),
         };
         let destination = Peer {
             local: second.clone(),
             peer: first.public(),
+            devices: devices.clone(),
         };
         let other = Peer {
             local: second,
             peer: wrong.public(),
+            devices,
         };
         let body = b"apex-deck/alfred-owner-transfer/v1\0synthetic frozen receipt";
         let proof = source.sign(body);

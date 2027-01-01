@@ -18,6 +18,10 @@ const REPLY: &str = r#"{"reply":"An answer","task":{"argv":["noop"]}}"#;
 
 #[derive(Clone, Copy, PartialEq)]
 enum Scenario {
+    RestoredAssistant,
+    RestoredDuringCall,
+    RestoredMemory,
+    LostReservation,
     LostReceipt,
     Phone,
     Catchup,
@@ -251,7 +255,7 @@ async fn conversation(case: Scenario) {
         folder: "/home",
         roots,
     };
-    if case == Scenario::LocalApi {
+    if matches!(case, Scenario::LocalApi | Scenario::RestoredDuringCall) {
         pc.lock()
             .await
             .with_replica(1, "/source", roots, service.site, |roster| {
@@ -260,6 +264,8 @@ async fn conversation(case: Scenario) {
             })
             .unwrap();
         send().await;
+    }
+    if case == Scenario::LocalApi {
         // Fail before the transport exists. This known-unsent question
         // should be retrievable once the provider is available again.
         let unavailable = owner
@@ -379,6 +385,142 @@ async fn conversation(case: Scenario) {
         tool: Arc::new(|_| panic!("offered a tool")),
         execute: Arc::new(|_, _| panic!("executed an operation")),
     };
+    if case == Scenario::LostReservation {
+        let protected = Journal::open(&home_saved.0.borrow(), &roots.home).unwrap();
+        let failing = Mutex::new(
+            Store::new(protected, |journal| {
+                home_saved.0.replace(serde_json::to_vec(journal).unwrap());
+                Err("Lost durable dispatch acknowledgement".into())
+            })
+            .unwrap(),
+        );
+        let uncertain = HomeChat {
+            home: &dst,
+            store: &failing,
+            uid: 1,
+            folder: "/home",
+            roots,
+        };
+        release.notify_one();
+        assert!(uncertain.answer_next(&target, &tools).await.is_err());
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+        let reopened = home_saved.open(&roots.home);
+        let recovered = HomeChat {
+            store: &reopened,
+            ..owner
+        };
+        assert!(!recovered.answer_next(&target, &tools).await.unwrap());
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+        return;
+    }
+    if case == Scenario::RestoredMemory {
+        let backup = ["personal-assistants.json", "alfred-history-v1.json"].map(|name| {
+            let file = protected_fixture_path(&temp.0.join("home/saved-chats-v1").join(name));
+            let bytes = std::fs::read(&file).unwrap();
+            (file, bytes)
+        });
+        let fact = src
+            .personal_get(&id)
+            .unwrap()
+            .facts
+            .last()
+            .unwrap()
+            .id
+            .clone();
+        src.personal_memory_forget(&id, &fact).unwrap();
+        send().await;
+        drop((dst, home));
+        for (file, bytes) in backup {
+            std::fs::write(file, bytes).unwrap();
+        }
+        let restored = temp.reopen("home");
+        let reopened = home_saved.open(&roots.home);
+        let owner = HomeChat {
+            home: &restored,
+            store: &reopened,
+            uid: 1,
+            folder: "/home",
+            roots,
+        };
+        reopened
+            .try_lock()
+            .unwrap()
+            .with_replica(1, "/home", roots, Site::Home, |r| {
+                assert!(Handoff::joined_sources(&restored, &target, r).is_err());
+                assert!(
+                    apex_host::one_alfred::handoff::page(&restored, &target, 0, 10, r).is_err()
+                );
+                Ok(())
+            })
+            .unwrap();
+        release.notify_one();
+        assert!(owner
+            .answer_next(&target, &tools)
+            .await
+            .unwrap_err()
+            .contains("withdrawals"));
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+        return;
+    }
+    if matches!(
+        case,
+        Scenario::RestoredAssistant | Scenario::RestoredDuringCall
+    ) {
+        let file =
+            protected_fixture_path(&temp.0.join("home/saved-chats-v1/personal-assistants.json"));
+        dst.personal_configure(
+            &target,
+            serde_json::from_value(json!({
+                "budget":{"dailyLimitMicros":43,"unknownCostOk":true}
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let mut pending = Box::pin(owner.answer_next(&target, &tools));
+        if case == Scenario::RestoredDuringCall {
+            tokio::select! {
+                biased;
+                _ = &mut pending => panic!("Missing provider wait"),
+                _ = tokio::task::yield_now() => {}
+            }
+            assert_eq!(calls.load(Ordering::SeqCst), 1);
+        }
+        let before = std::fs::read(&file).unwrap();
+        release.notify_one();
+        assert!(pending.await.unwrap());
+        assert_eq!(dst.personal_get(&target).unwrap().costs[0].micros, Some(43));
+        if case == Scenario::RestoredDuringCall {
+            assert!(owner
+                .answer_next(&target, &tools)
+                .await
+                .unwrap_err()
+                .contains("permission to spend"));
+        }
+        drop((dst, home));
+        // A restore can return an already billed signed Send to Waiting.
+        // The home journal lives outside this ordinary app backup.
+        std::fs::write(file, before).unwrap();
+        let restored = temp.reopen("home");
+        let reopened = home_saved.open(&roots.home);
+        let owner = HomeChat {
+            home: &restored,
+            store: &reopened,
+            uid: 1,
+            folder: "/home",
+            roots,
+        };
+        // Accounting was restored too. Refuse subsequent spending even when
+        // the restored assistant has enough apparent budget to dispatch.
+        for _ in 0..2 {
+            assert!(owner
+                .answer_next(&target, &tools)
+                .await
+                .unwrap_err()
+                .contains("settlement"));
+        }
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        return;
+    }
     if matches!(
         case,
         Scenario::WithdrawBeforeBody
@@ -1032,6 +1174,26 @@ async fn phone_reads_only_the_published_exchange_beyond_the_first_page_until_rem
 #[tokio::test]
 async fn signed_send_lost_receipt_and_restarted_home_answer_once_without_acting() {
     conversation(Scenario::LostReceipt).await;
+}
+
+#[tokio::test]
+async fn restoring_acknowledged_withdrawals_blocks_shared_reads_and_model_context() {
+    conversation(Scenario::RestoredMemory).await;
+}
+
+#[tokio::test]
+async fn an_uncertain_dispatch_reservation_never_releases_the_prompt() {
+    conversation(Scenario::LostReservation).await;
+}
+
+#[tokio::test]
+async fn restoring_an_older_assistant_does_not_repeat_a_paid_send() {
+    conversation(Scenario::RestoredAssistant).await;
+}
+
+#[tokio::test]
+async fn restoring_an_inflight_call_cannot_erase_the_spending_limit_for_a_later_send() {
+    conversation(Scenario::RestoredDuringCall).await;
 }
 
 #[tokio::test]

@@ -224,6 +224,7 @@ pub(crate) mod participant_holds;
 
 mod command_wake_runtime;
 mod merged_task_folders_runtime;
+mod pending_approvals;
 mod pr_watch_runtime;
 mod thread_pulls_runtime;
 
@@ -289,6 +290,10 @@ pub struct Host {
     pub(crate) tool_inventory: crate::tool_inventory::ToolInventoryStore,
     ptys: PtyManager,
     pub(crate) rooms: Mutex<HashMap<String, RoomHandle>>,
+    /// Each thread's event counter, kept in memory across a close. Opened
+    /// again, it must not count from zero: a client would take its new events
+    /// for ones it already has.
+    room_recovery: Mutex<HashMap<String, Arc<Mutex<u64>>>>,
     /// Turn chains running now, counted until they have saved.
     chains: AtomicUsize,
     /// Set by a shell whose command line isn't a list of folders (the daemon).
@@ -321,7 +326,7 @@ pub struct Host {
     pub(crate) project_memory: crate::project_memory::ProjectMemory,
     pub(crate) monitor_wake: Arc<tokio::sync::Notify>,
     pub(crate) monitor_clock: Mutex<Option<tokio::task::JoinHandle<()>>>,
-    pub(crate) owner_transfer: std::sync::OnceLock<crate::owner_transfer::Authority>,
+    pub(crate) owner_transfer: std::sync::OnceLock<crate::owner_transfer::Mode>,
     pub(crate) personal_wake: Arc<tokio::sync::Notify>,
     pub(crate) responsibility_clock: Mutex<crate::personal_responsibilities::ResponsibilityClock>,
     pub(crate) personal_worker: Mutex<Option<tokio::task::JoinHandle<()>>>,
@@ -648,6 +653,7 @@ impl Host {
             tool_inventory,
             ptys: PtyManager::default(),
             rooms: Mutex::default(),
+            room_recovery: Mutex::default(),
             chains: AtomicUsize::new(0),
             startup: Mutex::new(None),
             assistant_tasks,
@@ -1984,12 +1990,12 @@ impl Host {
     /// This machine's saved bot profiles, or its detected agents on a
     /// headless box with none saved. Unredacted: never send these to a phone.
     pub fn chat_saved_profiles(&self) -> Result<Vec<ParticipantConfig>, String> {
-        self.chat_saved_profiles_from(&agents::detect())
+        self.chat_saved_profiles_from(None)
     }
 
     fn chat_saved_profiles_from(
         &self,
-        detected: &[agents::AgentInfo],
+        detected: Option<&[agents::AgentInfo]>,
     ) -> Result<Vec<ParticipantConfig>, String> {
         let mut raw_profiles: Vec<ParticipantConfig> = self
             .session()?
@@ -1999,6 +2005,13 @@ impl Host {
             .filter_map(|v| serde_json::from_value(v).ok())
             .collect();
         if raw_profiles.is_empty() {
+            // A transfer rechecks the selected profile for every part. Avoid
+            // running a login shell when saved profiles already suffice.
+            let fallback;
+            let detected = match detected {
+                Some(detected) => detected,
+                None => { fallback = agents::detect(); &fallback }
+            };
             for info in detected {
                 if !info.found {
                     continue;
@@ -2028,7 +2041,7 @@ impl Host {
         let path = agents::login_path();
         let detected = agents::detect();
         let profiles: Vec<serde_json::Value> = self
-            .chat_saved_profiles_from(&detected)?
+            .chat_saved_profiles_from(Some(&detected))?
             .into_iter()
             .map(|p| {
                 let check = apex_adapters::chat_profile_ok(&p, path.as_deref());
@@ -3020,11 +3033,12 @@ impl Host {
             }
         }
         self.tool_inventory.clear_room(&id);
+        let recovery = Arc::clone(self.room_recovery.lock().unwrap().entry(id.clone()).or_default());
         self.rooms.lock().unwrap().insert(
             id.clone(),
             RoomHandle {
                 checkout_action: Arc::default(),
-                recovery: Arc::default(),
+                recovery,
                 live: Arc::default(),
                 observation_revision: Arc::default(),
                 room: runtime.room(),

@@ -252,7 +252,7 @@ impl<F: FnMut(&mut Journal) -> Result<(), String>> Home<'_, F> {
         let (mut gate, mut output) = timeout(WAIT, self.prove(connection))
             .await
             .map_err(|_| "Alfred read proof timed out")??;
-        let history = self.access(|roster| {
+        let (history, withdrawals) = self.access(|roster| {
             let owner = roster.read_home()?;
             let authorize = |alfred, home| {
                 if owner != (alfred, home) {
@@ -267,7 +267,7 @@ impl<F: FnMut(&mut Journal) -> Result<(), String>> Home<'_, F> {
             };
             gate.checked(roster, Read::Chat, |_| Ok(()))?;
             gate.checked(roster, Read::Memory, |_| Ok(()))?;
-            Ok(history)
+            Ok((history, roster.withdrawn_count()))
         })?;
 
         let header = matches!(selection, Selection::Catchup).then(|| {
@@ -291,6 +291,9 @@ impl<F: FnMut(&mut Journal) -> Result<(), String>> Home<'_, F> {
                     .map_err(|_| "Alfred write failed")?;
                 let written = history.with_current(host, id, || {
                     self.access(|roster| {
+                        if !history.memories.is_empty() && withdrawals != roster.withdrawn_count() {
+                            return Err("Alfred memory changed during delivery".into());
+                        }
                         entry.write_locked(cx, &mut output.stream, bytes, &mut gate, roster)
                     })
                 })?;
@@ -314,6 +317,9 @@ impl<F: FnMut(&mut Journal) -> Result<(), String>> Home<'_, F> {
         // too, even for an empty page or a pause after the final data byte.
         history.with_current(host, id, || {
             self.access(|roster| {
+                if !history.memories.is_empty() && withdrawals != roster.withdrawn_count() {
+                    return Err("Alfred memory changed during delivery".into());
+                }
                 gate.checked(roster, Read::Chat, |_| Ok(()))?;
                 gate.checked(roster, Read::Memory, |_| {
                     let now = crate::devices::now_ms();

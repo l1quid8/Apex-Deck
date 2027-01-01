@@ -42,6 +42,8 @@ test('Memory and Settings route into the assistant main canvas', () => {
    assistantIdentityKey:JSON.stringify,openAssistantBrowser(){},openAlfredThread(){},openAlfredPlace:place=>opened.push(place),transferButton:()=>null};
  const render=()=>new Function(...Object.keys(scope),code)(...Object.values(scope));
  for(const enabled of [false,true]){
+   scope.canMove=enabled;
+   scope.moveAgent=ref=>{assert.equal(ref,owner);opened.push('move');};
    scope.transferButton=ref=>{assert.equal(ref,owner);return enabled && React.createElement('button');};
    const children=React.Children.toArray(render().props.children);
    assert.equal(children.some(child=>child.type==='button'),enabled);
@@ -51,8 +53,15 @@ test('Memory and Settings route into the assistant main canvas', () => {
    assert.equal(editors[0].props.backend,assistantBackend);
    assert.equal(editors[0].props.hostId,owner.hostId);
    editors[0].props.onOpenMemory();
+   selectedAssistant.home={};
+   const modern=React.Children.toArray(render().props.children);
+   assert.equal(modern.some(child=>child.type==='button'),false);
+   const action=modern.find(child=>child.type===AssistantEditor).props.onMove;
+   if(enabled) action();
+   else assert.equal(action,undefined);
+   delete selectedAssistant.home;
  }
- assert.deepEqual(opened,['memory','memory']);
+ assert.deepEqual(opened,['memory','memory','move']);
  scope.assistantBackend=null;
  assert.equal(render().props.role,'status');
 });

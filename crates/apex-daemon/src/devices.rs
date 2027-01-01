@@ -189,6 +189,21 @@ impl Devices {
         registry.devices.iter().find(|d| d.endpoint_id == id).cloned()
     }
 
+    /// Serialize a transfer save with revocation. The callback must not
+    /// re-enter the registry. Linux also requires its live confinement epoch.
+    #[cfg(feature = "remote")]
+    pub(crate) fn commit_move(&self, id: &str, revision: u64, save: &mut dyn FnMut() -> Result<(), String>) -> Result<(), String> {
+        self.with_current_pairing(id, |data, device, current| {
+            if current != revision {
+                return Err("Pairing changed during the move.".into());
+            }
+            if cfg!(target_os = "linux") {
+                crate::trust_host::check_device_epoch(data, device)?;
+            }
+            save()
+        })
+    }
+
     /// Keep a VPS enrollment check and its durable decision within the same
     /// device revision. The callback must not re-enter this registry.
     #[cfg(feature = "remote")]
@@ -196,6 +211,19 @@ impl Devices {
         &self,
         id: &str,
         use_current: impl FnOnce(&Path, &str, u64) -> Result<T, String>,
+    ) -> Result<T, String> {
+        self.with_current_pairing(id, |data, device, revision| {
+            crate::trust_host::check_device_epoch(data, device)?;
+            let epoch = device.confined_epoch.as_deref().ok_or("Missing pairing epoch")?;
+            use_current(data, epoch, revision)
+        })
+    }
+
+    #[cfg(feature = "remote")]
+    fn with_current_pairing<T>(
+        &self,
+        id: &str,
+        use_current: impl FnOnce(&Path, &Device, u64) -> Result<T, String>,
     ) -> Result<T, String> {
         let state = self.state.lock().map_err(|_| "Device list unavailable")?;
         let registry = state.as_ref().map_err(Clone::clone)?;
@@ -210,9 +238,7 @@ impl Devices {
             return Err("The saved device pairing changed".into());
         }
         let data = self.path.parent().ok_or("Missing host directory")?;
-        crate::trust_host::check_device_epoch(data, device)?;
-        let epoch = device.confined_epoch.as_deref().ok_or("Missing pairing epoch")?;
-        use_current(data, epoch, registry.revision(id))
+        use_current(data, device, registry.revision(id))
     }
 
     /// Everything, for `devices_list`.

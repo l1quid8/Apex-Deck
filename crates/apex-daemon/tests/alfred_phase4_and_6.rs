@@ -43,6 +43,9 @@ struct PeerIdentity {
     peer: PublicKey,
 }
 impl Identity for PeerIdentity {
+    fn commit(&self, _: Option<&apex_host::owner_transfer::DevicePeer>, save: &mut dyn FnMut() -> Result<(), String>) -> Result<(), String> {
+        save()
+    }
     fn sign(&self, bytes: &[u8]) -> String {
         STANDARD.encode(self.local.sign(bytes).to_bytes())
     }
@@ -932,6 +935,7 @@ async fn phase6_paired_owner_transfer_full_roundtrip_and_rollback_over_daemon_ip
 
     // 2. Enable matching route on both daemons with real Ed25519 signing/verification.
     let route = Route {
+        controller: None,
         source_host_id: src_daemon.host_id.clone(),
         source_endpoint_id: src_key.public().to_string(),
         source_assistant_id: src_asst.id.clone(),

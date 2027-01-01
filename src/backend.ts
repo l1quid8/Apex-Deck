@@ -298,6 +298,9 @@ export interface Backend extends ArtifactUpdateStore {
   /** Every room's active `task run` background commands, keyed by room id. Older
    *  hosts answer with an empty map instead of failing. */
   roomBackgroundCommandsList?(): Promise<{ commands: Record<string, import("./types").BackgroundCommand[]>; hostNow: number }>;
+  /** Pending approvals by room id, IDs only. Rejects when it can't be read;
+   *  ask only a host that advertises `room_approvals_v1`. */
+  roomApprovalsList?(): Promise<{ rooms: Record<string, { recovery_seq: number; approvals: { id: string; request: string }[] }> }>;
   roomRunnerStart?(id: string, runnerId: string, revision: number, requestId: string, payload: import("./runner/types.ts").RunnerStart): Promise<any>;
   roomRunnerAction?(roomId: string, runnerId: string, revision: number, requestId: string, action: any): Promise<any>;
   /** What going back to message `at` would put back. `bot` is set for a Retry on that bot's reply. */

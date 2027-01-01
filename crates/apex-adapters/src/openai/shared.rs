@@ -135,6 +135,16 @@ pub struct Handoff {
 
 impl Handoff {
     pub fn release(self) -> Result<(), String> {
+        self.release_after(|| Ok(()))
+    }
+
+    /// Avoid consuming a durable send reservation when the transport has
+    /// already expired. After reservation, even an uncertain handoff is final.
+    pub fn release_after(self, reserve: impl FnOnce() -> Result<(), String>) -> Result<(), String> {
+        if Instant::now() >= self.deadline || self.sender.is_closed() {
+            return Err(FAILED.into());
+        }
+        reserve()?;
         if Instant::now() >= self.deadline {
             return Err(FAILED.into());
         }

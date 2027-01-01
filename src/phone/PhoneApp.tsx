@@ -125,6 +125,7 @@ import { PullMark } from "../PullMark";
 import { watchThreadReconnect } from "./threadReconnect";
 import { openPhoneHost, type PhoneHost } from "../phoneBackend";
 import { watchBackgroundCommands } from "./watchBackgroundCommands";
+import { createApprovalTracker } from "./watchApprovals";
 import { PhoneTerminal } from "./PhoneTerminal";
 import { phoneShell } from "../phoneShell";
 import { giveBack, needsFirstQueueRead, queueHears, queueSync, queuedSticky, queuedViews, type QueuedView } from "../phoneQueue";
@@ -992,6 +993,12 @@ export function PhoneApp() {
   /** Active `task run` background commands per machine and thread. */
   const [bgCommands, setBgCommands] = useState<Record<string, readonly BackgroundCommand[]>>({});
   const bgWatchers = useRef(new Map<PhoneHost, ReturnType<typeof watchBackgroundCommands>>());
+  // Only the tracker writes `waiting`.
+  const [approvalTracker] = useState(() => createApprovalTracker((key, requests) => setWaiting((all) => {
+    const now = all[key] ?? [];
+    return now.length === requests.length && requests.every((request) => now.includes(request)) ? all : { ...all, [key]: requests };
+  })));
+  const approvalWatchers = useRef(new Map<PhoneHost, ReturnType<typeof approvalTracker.watch>>());
   /** Per-machine `hostNow - Date.now()` clock offset for background command timers. */
   const [bgHostOffset, setBgHostOffset] = useState<Record<string, number>>({});
   const watchingBots = useMemo(
@@ -1104,6 +1111,9 @@ export function PhoneApp() {
         setBusy(all => ({ ...all, [key]: active }));
       });
       stops.push(reconnect.dispose);
+      const approvals = approvalTracker.watch(host);
+      approvalWatchers.current.set(host, approvals);
+      stops.push(() => { approvals.stop(); approvalWatchers.current.delete(host); });
       const offscreenReads = new Map<string, ReturnType<typeof createRoomTotalsRefresh<RoomState>>>();
       stops.push(() => offscreenReads.forEach(read => read.dispose()));
       host.backend.onRoomEvent((id, event) => {
@@ -1133,8 +1143,7 @@ export function PhoneApp() {
           }
           void read.refresh();
         }
-        if (event.type === "approval_requested") setWaiting((all) => ({ ...all, [at]: [...(all[at] ?? []).filter((request) => request !== event.request), event.request] }));
-        if (event.type === "approval_resolved") setWaiting((all) => ({ ...all, [at]: (all[at] ?? []).filter((request) => request !== event.request) }));
+        approvals.hear(id, event);
       }).then((stop) => { if (live) stops.push(stop); else stop(); }).catch(() => {});
       const hostId = host.machine.id;
       const syncClock = (hostNow?: number) => {
@@ -1568,6 +1577,7 @@ export function PhoneApp() {
   const startRunner=({kind,objective,interval}:RunnerOffer)=>{
     if(!openPane||!openLink||!runnerBackend)return;
     const box=openKey??openPane.id;
+    const sent=draftFor(box).text;
     const text=objective.trim();
     if(!text){setNotice(kind==='goal'?'Type the outcome first, then start the goal.':'Type the prompt first, then start the loop.');return;}
     const arg=kind==='loop'?`${formatInterval(interval)} ${text}`:`start ${text}`;
@@ -1578,7 +1588,7 @@ export function PhoneApp() {
         if(result.confirmEnd){runnerClear.current=result.snapshot?.id??runner?.id??null;}
         if(result.message)setNotice(result.message);
         nameFromRun(openPane,text);
-        setDraft(box,{...draftFor(box),text:''});
+        clearCommand(box,sent);
         setRunnerMode(null);
       })
       .catch(error=>setNotice(words(error)));
@@ -1766,6 +1776,8 @@ export function PhoneApp() {
 
   const draftFor = (id: string) => drafts[id] ?? emptyDraft();
   const setDraft = (id: string, next: Draft) => setDrafts((all) => ({ ...all, [id]: next }));
+  /** Empty a box once its command has run. Words typed meanwhile stay, and so do its files and skills. */
+  const clearCommand = (id: string, sent: string) => setDrafts((all) => all[id]?.text === sent ? { ...all, [id]: { ...all[id], text: "" } } : all);
 
   useEffect(() => {
     const watch = deliveryRef.current!.watch(hosts.filter((host) => host.supports("chat_delivery_v1")).map((host) => ({ machine: { id: host.machine.id }, backend: host.backend, connection: host.connection })));
@@ -2735,6 +2747,7 @@ export function PhoneApp() {
     let unchanged: ReturnType<ParticipantQueues["activityGuard"]> | undefined;
     let holdsChanged = false;
     let applyBackground: ((state: RoomState) => void) | undefined;
+    let approvalRead: ReturnType<ReturnType<typeof approvalTracker.watch>["beginRoomRead"]> | undefined;
     const applyState = (state: RoomState) => {
       if (!live) return;
       tries = 0;
@@ -2747,7 +2760,7 @@ export function PhoneApp() {
       }
       void stepsLoader.refresh();
       const at = queueKey(openHostId, openPane.id);
-      setWaiting((all) => ({ ...all, [at]: state.approvals.map((card) => card.request) }));
+      approvalRead?.apply(state);
       setBusy((all) => ({ ...all, [at]: state.active }));
       applyBackground?.(state);
       const queue = queues.current.get(at);
@@ -2876,6 +2889,7 @@ export function PhoneApp() {
         trace.add(`${traceName}: loading`);
         try {
           applyBackground = bgWatchers.current.get(host)?.beginRoomRead(paneId);
+          approvalRead = approvalWatchers.current.get(host)?.beginRoomRead(paneId);
           const state = await whenSlow(chatHost || openPane.assistantTaskId
             ? (async () => ({ ...await (host.backend.roomState ? host.backend.roomState(paneId) : host.backend.call<RoomState>("room_state", { id: paneId })), live: true }))()
             : loadRoomState(host.backend, openPane.id, [], NEW_THREAD, openPath), SLOW_LOAD_MS, () => {
@@ -2904,6 +2918,7 @@ export function PhoneApp() {
       represented: representedRoomEvent,
       fail: (error) => {
         if (!live) return;
+        approvalRead?.cancel();
         // A lost connection is put right by reconnecting, which loads the thread again: keep saying Loading.
         const lost = error instanceof Error && error.message === LOST;
         setThreadLoad({ key: copyKey, failed: lost ? null : words(error) });
@@ -2933,7 +2948,7 @@ export function PhoneApp() {
       stop = unlisten;
       void recovery.refresh();
     }).catch((error) => { if (live) setNotice(words(error)); });
-    return () => { live = false; if (retryTimer) clearTimeout(retryTimer); holdRefresh.dispose(); recovery.dispose(); stop(); refreshSteps.current = () => {}; retryThreadLoad.current = () => {}; };
+    return () => { live = false; approvalRead?.cancel(); if (retryTimer) clearTimeout(retryTimer); holdRefresh.dispose(); recovery.dispose(); stop(); refreshSteps.current = () => {}; retryThreadLoad.current = () => {}; };
     // Reloading follows the open thread and that machine's connection, not every keystroke.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [openPane?.id, openPane?.assistantTaskId, openWorkspace?.id, openLink?.status, openHostId, openPath, cardSession]);
@@ -3136,9 +3151,9 @@ export function PhoneApp() {
             setRunnerMode(null);
           }
           if(result.started)nameFromRun(sentPane,result.started);
-          setDraft(sentBox,{...draft,text:''});return;
+          clearCommand(sentBox,draft.text);return;
         }
-        await runCommand(command, host, sentPane, notify, () => setDraft(sentBox, { ...draft, text: "" }));
+        await runCommand(command, host, sentPane, notify, () => clearCommand(sentBox, draft.text));
         return;
       }
       const paths: string[] = [];
@@ -3628,8 +3643,7 @@ export function PhoneApp() {
     const host = phoneHost(openLink.id);
     if (!host || openLink.status !== "online") throw new Error(downLine(openLink));
     await host.backend.roomDecide(openPane.id, request, approve, always);
-    const at = queueKey(openLink.id, openPane.id);
-    setWaiting((all) => ({ ...all, [at]: (all[at] ?? []).filter((item) => item !== request) }));
+    approvalWatchers.current.get(host)?.answered(openPane.id, request);
     setRoom((current) => current ? { ...current, approvals: current.approvals.filter((card) => card.request !== request) } : current);
   }
 
