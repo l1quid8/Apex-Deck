@@ -5,7 +5,8 @@ import fs from 'node:fs';
 import {createRequire} from 'node:module';
 import {assistantAppearance,createAssistantAppearance,projectIdentityKey,tryProjectIdentityKey} from '../src/assistantIdentity.ts';
 import {runtimeProfile,textModels,reconcileEffort,validateAssistantDraft,dirtyFields} from '../src/assistantWorkspaceModel.ts';
-import {providerEnabled,providerForConfig} from '../src/providers.ts';
+import {providerForConfig,savedAgentOn} from '../src/providers.ts';
+import {keepsProviders} from '../src/useProviders.ts';
 import {CALL_VOICES,defaultVoiceOf,readVoiceSettings} from '../src/voice/settings.ts';
 import {CALL_LOOKS,voiceLabel} from '../src/voice/callView.ts';
 import {AGENT_COLORS} from '../src/identicon.ts';
@@ -33,7 +34,7 @@ function mount(overrides={}){
  const hooks={useRef(initial){const i=cursor++;return states[i]??(states[i]={current:initial});},useState(initial){const i=cursor++;if(!(i in states))states[i]=typeof initial==='function'?initial():initial;return[states[i],value=>states[i]=typeof value==='function'?value(states[i]):value];},useMemo(fn){cursor++;return fn();},useEffect(fn,next){const i=cursor++;if(!deps[i]||next.some((v,j)=>v!==deps[i][j])){deps[i]=next;queued.push(()=>{cleanups[i]?.();cleanups[i]=fn();});}},useSyncExternalStore(sub,get){return get();}};
  const voiceController={subscribe:()=>()=>{},getState:()=>({status:'off',muted:false})};
  const Clock=()=>null;
- const bindings={isWindows:false,AssistantCapabilities,CALL_ENGINES,REALTIME_MODELS,REALTIME_VOICES,DEFAULT_REALTIME_MODEL,DEFAULT_REALTIME_VOICE,readRealtimeModel,readRealtimeVoice,realtimeVoiceLabel,assistantTextProvider,assistantRuntimeModels,foundProvider,loadAssistantRuntimeProviders,VoiceSampleButton,CALL_VOICES,defaultVoiceOf,readVoiceSettings,CALL_LOOKS,voiceLabel,React,...hooks,Avatar,HexColorPicker,PersonalPanels,PersonalBrowser,AssistantAvatarEditor,assistantAppearance,createAssistantAppearance,projectIdentityKey,tryProjectIdentityKey,runtimeProfile,textModels,reconcileEffort,validateAssistantDraft,dirtyFields,providerEnabled,providerForConfig,AGENT_COLORS,createAssistantAvatarApi:()=>undefined,assistantStatus,accessLabel,voiceController,Clock,useSyncExternalStore:hooks.useSyncExternalStore};
+ const bindings={isWindows:false,AssistantCapabilities,CALL_ENGINES,REALTIME_MODELS,REALTIME_VOICES,DEFAULT_REALTIME_MODEL,DEFAULT_REALTIME_VOICE,readRealtimeModel,readRealtimeVoice,realtimeVoiceLabel,assistantTextProvider,assistantRuntimeModels,foundProvider,loadAssistantRuntimeProviders,VoiceSampleButton,CALL_VOICES,defaultVoiceOf,readVoiceSettings,CALL_LOOKS,voiceLabel,React,...hooks,Avatar,HexColorPicker,PersonalPanels,PersonalBrowser,AssistantAvatarEditor,assistantAppearance,createAssistantAppearance,projectIdentityKey,tryProjectIdentityKey,runtimeProfile,textModels,reconcileEffort,validateAssistantDraft,dirtyFields,savedAgentOn,keepsProviders,providerForConfig,AGENT_COLORS,createAssistantAvatarApi:()=>undefined,assistantStatus,accessLabel,voiceController,Clock,useSyncExternalStore:hooks.useSyncExternalStore};
  const components=new Function(...Object.keys(bindings),'AlfredSettings','AlfredProvider','HomePageDesktop',`${compiled}\nreturn {AssistantEditor,AssistantCreator,AssistantWorkspace};`)(...Object.values(bindings),AlfredSettings,AlfredProvider,HomePageDesktop);
  return{props,calls,unmount(){cleanups.forEach(fn=>fn?.());},render(){
   cursor=0;

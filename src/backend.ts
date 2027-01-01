@@ -62,7 +62,7 @@ function demoProviders(): Pick<Backend, "providerList" | "providerSave" | "provi
     providerRemove: async (id) => { list = list.filter((item) => item.id !== id); heard.forEach((cb) => cb()); },
     providerKeySet: async (id) => change(id, { key: "saved" }),
     providerKeyRemove: async (id) => change(id, { key: "missing" }),
-    providerModels: async () => [],
+    providerModels: async () => [{ id: "demo-model" }, { id: "demo-model-mini" }],
     onProvidersChanged: async (cb) => { heard.add(cb); return () => { heard.delete(cb); }; },
   };
 }
