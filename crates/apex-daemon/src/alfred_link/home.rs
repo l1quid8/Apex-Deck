@@ -29,6 +29,8 @@ type Key = [u8; 32];
 
 mod router;
 pub(crate) use router::{route, Router};
+#[cfg(all(unix, any(target_os = "linux", test)))]
+pub mod activation;
 #[cfg(unix)]
 pub mod sessions;
 

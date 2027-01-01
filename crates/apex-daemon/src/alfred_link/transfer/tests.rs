@@ -23,7 +23,7 @@ const WINDOW: u32 = 256;
 const MEMORY: &str = "The sample is green.";
 const NEXT: Request = Request::Next { call_active: false };
 
-struct Temp(PathBuf);
+pub(in crate::alfred_link) struct Temp(pub(in crate::alfred_link) PathBuf);
 
 impl Drop for Temp {
     fn drop(&mut self) {
@@ -32,7 +32,7 @@ impl Drop for Temp {
 }
 
 impl Temp {
-    fn reopen(&self, name: &str) -> Arc<Host> {
+    pub(in crate::alfred_link) fn reopen(&self, name: &str) -> Arc<Host> {
         isolated_host_assuming_verified_ui(
             HostPaths {
                 data: self.0.join(name),
@@ -42,7 +42,7 @@ impl Temp {
         )
     }
 
-    fn machine(&self, name: &str) -> (Arc<Host>, String) {
+    pub(in crate::alfred_link) fn machine(&self, name: &str) -> (Arc<Host>, String) {
         self.machine_with_backend(name, json!({"kind":"agent","tool":"codex"}))
     }
 
@@ -84,7 +84,7 @@ impl Saved {
     }
 }
 
-async fn endpoint() -> Endpoint {
+pub(in crate::alfred_link) async fn endpoint() -> Endpoint {
     Endpoint::builder(presets::Minimal)
         .transport_config(
             QuicTransportConfig::builder()
@@ -107,7 +107,11 @@ async fn endpoint() -> Endpoint {
         .unwrap()
 }
 
-async fn dial(source: &Endpoint, home: &Endpoint, alpn: &[u8]) -> (Connection, Connection) {
+pub(in crate::alfred_link) async fn dial(
+    source: &Endpoint,
+    home: &Endpoint,
+    alpn: &[u8],
+) -> (Connection, Connection) {
     let addr = EndpointAddr::new(home.id()).with_ip_addr(home.bound_sockets()[0]);
     let (out, incoming) = timeout(WAIT, async {
         tokio::join!(source.connect(addr, alpn), async {
@@ -146,6 +150,18 @@ fn join_at(
     earlier: Option<(Installation<'_>, &mut Journal)>,
     home_folder: &str,
 ) -> ([u8; 16], Journal) {
+    join_for(service, phone, server, mobile, earlier, 1, home_folder)
+}
+
+pub(in crate::alfred_link) fn join_for(
+    service: Installation<'_>,
+    phone: Installation<'_>,
+    server: &mut Journal,
+    mobile: &mut Journal,
+    earlier: Option<(Installation<'_>, &mut Journal)>,
+    uid: u32,
+    home_folder: &str,
+) -> ([u8; 16], Journal) {
     let mut computer = Journal::new();
     let Site::Computer(device) = service.site else {
         panic!()
@@ -157,7 +173,7 @@ fn join_at(
         .alfred_replica(1, "/phone", phone.roots, Site::Phone)
         .unwrap();
     let mut home = server
-        .alfred_replica(1, home_folder, service.roots, Site::Home)
+        .alfred_replica(uid, home_folder, service.roots, Site::Home)
         .unwrap();
     let now = now_ms();
     while let Some(entry) = main.successor(pc.head()).unwrap() {
