@@ -2,6 +2,7 @@
 // `ssh` and the keys, agent and ~/.ssh/config already set up for it. Deck
 // never asks for or keeps a password.
 
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import { validPairedHost } from './hostPairing.mjs';
 import { attachCommand } from './sshBootstrap.mjs';
@@ -64,27 +65,60 @@ export function assertHostUnused(id, session, references) {
 
 const EMPTY = () => ({ version: 1, hosts: [], last: LOCAL });
 
-/** hosts.json: `{version: 1, hosts, last}`. Unknown fields are kept; hosts that fail `validHost` are dropped with a warning. */
+/** Read errors that a scanner, backup tool or busy disk can clear by itself. */
+const TEMPORARY = new Set(['EBUSY', 'EPERM', 'EACCES', 'EIO', 'EAGAIN', 'EMFILE', 'ENFILE']);
+/** The waits between reads: about two seconds in all. */
+const RETRY_WAITS = [100, 200, 400, 600, 700];
+
+/** Files this run must not write: what they hold was never read or preserved. */
+const blocked = new Set();
+/** Files holding entries that were left out, as read, until a backup is made. */
+const unsaved = new Map();
+
+const BLOCKED = "Your saved machines couldn't be read, so machines can't be changed until you restart Deck.";
+
+/** Throws when `file` must not be written, before anything else is changed. */
+export function assertSavable(file) {
+  if (blocked.has(file)) throw new Error(BLOCKED);
+}
+
+const unique = () => `${Date.now()}-${crypto.randomUUID().slice(0, 8)}`;
+
+/**
+ * hosts.json: `{version: 1, hosts, last}`. Unknown fields are kept; hosts that
+ * fail `validHost` are left out with a warning and counted in `skipped`.
+ * `failure` says why nothing was loaded: `unreadable` (saves are blocked), or
+ * `damaged` (moved to `aside`, else saves are blocked).
+ */
 export function loadHosts(file) {
+  blocked.delete(file);
+  unsaved.delete(file);
   let raw;
   try {
-    raw = fs.readFileSync(file, 'utf8');
+    raw = fs.readFileSync(file);
   } catch (e) {
     if (e.code === 'ENOENT') return { state: EMPTY(), warnings: [] };
-    return { state: EMPTY(), warnings: [`${file} could not be read: ${e.message}`] };
+    blocked.add(file);
+    return { state: EMPTY(), warnings: [`${file} could not be read: ${e.message}`], failure: { kind: 'unreadable', code: e.code } };
   }
   let saved;
   try {
-    saved = JSON.parse(raw);
+    saved = JSON.parse(raw.toString('utf8'));
     if (!saved || typeof saved !== 'object' || Array.isArray(saved)) throw new Error('not an object');
+    if (!Array.isArray(saved.hosts)) throw new Error('it has no list of machines');
   } catch (e) {
-    const aside = `${file}.unreadable-${Date.now()}`;
-    fs.renameSync(file, aside);
-    return { state: EMPTY(), warnings: [`${file} could not be read (${e.message}); it was moved to ${aside}.`] };
+    const aside = `${file}.unreadable-${unique()}`;
+    try {
+      fs.renameSync(file, aside);
+    } catch (moveError) {
+      blocked.add(file);
+      return { state: EMPTY(), warnings: [`${file} is damaged (${e.message}) and could not be moved: ${moveError.message}`], failure: { kind: 'damaged' } };
+    }
+    return { state: EMPTY(), warnings: [`${file} could not be read (${e.message}); it was moved to ${aside}.`], failure: { kind: 'damaged', aside } };
   }
   const warnings = [];
   const hosts = [];
-  for (const host of Array.isArray(saved.hosts) ? saved.hosts : []) {
+  for (const host of saved.hosts) {
     try {
       if (typeof host?.id !== 'string' || !host.id || host.id === LOCAL || hosts.some(h => h.id === host.id)) throw new Error('it has no unique id');
       hosts.push({ ...host, ...(host.transport === 'paired' ? validPairedHost(host, hosts.map(h => h.name)) : validHost(host, hosts.map((h) => h.name))) });
@@ -92,11 +126,40 @@ export function loadHosts(file) {
       warnings.push(`Left out the saved host ${JSON.stringify(host?.name ?? host?.id ?? '')}: ${e.message}`);
     }
   }
+  const skipped = saved.hosts.length - hosts.length;
+  if (skipped) unsaved.set(file, raw);
   const last = hosts.some((h) => h.id === saved.last) ? saved.last : LOCAL;
-  return { state: { ...saved, version: 1, hosts, last }, warnings };
+  return { state: { ...saved, version: 1, hosts, last }, warnings, ...(skipped ? { skipped } : {}) };
+}
+
+/** `loadHosts`, reading again for about two seconds while the error may clear. */
+export async function openHosts(file, { sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms)) } = {}) {
+  let result = loadHosts(file);
+  for (const wait of RETRY_WAITS) {
+    if (result.failure?.kind !== 'unreadable' || !TEMPORARY.has(result.failure.code)) break;
+    await sleep(wait);
+    result = loadHosts(file);
+  }
+  return result;
+}
+
+/** Copy what was read before the first write that would drop entries from it. */
+function backUp(file) {
+  const original = unsaved.get(file);
+  if (!original) return;
+  const backup = `${file}.backup-${unique()}`;
+  try {
+    fs.writeFileSync(backup, original, { mode: 0o600, flag: 'wx' });
+  } catch (e) {
+    try { fs.rmSync(backup, { force: true }); } catch { /* the original is still in place */ }
+    throw new Error(`Your saved machines couldn't be backed up, so they weren't changed: ${e.message}`);
+  }
+  unsaved.delete(file);
 }
 
 export function saveHosts(file, state) {
+  assertSavable(file);
+  backUp(file);
   const temp = `${file}.tmp-${process.pid}`;
   fs.writeFileSync(temp, JSON.stringify(state, null, 2) + '\n', { mode: 0o600 });
   fs.renameSync(temp, file);
