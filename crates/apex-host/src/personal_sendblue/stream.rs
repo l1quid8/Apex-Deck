@@ -588,13 +588,24 @@ impl Host {
     pub(crate) fn personal_sendblue_stream_tick(self: &Arc<Self>) {
         let mut task = self.sendblue_stream.task.lock().unwrap_or_else(|error| error.into_inner());
         let running = task.as_ref().is_some_and(|handle| !handle.is_finished());
-        let wanted = !self.sendblue_stream_lines().is_empty();
+        let lines = self.sendblue_stream_lines();
+        let wanted = !lines.is_empty();
+        // Unrelated work wakes this loop too. Recheck keys on a line change or
+        // a scheduled pass, without a Keychain read on every worker wake.
+        if running && wanted && !self.sendblue.due(now()) && self.sendblue.listeners.covers(&lines) {
+            return;
+        }
+        let ready = wanted && Keys::load().is_some();
+        self.sendblue.listeners.sync(
+            self.sendblue_listener_dir().as_deref(),
+            lines.iter().filter(|_| ready).map(|(line, _, _)| line.as_str()),
+        );
         if running && !wanted {
             if let Some(handle) = task.take() {
                 handle.abort();
             }
             self.sendblue_stream.mark_down();
-        } else if !running && wanted && Keys::load().is_some() {
+        } else if !running && ready {
             let owner = Arc::downgrade(self);
             *task = Some(self.runtime().spawn(run(owner)));
         }

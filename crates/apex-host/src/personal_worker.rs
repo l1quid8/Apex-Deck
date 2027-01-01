@@ -700,6 +700,8 @@ impl Host {
         let wake = self.personal_wake.clone();
         *self.personal_health.lock().unwrap() = health::Monitor::default();
         *worker = Some(self.runtime().spawn(async move {
+            // Release advertised lines on cancellation or panic, even if the daemon survives.
+            let _listeners = Host::sendblue_listener_guard(owner.clone());
             let mut jobs = tokio::task::JoinSet::new();
             // Keys held by each running job, so a panicked job still frees them.
             let mut held: HashMap<tokio::task::Id, Vec<String>> = HashMap::new();

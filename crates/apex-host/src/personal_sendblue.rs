@@ -35,6 +35,8 @@ use sha2::{Digest, Sha256};
 use crate::personal::{now, EventSource, EventState, Notice, PersonalAssistant, PersonalMessage, TaskStatus};
 use crate::Host;
 
+mod listeners;
+
 /// The live event stream: a doorbell for the poll, plus delivery and line health.
 pub(crate) mod stream;
 
@@ -140,6 +142,8 @@ pub struct Status {
     pub line_status: Option<String>,
     /// Set when the line is anything but online, in the panel's words.
     pub line_health_note: Option<String>,
+    /// A local duplicate listener warning, independent of Sendblue's line health.
+    pub line_warning: Option<String>,
     /// The newest delivery update for a reply: `DELIVERED`, `READ`, `ERROR`, …
     pub last_delivery_status: Option<String>,
     /// Why the newest failed reply didn't arrive; survives good polls.
@@ -374,6 +378,7 @@ pub(crate) struct Schedule {
     quick_at: AtomicU64,
     full_at: AtomicU64,
     pub(crate) presence: crate::personal_sendblue_presence::PresenceTracker,
+    listeners: listeners::Listeners,
 }
 
 /// Held for the length of one pass. A panic in the pass releases the flag on
@@ -1546,7 +1551,14 @@ impl Host {
         let host_id = assistant.host_id.clone();
         let here = local.is_some_and(|local| local == host_id);
         let line = self.sendblue_stream.line(&cfg.sendblue_number).filter(|_| here && cfg.enabled);
+        let connected = Keys::load().is_some();
+        let line_warning = if connected && here && cfg.enabled && cfg.ready() && self.sendblue_paused(assistant).is_none() {
+            self.sendblue.listeners.warning(self.sendblue_listener_dir().as_deref(), &cfg.sendblue_number)
+        } else {
+            None
+        };
         Status {
+            line_warning,
             stream_connected: here && cfg.enabled && self.sendblue_stream.connected(),
             line_status: line.as_ref().map(|line| line.status.clone()),
             line_health_note: line.and_then(|line| line.note),
@@ -1554,7 +1566,7 @@ impl Host {
             delivery_failure: state.delivery.last_failure.clone(),
             configured: cfg.ready(),
             enabled: cfg.enabled,
-            connected: Keys::load().is_some(),
+            connected,
             sendblue_number: cfg.sendblue_number.clone(),
             owner_number: cfg.owner_number.clone(),
             notices: cfg.notices,
