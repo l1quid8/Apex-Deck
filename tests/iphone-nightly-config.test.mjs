@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import yaml from 'js-yaml';
 import { classifyIphoneChanges } from '../scripts/ci-changes.mjs';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
@@ -79,15 +80,11 @@ test('iPhone CI workflow builds both Stable and Nightly schemes', () => {
 // `iphone` is a required check on main. A required check must report on every
 // pull request, so the workflow cannot use an `on.pull_request.paths` filter:
 // a workflow that never runs creates no check run and blocks the PR forever.
-// It gates the job instead and lets the check report `skipped`.
+// Skip the Mac jobs for unrelated changes and verify their results in the required check.
 test('iPhone CI skips the Mac build when no phone-related files changed', () => {
   const workflow = read('.github/workflows/iphone-build.yml');
   assert.ok(workflow.includes('phone: ${{ steps.filter.outputs.phone }}'));
-  assert.match(workflow, /needs: \[?[^\n\]]*\bchanges\b/, 'the iphone job must need the changes filter');
-  assert.ok(
-    workflow.includes("if: needs.changes.outputs.phone == 'true'"),
-    'the iphone job must be gated on the changes filter',
-  );
+  assert.equal(yaml.load(workflow).on.pull_request, null, 'report on every pull request');
 
   assert.match(
     workflow,

@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 import test from 'node:test';
@@ -28,7 +29,7 @@ test('iphone-build cancels superseded PR runs and keeps caches local on self-hos
   );
   assert.equal(parsed.concurrency?.['cancel-in-progress'], "${{ github.event_name == 'pull_request' }}");
 
-  const steps = parsed.jobs.iphone.steps;
+  const steps = parsed.jobs.build.steps;
   const cachedNode = steps.find((s) => s.uses?.startsWith('actions/setup-node@') && s.with?.cache === 'npm');
   const localNode = steps.find((s) => s.uses?.startsWith('actions/setup-node@') && !s.with?.cache);
   assert.equal(cachedNode?.if, "runner.environment != 'self-hosted'");
@@ -42,8 +43,53 @@ test('iphone-build cancels superseded PR runs and keeps caches local on self-hos
   assert.match(localSetup?.run ?? '', /npm_config_cache=/);
 });
 
+test('only the hosted Mac runs the phone Electron fixture, in parallel with the picked Mac', () => {
+  const { jobs } = yaml.load(read('.github/workflows/iphone-build.yml'));
+  const { electron, build } = jobs;
+  assert.equal(electron.needs, 'changes');
+  assert.equal(electron['runs-on'], 'macos-latest');
+  assert.deepEqual(build.needs, ['changes', 'pick-runner']);
+  assert.equal(build['runs-on'], '${{ fromJSON(needs.pick-runner.outputs.runner) }}');
+  for (const job of [electron, build]) assert.equal(job.if, "needs.changes.outputs.phone == 'true'");
+
+  const commands = (job) => job.steps.map((step) => step.run).join('\n');
+  const hosted = commands(electron);
+  assert.match(hosted, /npm ci/);
+  assert.match(hosted, /cargo build --locked .*--bin apex-daemon-fixture\s+node .*--test tests\/phone-computer-use\.test\.mjs/);
+  assert.doesNotMatch(commands(build), /apex-daemon-fixture|phone-computer-use/);
+  assert.match(commands(build), /--test tests\/phone-share-inbox\.test\.mjs/);
+});
+
+test('required iphone check rejects failed and unexpectedly skipped jobs', { skip: process.platform === 'win32' }, () => {
+  const { iphone, ...dependencies } = yaml.load(read('.github/workflows/iphone-build.yml')).jobs;
+  assert.equal(iphone.name ?? 'iphone', 'iphone');
+  assert.equal(iphone.if, 'always()');
+  assert.deepEqual([...iphone.needs].sort(), Object.keys(dependencies).sort());
+  const [check] = iphone.steps;
+  assert.deepEqual(check.env, {
+    CHANGES: '${{ needs.changes.result }}',
+    PHONE: '${{ needs.changes.outputs.phone }}',
+    PICKER: '${{ needs.pick-runner.result }}',
+    ELECTRON: '${{ needs.electron.result }}',
+    BUILD: '${{ needs.build.result }}',
+  });
+  const ready = { CHANGES: 'success', PHONE: 'true', PICKER: 'success', ELECTRON: 'success', BUILD: 'success' };
+  const unrelated = { ...ready, PHONE: 'false', PICKER: 'skipped', ELECTRON: 'skipped', BUILD: 'skipped' };
+  const status = (env) => spawnSync('bash', ['-e', '-c', check.run], { env }).status;
+  assert.equal(status(ready), 0);
+  assert.equal(status(unrelated), 0);
+  assert.equal(status({ ...unrelated, CHANGES: 'failure' }), 1);
+  assert.equal(status({ ...unrelated, PHONE: '' }), 1);
+  assert.equal(status({ ...unrelated, PHONE: 'true' }), 1);
+  for (const job of ['PICKER', 'ELECTRON', 'BUILD']) {
+    for (const result of ['failure', 'cancelled', 'skipped']) {
+      assert.equal(status({ ...ready, [job]: result }), 1, `${job} ${result}`);
+    }
+  }
+});
+
 test('iphone-build discards Xcode build data left by an interrupted run', () => {
-  const { steps } = yaml.load(read('.github/workflows/iphone-build.yml')).jobs.iphone;
+  const { steps } = yaml.load(read('.github/workflows/iphone-build.yml')).jobs.build;
   const indexOf = (name) => steps.findIndex((s) => s.name?.startsWith(name));
   const discard = indexOf('Discard Xcode build data');
   const complete = indexOf('Mark Xcode build data as complete');
