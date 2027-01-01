@@ -715,6 +715,7 @@ pub(crate) async fn run(
         output_tokens,
         cost_micros: None,
         cost_estimated: false,
+        cut_off: None,
     })
 }
 

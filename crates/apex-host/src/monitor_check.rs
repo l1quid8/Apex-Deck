@@ -73,6 +73,10 @@ pub(crate) async fn reason_reply(config: ParticipantConfig, request: TurnRequest
     .await
     .map_err(|_| "ApexAgent check timed out.".to_string())?
     .map_err(|error| error.to_string())
+    .and_then(|reply| match reply.cut_off {
+        Some(cut_off) => Err(cut_off.error().into()),
+        None => Ok(reply),
+    })
 }
 
 /// The check's JSON, also when a model wraps it in a code fence or a
@@ -1107,5 +1111,15 @@ mod tests {
         assert_eq!(findings.len(), 1);
         assert_eq!(findings[0].id, first.id);
         assert_eq!(findings[0].status, "resolved");
+    }
+}
+
+#[cfg(test)]
+mod cut_off_tests {
+    #[tokio::test]
+    async fn a_cut_off_check_is_an_error() {
+        let profile = crate::assistant_inference::tests::cut_off_profile().await;
+        let result = super::reason(profile, Default::default()).await;
+        assert_eq!(result.unwrap_err(), apex_core::CutOff::Length.error());
     }
 }

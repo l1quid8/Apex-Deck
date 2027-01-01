@@ -1212,6 +1212,7 @@ fn random_token() -> String {
             output_tokens: outcome.output_tokens,
             cost_micros: outcome.cost_micros,
             cost_estimated: false,
+            cut_off: None,
         })
     }
 

@@ -1209,6 +1209,9 @@ impl Room {
                 if let Some(cached) = reply.cached_input_tokens { let totals = self.usage.entry(id.clone()).or_default(); totals.cached_input = Some(totals.cached_input.unwrap_or(0).saturating_add(cached)); }
                 on_event(RoomEvent::Usage { id: id.clone(), input_tokens: reply.input_tokens, output_tokens: reply.output_tokens, cached_input_tokens: reply.cached_input_tokens, cost_micros: reply.cost_micros, cost_estimated: reply.cost_estimated });
             }
+            if let Some(cut_off) = reply.cut_off {
+                return Err(cut_off.error().to_string());
+            }
             let summary = reply.text.trim();
             if summary.is_empty() || summary.eq_ignore_ascii_case(PASS_TOKEN) {
                 return Err(format!("{} did not write a summary", summarizer.config().display_name));
@@ -1328,6 +1331,9 @@ impl Room {
                         cost_micros: reply.cost_micros,
                         cost_estimated: reply.cost_estimated,
                     });
+                }
+                if let Some(cut_off) = reply.cut_off {
+                    return Err(cut_off.error().to_string());
                 }
                 let picks = curation::parse_picks(&reply.text, &offered).map_err(|_| {
                     format!(
@@ -1950,13 +1956,16 @@ impl Room {
             }
             Ok(reply) => {
                 self.record_usage(id, &reply, on_event);
-                let text = reply.text.trim();
+                let saved = reply.saved_text();
+                let text = saved.trim();
                 if text.is_empty() || text.eq_ignore_ascii_case(PASS_TOKEN) {
                     on_event(RoomEvent::Passed { id: id.clone() });
                     return Vec::new();
                 }
                 let configs = self.configs();
-                let addressed = match parse_mentions(text, &configs) {
+                // A cut-off reply wakes nobody: what it asked may be incomplete.
+                let mentions = if reply.cut_off.is_some() { MentionTarget::None } else { parse_mentions(text, &configs) };
+                let addressed = match mentions {
                     // A copy answers only when named, never to @all.
                     MentionTarget::Everyone => configs.iter().filter(|c| !self.is_agent_copy(&c.id) || crate::names(text, c)).map(|c| c.id.clone()).collect(),
                     MentionTarget::Some(ids) => ids,
@@ -2066,7 +2075,7 @@ impl Room {
                 let outcome = Self::interruptible(participant.as_ref(), request, self.stop.clone(), &progress, &approver).await;
                 self.changes.extend(made.into_inner().unwrap());
                 if self.stopped() {
-                    if let Ok(reply) = outcome { if !reply.text.trim().is_empty() && reply.text != "[Interrupted]" { self.push(Speaker::Bot(id.clone()), reply.text, on_event); } }
+                    if let Ok(reply) = outcome { let text = reply.saved_text(); if !text.trim().is_empty() && text != "[Interrupted]" { self.push(Speaker::Bot(id.clone()), text, on_event); } }
                     return None;
                 }
                 note(self.settle(id, shown, outcome, on_event));
@@ -2104,7 +2113,7 @@ impl Room {
             self.changes.extend(made.into_inner().unwrap());
             if self.stopped() {
                 for (id, outcome) in outcomes {
-                    if let Ok(reply) = outcome { if !reply.text.trim().is_empty() && reply.text != "[Interrupted]" { self.push(Speaker::Bot(id), reply.text, on_event); } }
+                    if let Ok(reply) = outcome { let text = reply.saved_text(); if !text.trim().is_empty() && text != "[Interrupted]" { self.push(Speaker::Bot(id), text, on_event); } }
                 }
                 return None;
             }
@@ -2227,7 +2236,7 @@ mod approver_tests {
         let id = ParticipantId::new("bot");
         let events = Mutex::new(Vec::new());
         room.settle(&id, 0, Ok(Reply {
-            text: "picture".into(), input_tokens: None, output_tokens: None, cost_micros: Some(40_000), cost_estimated: true, cached_input_tokens: None,
+            text: "picture".into(), input_tokens: None, output_tokens: None, cost_micros: Some(40_000), cost_estimated: true, cached_input_tokens: None, cut_off: None,
         }), &|event| events.lock().unwrap().push(event));
         let totals = room.usage()[&id];
         assert_eq!((totals.estimated_cost_micros, totals.cost_micros, totals.turns), (40_000, 0, 1), "a quote is an estimate, not reported spend");
@@ -2241,7 +2250,7 @@ mod approver_tests {
         let id = ParticipantId::new("bot");
         let events = Mutex::new(Vec::new());
         room.settle(&id, 0, Ok(Reply {
-            text: "reply".into(), input_tokens: None, output_tokens: None, cost_micros: Some(1_000_000), cost_estimated: false, cached_input_tokens: None,
+            text: "reply".into(), input_tokens: None, output_tokens: None, cost_micros: Some(1_000_000), cost_estimated: false, cached_input_tokens: None, cut_off: None,
         }), &|event| events.lock().unwrap().push(event));
         assert_eq!(room.usage()[&id].cost_micros, 1_000_000);
         assert!(events.lock().unwrap().iter().any(|event| matches!(event, RoomEvent::Usage { input_tokens: None, output_tokens: None, cost_micros: Some(1_000_000), .. })));
@@ -2252,7 +2261,7 @@ mod approver_tests {
     impl Participant for CostOnlyParticipant {
         fn config(&self) -> &ParticipantConfig { &self.config }
         async fn respond(&self, _request: TurnRequest, _on_delta: crate::participant::DeltaSink<'_>) -> Result<Reply, ParticipantError> {
-            Ok(Reply { text: "summary".into(), input_tokens: None, output_tokens: None, cost_micros: Some(2_000_000), cost_estimated: false, cached_input_tokens: None })
+            Ok(Reply { text: "summary".into(), input_tokens: None, output_tokens: None, cost_micros: Some(2_000_000), cost_estimated: false, cached_input_tokens: None, cut_off: None })
         }
     }
 
