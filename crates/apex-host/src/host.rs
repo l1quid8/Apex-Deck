@@ -321,7 +321,7 @@ pub struct Host {
     pub(crate) project_memory: crate::project_memory::ProjectMemory,
     pub(crate) monitor_wake: Arc<tokio::sync::Notify>,
     pub(crate) monitor_clock: Mutex<Option<tokio::task::JoinHandle<()>>>,
-    pub(crate) owner_transfer: std::sync::OnceLock<crate::owner_transfer::Authority>,
+    pub(crate) owner_transfer: std::sync::OnceLock<crate::owner_transfer::Mode>,
     pub(crate) personal_wake: Arc<tokio::sync::Notify>,
     pub(crate) responsibility_clock: Mutex<crate::personal_responsibilities::ResponsibilityClock>,
     pub(crate) personal_worker: Mutex<Option<tokio::task::JoinHandle<()>>>,
@@ -1982,12 +1982,12 @@ impl Host {
     /// This machine's saved bot profiles, or its detected agents on a
     /// headless box with none saved. Unredacted: never send these to a phone.
     pub fn chat_saved_profiles(&self) -> Result<Vec<ParticipantConfig>, String> {
-        self.chat_saved_profiles_from(&agents::detect())
+        self.chat_saved_profiles_from(None)
     }
 
     fn chat_saved_profiles_from(
         &self,
-        detected: &[agents::AgentInfo],
+        detected: Option<&[agents::AgentInfo]>,
     ) -> Result<Vec<ParticipantConfig>, String> {
         let mut raw_profiles: Vec<ParticipantConfig> = self
             .session()?
@@ -1997,6 +1997,13 @@ impl Host {
             .filter_map(|v| serde_json::from_value(v).ok())
             .collect();
         if raw_profiles.is_empty() {
+            // A transfer rechecks the selected profile for every part. Avoid
+            // running a login shell when saved profiles already suffice.
+            let fallback;
+            let detected = match detected {
+                Some(detected) => detected,
+                None => { fallback = agents::detect(); &fallback }
+            };
             for info in detected {
                 if !info.found {
                     continue;
@@ -2026,7 +2033,7 @@ impl Host {
         let path = agents::login_path();
         let detected = agents::detect();
         let profiles: Vec<serde_json::Value> = self
-            .chat_saved_profiles_from(&detected)?
+            .chat_saved_profiles_from(Some(&detected))?
             .into_iter()
             .map(|p| {
                 let check = apex_adapters::chat_profile_ok(&p, path.as_deref());

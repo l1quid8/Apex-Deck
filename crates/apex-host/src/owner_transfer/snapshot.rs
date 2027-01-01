@@ -2,8 +2,9 @@ use super::{Plan, Result, Summary};
 use crate::{
     alfred::policy::{self, Attention, Brief, Policy, Preference},
     personal::{
-        now, Budget, Counters, DecisionStatus, EventSource, EventState, Fact, OpPhase,
-        PersonalAssistant, PersonalEvent, PersonalMessage, QuietHours, ScheduleStatus,
+        now, Budget, CostEntry, CostSource, Counters, DecisionStatus, EventSource, EventState,
+        Fact, OpPhase, PersonalAssistant, PersonalEvent, PersonalMessage, QuietHours,
+        ScheduleStatus,
     },
     Host,
 };
@@ -26,6 +27,11 @@ pub(super) struct Copy {
     last_brief_day: u64,
     context_budget_chars: u64,
     budget: Budget,
+    // Older, fixed routes sign a different snapshot. Never change its digest.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    charges: Option<Vec<Charge>>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    workers: WorkerSpend,
     conversation_from: u64,
     counters: Counters,
     messages: Vec<PersonalMessage>,
@@ -33,6 +39,76 @@ pub(super) struct Copy {
     facts: Vec<Fact>,
     history: BTreeMap<String, History>,
     receipts: super::Receipts,
+}
+
+#[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct Charge {
+    at: u64,
+    micros: Option<u64>,
+    source: CostSource,
+}
+
+// The task ledger stays on its machine. Remember the committed amount
+// for each previous owner without exporting task identities or prompts.
+const WORKERS: &str = "ownerTransferWorkerSpend";
+type WorkerSpend = BTreeMap<String, WorkerDay>;
+
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct WorkerDay {
+    day: u64,
+    micros: u64,
+}
+
+fn owner(a: &PersonalAssistant) -> Result<String> {
+    super::digest(&(&a.host_id, &a.id))
+}
+
+fn saved_workers(a: &PersonalAssistant) -> Result<WorkerSpend> {
+    a.extra
+        .get(WORKERS)
+        .map(WorkerSpend::deserialize)
+        .transpose()
+        .map(Option::unwrap_or_default)
+        .map_err(|_| super::INVALID.into())
+}
+
+pub(crate) fn carried_worker_cost(a: &PersonalAssistant, day: u64) -> u64 {
+    if !a.extra.contains_key(WORKERS) {
+        return 0;
+    }
+    let (Ok(here), Ok(entries)) = (owner(a), saved_workers(a)) else {
+        return u64::MAX;
+    };
+    entries
+        .iter()
+        .filter(|(id, cost)| **id != here && cost.day == day)
+        .fold(0u64, |total, (_, cost)| total.saturating_add(cost.micros))
+}
+
+impl Charge {
+    fn from_cost(entry: &CostEntry) -> Self {
+        Self {
+            at: entry.at,
+            micros: entry.micros,
+            source: entry.source.clone(),
+        }
+    }
+
+    fn portable(&self) -> CostEntry {
+        CostEntry {
+            at: self.at,
+            purpose: "prior use".into(),
+            kind: "text".into(),
+            source: self.source.clone(),
+            micros: self.micros,
+            input_tokens: None,
+            output_tokens: None,
+            bytes_out: 0,
+            endpoint: super::PREVIOUS_MACHINE.into(),
+        }
+    }
 }
 
 #[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -65,6 +141,12 @@ struct Effect {
 pub(super) fn check_drain(host: &Host, a: &PersonalAssistant) -> Result<()> {
     if a.archived_at.is_some() {
         return Err("Restore the archived assistant before starting a move.".into());
+    }
+    if crate::one_alfred::handoff::quiet(a) || crate::one_alfred::handoff::has_history(a) {
+        return Err(
+            "This agent is part of a shared Alfred session. Resolve sharing before moving it."
+                .into(),
+        );
     }
     if a.privacy.local_only || !a.privacy.allowed_endpoints.is_empty() {
         return Err(
@@ -176,7 +258,47 @@ fn transcript(text: &str) -> String {
 }
 
 impl Copy {
-    pub(super) fn read(a: &PersonalAssistant) -> Result<Self> {
+    pub(super) fn portable_history(a: &PersonalAssistant) -> Result<String> {
+        let copy = Self::read(a, true)?;
+        super::digest(&(&copy.messages, &copy.events, &copy.facts))
+    }
+
+    pub(super) fn capture(host: &Host, a: &PersonalAssistant, paired: bool) -> Result<Self> {
+        let mut copy = Self::read(a, paired)?;
+        // A stopped owner must reproduce its signed digest even after midnight.
+        if paired && a.archived_at.is_none() {
+            let id = owner(a)?;
+            let day = a.local_day_start(now());
+            let reference = crate::personal_workspace::AssistantRef {
+                host_id: a.host_id.clone(),
+                assistant_id: a.id.clone(),
+            };
+            let micros = host
+                .assistant_tasks
+                .standing_spent_or_reserved(&reference, day);
+            copy.workers.remove(&id);
+            if micros > 0 {
+                copy.workers.insert(id, WorkerDay { day, micros });
+            }
+        }
+        Ok(copy)
+    }
+
+    pub(super) fn save_workers(&self, a: &mut PersonalAssistant) -> Result<()> {
+        if self.charges.is_some() {
+            if self.workers.is_empty() {
+                a.extra.remove(WORKERS);
+            } else {
+                a.extra.insert(
+                    WORKERS.into(),
+                    serde_json::to_value(&self.workers).map_err(|_| super::INVALID)?,
+                );
+            }
+        }
+        Ok(())
+    }
+
+    fn read(a: &PersonalAssistant, paired: bool) -> Result<Self> {
         let policy = a.policy.clone().unwrap_or_default();
         let events = a
             .events
@@ -306,6 +428,12 @@ impl Copy {
             last_brief_day: policy.last_brief_day,
             context_budget_chars: a.context_budget_chars,
             budget: a.budget.clone(),
+            charges: paired.then(|| a.costs.iter().map(Charge::from_cost).collect()),
+            workers: if paired {
+                saved_workers(a)?
+            } else {
+                WorkerSpend::new()
+            },
             conversation_from: a.conversation_from,
             counters: a.counters.clone(),
             messages,
@@ -318,6 +446,21 @@ impl Copy {
     }
 
     pub(super) fn verify(&self) -> Result<()> {
+        if self.charges.is_none() && !self.workers.is_empty() {
+            return Err(super::INVALID.into());
+        }
+        if let Some(charges) = &self.charges {
+            // Avatar reservations may legitimately extend beyond MAX_COSTS.
+            // The framed document and transfer limits still apply.
+            if charges
+                .iter()
+                .filter_map(|c| c.micros)
+                .try_fold(0u64, u64::checked_add)
+                .is_none()
+            {
+                return Err("Could not verify prior spending.".into());
+            }
+        }
         let messages = ids(
             self.messages.iter().map(|m| m.id.as_str()),
             "pm-",
@@ -430,6 +573,9 @@ impl Copy {
         mut profile: ParticipantConfig,
     ) -> Result<PersonalAssistant> {
         self.verify()?;
+        if self.charges.is_some() != plan.paired {
+            return Err(super::INVALID.into());
+        }
         profile.access = apex_core::Access::Read;
         profile.persona.clear();
         apex_adapters::assistant_profile_ok(&profile)?;
@@ -446,16 +592,47 @@ impl Copy {
             "previousMachineHistory".into(),
             serde_json::to_value(&self.history).map_err(|_| "Could not save the prior history.")?,
         );
-        let checked = Self::read(&a)?;
+        if let Some(charges) = &self.charges {
+            a.costs = charges.iter().map(Charge::portable).collect();
+        }
+        self.save_workers(&mut a)?;
+        let checked = Self::read(&a, plan.paired)?;
         if checked != *self {
             return Err("The copy differs from the original.".into());
         }
         Ok(a)
     }
 
-    pub(super) fn restore(&self, a: &mut PersonalAssistant) -> Result<()> {
+    // The destination committed this exact portable snapshot. Keep enriched
+    // local rows, event/request receipts, fact links and deletion markers.
+    pub(super) fn fold_history(&self, a: &mut PersonalAssistant) {
+        let mut portable = self.messages.iter();
+        a.messages.retain(|m| portable.next() != Some(m));
+        for (event, saved) in a.events.iter_mut().zip(&self.events) {
+            if event == saved {
+                if let EventSource::Human { text, .. } = &mut event.source {
+                    text.clear();
+                }
+            }
+        }
+        for (fact, saved) in a.facts.iter_mut().zip(&self.facts) {
+            if fact.text == saved.text {
+                fact.text.clear();
+            }
+        }
+    }
+
+    pub(super) fn restore(
+        &self,
+        a: &mut PersonalAssistant,
+        paired: bool,
+        folded: bool,
+    ) -> Result<()> {
         self.verify()?;
-        let old = Self::read(a)?;
+        if self.charges.is_some() != paired {
+            return Err(super::INVALID.into());
+        }
+        let old = Self::read(a, paired)?;
         if old
             .history
             .iter()
@@ -486,8 +663,31 @@ impl Copy {
                 "A counter or a memory change is missing. Both copies remain read-only.".into(),
             );
         }
+        if old
+            .workers
+            .iter()
+            .any(|(id, value)| self.workers.get(id) != Some(value))
+        {
+            return Err("The returned worker spending history is incomplete.".into());
+        }
         let mut merged = a.clone();
         self.apply(&mut merged);
+        self.save_workers(&mut merged)?;
+        if let (Some(before), Some(after)) = (&old.charges, &self.charges) {
+            // Preserve local detail, append only new spending. The normal cost
+            // ledger may have rotated through MAX_COSTS while away.
+            let overlap = (0..=before.len().min(after.len()))
+                .rev()
+                .find(|&n| before[before.len() - n..] == after[..n])
+                .unwrap_or(0);
+            if overlap < before.len() && after.len() < crate::personal::MAX_COSTS {
+                return Err("The returned spending history is incomplete.".into());
+            }
+            merged.costs.drain(..before.len() - overlap);
+            merged
+                .costs
+                .extend(after[overlap..].iter().map(Charge::portable));
+        }
         if old
             .receipts
             .files
@@ -503,6 +703,8 @@ impl Copy {
         }
         super::save_receipts(&mut merged, &self.receipts)?;
         for event in &a.events {
+            let receipt_only = folded
+                && matches!(&event.source, EventSource::Human { text, view_context: None } if text.is_empty());
             if let Some(other) = merged
                 .events
                 .iter_mut()
@@ -511,9 +713,19 @@ impl Copy {
                 if other.id != event.id || other.request_id != event.request_id {
                     return Err("The machines disagree about a saved message receipt.".into());
                 }
-                *other = event.clone();
+                if !receipt_only {
+                    *other = event.clone();
+                }
             } else {
-                merged.events.push(event.clone());
+                let mut retained = event.clone();
+                if receipt_only {
+                    // A settled event can age out while away. Keep its request
+                    // identity without recreating an empty human prompt.
+                    retained.source = EventSource::Internal {
+                        what: "completed on previous machine".into(),
+                    };
+                }
+                merged.events.push(retained);
             }
         }
         for message in &mut merged.messages {

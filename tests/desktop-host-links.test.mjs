@@ -236,3 +236,185 @@ test('task responses, moves and setup require the live full pairing, verified ho
   assert.equal(trySend(gen, cancel), false);
   assert.deepEqual(sent, [answer, cancel, stop, chat, ...setup, ...workActions]);
 });
+
+test('the installed move checks both live generations, desktop identity and target before and after issuing a receipt',async()=>{
+  const {verifiedLink,checkWelcome}=await import('../desktop/hostIdentity.mjs');
+  const entry={id:'desk',daemonHostId:'computer',hostEndpointId:'pin',transport:'paired',tier:'full'};
+  const route={sourceHostId:'this-machine',destinationHostId:'computer',destinationEndpointId:'pin',clientEndpointId:'controller'};
+  const request={step:'inspectRoute',route};
+  const writes=[];
+  const pool=mod.createHostLinks({
+    open:(id,handlers)=>verifiedLink({
+      remote:id==='local'?null:entry,handlers,accept:welcome=>checkWelcome(undefined,welcome),
+      open:async callbacks=>({send(line){
+        const frame=JSON.parse(line);
+        if(frame.cmd!=='hello') {writes.push(frame);return;}
+        callbacks.onLine(JSON.stringify({id:1,ok:{host_id:id==='local'?'this-machine':'computer',protocol:1,
+          capabilities:['alfred_return_preview_v1','alfred_paired_setup_v1','alfred_agent_location_v1'],access:{tier:'full'}}}));
+      },close(){}}),
+    }),emit(){},
+  });
+  async function connect(id) {
+    const gen=await pool.connect(1,id);
+    pool.send(1,id,gen,JSON.stringify({id:1,cmd:'hello'}));
+    return gen;
+  }
+  const local=await connect('local');
+  let current=entry;
+  const bind=(client='controller')=>pool.bindAgentMove(1,'local',local,request,()=>[current],()=>client);
+  assert.throws(()=>bind(),/changed/);
+  const stop={step:'cancelOffer',route,targetId:'alfred-offer'};
+  const offline=req=>pool.bindAgentMove(1,'local',local,req,()=>[],()=> 'controller');
+  const pendingStop=offline(stop);
+  pendingStop();
+  assert.throws(()=>offline({...stop,step:'freeze'}),/changed/);
+  assert.throws(()=>offline({...stop,route:{...route,sourceHostId:'other'}}),/changed/);
+  const remote=await connect('desk');
+  assert.throws(()=>bind('another-client'),/changed/);
+  bind()();
+  const validate=bind();
+  current={...entry,tier:'read_only'};
+  assert.throws(validate,/changed/);
+  current=entry;
+  const send=req=>pool.sendPairedAlfred(1,'desk',remote,{id:8,cmd:'personal_transfer',args:{expectedHostId:'computer',request:req}},entry);
+  assert.ok(send({step:'locations'}));
+  assert.ok(send(request));
+  assert.equal(send({step:'inspectRoute',route:{...route,destinationEndpointId:'wrong'}}),false);
+  assert.equal(send({step:'inspect'}),false);
+  assert.equal(writes.length,2);
+  await connect('desk');
+  assert.throws(validate,/changed/);
+  const sameWindow=bind();
+  await connect('local');
+  assert.throws(sameWindow,/changed/);
+  assert.throws(pendingStop,/changed/);
+});
+
+test('a managed desktop cannot relay a remote-to-remote move',async()=>{
+  const pool=mod.createHostLinks({
+    open:async()=>({localMovePolicy:()=>({hostId:'local',locations:false})}),emit(){},
+  });
+  const local=await pool.connect(1,'local');
+  const bind=(gen,request)=>pool.bindAgentMove(1,'local',gen,request,()=>[],()=> 'desktop');
+  const route={controller:'paired'};
+  assert.throws(()=>bind(undefined,{step:'inspectRoute',route}),/changed/);
+  assert.throws(()=>bind(local,{step:'freeze',approval:{route}}),/changed/);
+  assert.throws(()=>bind(local,{step:'returnReceipt',route:{},targetId:'alfred-one'}),/changed/);
+  bind(local,{step:'inspect'})();
+});
+
+test('return receipts use the exact local or paired source and keep both live links pinned', async () => {
+  const {verifiedLink, checkWelcome} = await import('../desktop/hostIdentity.mjs');
+  const hosts = ['pc', 'vps'].map(id => ({
+    id, daemonHostId:id, hostEndpointId:id+'-pin', transport:'paired', tier:'full',
+  }));
+  const writes = [];
+  const supportsReceipts = {};
+  const pool = mod.createHostLinks({
+    open:(id, handlers) => verifiedLink({
+      remote:hosts.find(h => h.id === id), handlers, accept:w => checkWelcome(id, w),
+      open:async callbacks => ({send(line) {
+        const frame = JSON.parse(line);
+        if (frame.cmd !== 'hello') return writes.push({id, frame});
+        const capabilities = ['alfred_return_preview_v1','alfred_paired_setup_v1','alfred_agent_location_v1'];
+        if (supportsReceipts[id]) capabilities.push('alfred_return_receipt_v1');
+        callbacks.onLine(JSON.stringify({id:1, ok:{host_id:id, protocol:1, capabilities, access:{tier:'full'}}}));
+      }, close(){}}),
+    }), emit(){},
+  });
+  const gen = {};
+  async function connect(id, receipts) {
+    supportsReceipts[id] = receipts;
+    gen[id] = await pool.connect(1, id);
+    pool.send(1, id, gen[id], JSON.stringify({id:1, cmd:'hello'}));
+  }
+  const receipt = (source, destination, controller) => ({
+    step:'returnReceipt', targetId:'alfred-one', route:{
+      sourceHostId:source, sourceEndpointId:source+'-pin', sourceAssistantId:'agent',
+      destinationHostId:destination, destinationEndpointId:destination+'-pin',
+      clientEndpointId:'desktop', ...(controller && {controller}),
+    },
+  });
+  const bind = (request, local) => pool.bindAgentMove(1, 'local', local ? gen.local : undefined,
+    request, () => hosts, () => 'desktop');
+  const frame = (request, id) => ({id:2, cmd:'personal_transfer', args:{request, ...(id && {expectedHostId:id})}});
+  const send = (request, id) => pool.sendPairedAlfred(1, id, gen[id], frame(request, id), hosts.find(h => h.id === id));
+
+  const local = receipt('local', 'vps');
+  const returning = receipt('pc', 'local', 'destination');
+  const paired = receipt('pc', 'vps', 'paired');
+  await connect('local', true);
+  await connect('pc', true);
+  assert.throws(() => bind(local, true), /changed/);
+  await connect('vps', false);
+  const verify = bind(local, true);
+  verify();
+  pool.send(1, 'local', gen.local, JSON.stringify(frame(local)));
+  for (const request of [returning, paired]) {
+    bind(request, false)();
+    assert.equal(send(request, 'pc'), true);
+    assert.throws(() => bind(request, true), /changed/);
+  }
+  assert.throws(() => bind(local, false), /changed/);
+  assert.throws(() => bind({...local, route:{...local.route, clientEndpointId:'other'}}, true), /changed/);
+  assert.equal(send({...paired, route:{...paired.route, sourceEndpointId:'other'}}, 'pc'), false);
+  await connect('vps', true);
+  assert.throws(verify, /changed/);
+  assert.equal(send(paired, 'vps'), false);
+  assert.equal(send(local, 'vps'), false);
+  await connect('local', false);
+  assert.throws(() => bind(local, true), /changed/);
+  bind(returning, false)();
+  assert.equal(send(returning, 'pc'), true);
+  await connect('pc', false);
+  assert.equal(send(paired, 'pc'), false);
+  assert.deepEqual(writes, [
+    {id:'local', frame:frame(local)}, {id:'pc', frame:frame(returning,'pc')}, {id:'pc', frame:frame(paired,'pc')},
+    {id:'pc', frame:frame(returning,'pc')},
+  ]);
+});
+
+test('a remote source is bound to both verified links, or the signed receiving desktop',async()=>{
+  const {verifiedLink,checkWelcome}=await import('../desktop/hostIdentity.mjs');
+  const hosts=['pc','vps'].map(id=>({id,daemonHostId:id+'-host',hostEndpointId:id+'-pin',transport:'paired',tier:'full'}));
+  const route={sourceHostId:'pc-host',sourceEndpointId:'pc-pin',destinationHostId:'vps-host',
+    destinationEndpointId:'vps-pin',clientEndpointId:'desktop',controller:'paired'};
+  const localRoute={...route,destinationHostId:'me',destinationEndpointId:'me-pin',controller:'destination'};
+  const pool=mod.createHostLinks({
+    open:(id,handlers)=>verifiedLink({
+      remote:hosts.find(h=>h.id===id),handlers,accept:welcome=>checkWelcome(undefined,welcome),
+      open:async callbacks=>({send(line){
+        if(JSON.parse(line).cmd==='hello') callbacks.onLine(JSON.stringify({id:1,ok:{host_id:id==='local'?'me':id+'-host',
+          protocol:1,capabilities:['alfred_return_preview_v1','alfred_paired_setup_v1','alfred_agent_location_v1'],access:{tier:'full'}}}));
+      },close(){}}),
+    }),emit(){},
+  });
+  async function connect(id) {
+    const gen=await pool.connect(1,id);
+    pool.send(1,id,gen,JSON.stringify({id:1,cmd:'hello'}));
+    return gen;
+  }
+  const local=await connect('local');
+  const bind=r=>pool.bindAgentMove(1,'local',local,{step:'inspectRoute',route:r},()=>hosts,()=> 'desktop');
+  assert.throws(()=>bind(localRoute),/changed/);
+  const source=await connect('pc');
+  const verify=bind(localRoute);
+  assert.throws(()=>bind(route),/changed/);
+  await connect('vps');
+  const both=bind(route);
+  verify(); both();
+  const allowed=r=>pool.sendPairedAlfred(1,'pc',source,{id:2,cmd:'personal_transfer',args:{
+    expectedHostId:'pc-host',request:{step:'inspectRoute',route:r}}},hosts[0]);
+  assert.equal(allowed(route),true);
+  assert.equal(allowed(localRoute),true);
+  assert.equal(allowed({...localRoute,controller:undefined}),false);
+  assert.equal(allowed({...route,sourceEndpointId:'different'}),false);
+  assert.throws(()=>bind({...route,clientEndpointId:'another'}),/changed/);
+  hosts[1].tier='chat';
+  assert.throws(both,/changed/);
+  verify();
+  hosts[1].tier='full';
+  await connect('pc');
+  assert.throws(verify,/changed/);
+  assert.throws(both,/changed/);
+});

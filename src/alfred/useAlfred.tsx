@@ -42,6 +42,7 @@ export type AlfredEnv = {
   machineName: string;
   open(place: Place): void;
   openScheduled?(): void;
+  onMove?(): void;
   openThread(threadId: string): void;
   /** The assistant was removed; leave its screens. */
   onRemoved?(): void;
@@ -254,7 +255,7 @@ export function AlfredProvider({ children, ...props }: (AlfredEnv | { disabled: 
     toast, say, hold: () => clearTimeout(timer.current), release: () => later(6_000), dismiss: () => { clearTimeout(timer.current); setToast(null); }, run,
     // Bound to the record this render shows, which is what the person's choice was made from.
     save: (change, text, undoable = true) => commit({ owner, change, base: record, undo: false }, text, undoable),
-  }), [owner, env?.lane, record?.revision, waiting, page, toast, env?.phone, machineName, env?.open, env?.openScheduled, env?.openThread, env?.onRemoved, env?.backend, commit, run]);
+  }), [owner, env?.lane, record?.revision, waiting, page, toast, env?.phone, machineName, env?.open, env?.openScheduled, env?.openThread, env?.onRemoved, env?.onMove, env?.backend, commit, run]);
   return <Context.Provider value={value}>{children}</Context.Provider>;
 }
 /** "10:00 PM" from "22:00". */

@@ -166,6 +166,7 @@ pub(crate) fn may_finish(a: &PersonalAssistant) -> bool {
 
 pub(crate) fn client_extra(a: &PersonalAssistant) -> serde_json::Map<String, serde_json::Value> {
     let mut extra = a.extra.clone();
+    extra.remove("ownerTransferCreator");
     extra.remove(SOURCE);
     extra.remove(IMPORTS);
     extra.remove(INBOX);

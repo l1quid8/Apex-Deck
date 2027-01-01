@@ -587,7 +587,10 @@ fn dollars(micros: u64) -> String {
 /// Whether what this model costs is unknown until the bill comes.
 fn cost_unknown(assistant: &PersonalAssistant, profile: &ParticipantConfig) -> bool {
     let host = endpoint(profile);
-    match assistant.costs.iter().rev().find(|c| c.endpoint == host) {
+    // Imports omit endpoint names. Keep an unknown charge on hold until
+    // this provider has a newer local result or the user accepts unknown costs.
+    match assistant.costs.iter().rev().find(|c| c.endpoint == host ||
+        (c.endpoint == crate::owner_transfer::PREVIOUS_MACHINE && c.source == CostSource::Unknown)) {
         Some(last) => last.source == CostSource::Unknown,
         // No history yet: an API profile may not report cost.
         None => matches!(profile.backend, apex_core::Backend::OpenAiCompatible { .. }),

@@ -97,7 +97,45 @@ NATIVE_PAIRED_ROUTES = {
     "0ab8298d292308d4aad9231658dd87655b1e8e52a462957e37df2f0af0353702",
     "a2c878a5c68ea03a94d15820ed489c6828ccc15ad4779ad552b10f3171d6da2b",
 }
-NATIVE_PAIRED_DECODER = "5e1fed9f8a50502738e89e1cb5fbecb9efa7b92af60dff71dfb035558acbaf2c"
+# The outer admission code is identical in both releases. Review the peer
+# decoder, the complete transfer variant and its dispatch arm as one unit so
+# a new transfer cannot be installed with the earlier unbound decoder.
+PAIRED_COMMAND_REGIONS = (
+    ("    fn from_device_json(", "    /// How the host admits this command."),
+    ("\n    PersonalTransfer {", "\n    PersonalArchive {"),
+    ("\n            PersonalTransfer { request,", "\n            PersonalArchive {"),
+)
+NATIVE_PAIRED_COMMANDS = {
+    (  # Fixed transfer route
+        "5e1fed9f8a50502738e89e1cb5fbecb9efa7b92af60dff71dfb035558acbaf2c",
+        "491c0f4b1df53b243b05ddc2a24b25c57fb9afd18ad1465a8955c3926d99427a",
+        "21b4300baead945f95cb17688015cc87338a1af42677f1422d84a77efea606a4",
+    ),
+    (  # Paired moves derive the endpoint from the authenticated peer
+        "9c6e04da07223f4a1c928f201a1942fcaefe54eb0ea3708c8802c89f2112bc16",
+        "d7051f94aa678baa4b4efd878373ca03635c669eb8031bcd50a5034aa352d1f6",
+        "015779ccc0fb5fde1a8f95228ab37a11278ac1ec88e82eb6aa0158be3f6ac6c2",
+    ),
+}
+# The revision-aware routes also bind the creator at admission. Pin both
+# command variants and their dispatch blocks to this admission family only.
+REVISION_ROUTES = {
+    "ab618b3afa86a1823e68bd8907b19e4dce46cc0569a44d7a8a5c8196a12df878",
+    "60da59d62d03869b2f64de9737933b4fc53c0edc6fa91a8569cde305b8d213ab",
+}
+REVISION_REGIONS = PAIRED_COMMAND_REGIONS + (
+    ("\n    PersonalCreate {", "\n    PersonalProjectDelegate {"),
+    ("\n            PersonalCreate { mut input,", "\n            PersonalProjectDelegate { input }"),
+)
+REVISION_COMMANDS = {
+    (
+        "36d259fa0a248d727e3525bfa0d3f2170e30895ef6880c981c6b6b172cda6eea",
+        "1ae0f819a9306ef18abb3cf9dd0f1815f35a23aa89b8b6e7289a10b60cddfc7e",
+        "015779ccc0fb5fde1a8f95228ab37a11278ac1ec88e82eb6aa0158be3f6ac6c2",
+        "6402c3eb87f26e2cadd6e8a5d6ffc1b6aac13b623b7a30ffc2b2f3e1bc4535e5",
+        "f26801aa319dc475b77b1698b12ed56caaed4a8145e4be37100cbed972ad138f",
+    ),
+}
 NATIVE_REGIONS = (
     ("pub fn local_linux_cli_surface(", "fn reply<T:", {
         "a3704e5a993f7614d5fd51420b2feb06d6cfd341870031bb66a24a6641aa2bf3",
@@ -136,6 +174,7 @@ NATIVE_REGIONS = (
         # and paired-device admission are unchanged.
         "45aa405b5a9ffb173a5398f4e2b8bbc47c6bdbb7fb52e9d7dd5ec179394fdbb4",
         *NATIVE_PAIRED_ROUTES,
+        *REVISION_ROUTES,
     }),
 )
 
@@ -154,10 +193,14 @@ def prepare_source(source_root: Path, *, native_only: bool = False) -> dict:
             digest = _digest(original[_one(original, begin):_one(original, end)])
             if digest not in accepted:
                 raise CompatibilityError("Unsupported native Linux admission routing")
-            if digest in NATIVE_PAIRED_ROUTES:
-                start = _one(original, "    fn from_device_json(")
-                stop = _one(original, "    /// How the host admits this command.")
-                if _digest(original[start:stop]) != NATIVE_PAIRED_DECODER:
+            if digest in NATIVE_PAIRED_ROUTES or digest in REVISION_ROUTES:
+                regions, supported = ((REVISION_REGIONS, REVISION_COMMANDS) if digest in REVISION_ROUTES
+                                      else (PAIRED_COMMAND_REGIONS, NATIVE_PAIRED_COMMANDS))
+                command = tuple(
+                    _digest(original[_one(original, left):_one(original, right)])
+                    for left, right in regions
+                )
+                if command not in supported:
                     raise CompatibilityError("Unsupported paired device command decoder")
         for module in ("apex-host", "apex-daemon"):
             if not (Path(source_root) / "crates" / module / "src/maintenance.rs").is_file():
