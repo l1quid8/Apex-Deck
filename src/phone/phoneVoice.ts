@@ -160,7 +160,7 @@ export function createPhoneVoice(deps: PhoneVoiceDeps): PhoneVoice {
       : [],
   );
   const warm = new Map<string, number>(),
-    bridges = new Map<string, ReturnType<typeof createThreadVoiceBridge>>();
+    bridges = new Map<string, { hostId: string; backend: Backend; bridge: ReturnType<typeof createThreadVoiceBridge> }>();
   let personalBridge: { scope: CallScope; bridge: ReturnType<typeof createPersonalVoiceBridge> } | undefined;
   const listeners = new Set<() => void>();
   let weak = false,
@@ -200,12 +200,24 @@ export function createPhoneVoice(deps: PhoneVoiceDeps): PhoneVoice {
           .aliases,
       }));
   };
+  const bridgeKey = (hostId: string, roomId: string, participantId: string) =>
+    JSON.stringify([hostId, roomId, participantId]);
+  // A changed machine list replaces every connection. A link is only good on the one it was made with.
+  const retireStaleBridges = () => {
+    for (const [key, made] of bridges) {
+      if (deps.host(made.hostId)?.backend === made.backend) continue;
+      bridges.delete(key);
+      made.bridge.retire();
+    }
+  };
   const threadBridge = (scope: CallScope) => {
-    const key = JSON.stringify([scope.hostId, scope.roomId, scope.participantId]);
-    let made = bridges.get(key);
-    if (made) return made;
-    made = createThreadVoiceBridge({
-      backend: host(scope.hostId).backend,
+    retireStaleBridges();
+    const key = bridgeKey(scope.hostId, scope.roomId, scope.participantId);
+    const cached = bridges.get(key);
+    if (cached) return cached.bridge;
+    const backend = host(scope.hostId).backend;
+    const made = createThreadVoiceBridge({
+      backend,
       scope,
       enqueue: (turn, canceled) =>
         deps
@@ -222,7 +234,7 @@ export function createPhoneVoice(deps: PhoneVoiceDeps): PhoneVoice {
         return true;
       },
     });
-    bridges.set(key, made);
+    bridges.set(key, { hostId: scope.hostId, backend, bridge: made });
     return made;
   };
   const sameScope = (a: CallScope, b?: CallScope) =>
@@ -441,9 +453,14 @@ export function createPhoneVoice(deps: PhoneVoiceDeps): PhoneVoice {
         listeners.delete(fn);
       };
     },
+    // Only the link that sent the message knows it; a link made since ignores it.
     failed: (hostId, roomId, participantId, id, error) =>
-      threadBridge({ hostId, roomId, participantId }).fail(id, error),
-    checkPersonalScope: continuity.check,
+      bridges.get(bridgeKey(hostId, roomId, participantId))?.bridge.fail(id, error),
+    // The app calls this after every draw, so also after the machine list changes.
+    checkPersonalScope: () => {
+      retireStaleBridges();
+      continuity.check();
+    },
     signal: continuity.signal,
     resume: continuity.resume,
     threadOpened: (id, room) => {

@@ -34,6 +34,7 @@ function fixture(storage = new Map(), options = {}) {
       return "already-ended";
     },
   };
+  let paired = true;
   const q = new ParticipantQueues(
     async () => ["null"],
     async (...a) => posts.push(a),
@@ -48,7 +49,7 @@ function fixture(storage = new Map(), options = {}) {
     whenConnected: async () => {},
   };
   const voice = createPhoneVoice({
-    host: (id) => (id === "h" ? host : null),
+    host: (id) => (id === "h" && paired ? host : null),
     queue: () => q,
     participants: () => [{ id: "null", display_name: "Null" }],
     roomTitle: options.roomTitle,
@@ -93,6 +94,8 @@ function fixture(storage = new Map(), options = {}) {
     awake,
     warms,
     stopped,
+    q,
+    unpair: () => (paired = false),
     event: (e) => event({ ...sent.find((m) => m.type === "start"), ...e }),
     audio: (pcm) => audioIn(pcm, 0),
     room: (e) => roomEvent("r", e),
@@ -566,4 +569,116 @@ test("reconnecting a paired Alfred waits for its fresh roster and the original a
     await collection.refresh();
     assert.equal(f.voice.controller.getState().status,"off","a transfer and rollback between snapshots ends the old call");
   } finally { off(); stop(); await f.voice.controller.end(); }
+});
+
+/** A machine connection that counts its room listeners. A closed one rejects calls, as the real client does. */
+function connection() {
+  const heard = new Set();
+  let closed = false;
+  const made = {
+    listened: 0,
+    live: () => heard.size,
+    close: () => (closed = true),
+    room: (e) => heard.forEach((cb) => cb("r", e)),
+    backend: {
+      onRoomEvent: async (cb) => {
+        made.listened++;
+        heard.add(cb);
+        return () => heard.delete(cb);
+      },
+      voiceCapabilities: async () => {
+        if (closed) throw Error("Not connected to the host.");
+        return { voice_turn_correlation_v1: true };
+      },
+    },
+  };
+  return made;
+}
+async function say(f, text) {
+  await f.voice.controller.start(f.scope);
+  const start = f.sent.filter((m) => m.type === "start").at(-1);
+  f.event({ ...start, type: "ready", voices: ["am_adam", "am_michael"] });
+  f.event({ ...start, type: "transcript", utteranceId: text, text });
+  await tick();
+  await tick();
+}
+const reply = (conn, requestId, event) =>
+  conn.room({ type: "voice_event", id: "null", client_turn_id: requestId, event: { id: "null", ...event } });
+const spoke = (f, text) => f.sent.some((m) => m.type === "speak" && m.text.includes(text));
+
+test("after the machine's connection is replaced, the next call is sent and its reply is heard", async () => {
+  const f = fixture();
+  const old = connection(), next = connection();
+  f.host.backend = old.backend;
+  await say(f, "first");
+  await f.voice.controller.end();
+  old.close();
+  f.q.idle("null");
+  f.host.backend = next.backend;
+  await say(f, "second");
+  assert.deepEqual(f.posts.map((p) => p[0]), ["first", "second"]);
+  assert.equal(old.live(), 0, "the old listener stops");
+  reply(next, f.posts[1][4].requestId, { type: "delta", text: "It passed. " });
+  reply(next, f.posts[1][4].requestId, { type: "participant_idle" });
+  assert.ok(spoke(f, "It passed."));
+  await f.voice.controller.end();
+});
+
+test("an unchanged connection keeps one link across calls", async () => {
+  const f = fixture();
+  const only = connection();
+  f.host.backend = only.backend;
+  await say(f, "first");
+  await f.voice.controller.end();
+  f.voice.checkPersonalScope();
+  await say(f, "second");
+  assert.equal(only.listened, 1);
+  assert.equal(only.live(), 1);
+  await f.voice.controller.end();
+});
+
+test("removing a machine stops its listener without another call", async () => {
+  const f = fixture();
+  const only = connection();
+  f.host.backend = only.backend;
+  await say(f, "first");
+  await f.voice.controller.end();
+  f.unpair();
+  f.voice.checkPersonalScope();
+  assert.equal(only.live(), 0);
+});
+
+test("a late failure from a replaced link leaves the new call alone and makes no link", async () => {
+  const f = fixture();
+  const old = connection(), next = connection();
+  f.host.backend = old.backend;
+  await say(f, "first");
+  await f.voice.controller.end();
+  f.host.backend = next.backend;
+  f.voice.checkPersonalScope();
+  f.voice.failed("h", "r", "null", f.posts[0][4].requestId, Error("post failed"));
+  await tick();
+  assert.equal(next.listened, 0, "a failure report never makes a link");
+  f.q.idle("null");
+  await say(f, "second");
+  f.voice.failed("h", "r", "null", f.posts[0][4].requestId, Error("post failed"));
+  reply(next, f.posts[1][4].requestId, { type: "delta", text: "Still here. " });
+  assert.ok(spoke(f, "Still here."));
+  await f.voice.controller.end();
+});
+
+test("a spoken message waiting when the connection is replaced is sent once", async () => {
+  const f = fixture();
+  const old = connection(), next = connection();
+  f.host.backend = old.backend;
+  f.q.started("null");
+  await say(f, "waiting");
+  assert.deepEqual(f.posts, []);
+  await f.voice.controller.end();
+  f.host.backend = next.backend;
+  f.voice.checkPersonalScope();
+  f.q.idle("null");
+  await tick();
+  assert.deepEqual(f.posts.map((p) => p[0]), ["waiting"]);
+  assert.equal(f.q.items.length, 0);
 });
