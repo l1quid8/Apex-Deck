@@ -11,7 +11,12 @@ const ENDPOINT: &str = "APEX_CODE_MODE_ENDPOINT";
 const TOKEN: &str = "APEX_CODE_MODE_TOKEN";
 const MAX: u64 = 131_072;
 pub(crate) const SERVER: &str = "apex-code-mode";
-pub(crate) const HINT: &str = "\nApex Code Mode is available through the apex-code-mode MCP server's deck_code_mode tool. Use ordinary tools when one search or one file answers the question. Use a compact batch for dependent operations or to reduce large intermediate results before they enter context. Each operation still follows Deck permissions; declined operations must not be retried. This is a bounded JSON plan, not JavaScript.\n";
+pub(crate) const HINT: &str = concat!(
+    "\nUse ordinary tools for a single lookup. For multi-file JSON counts or totals, prefer deck_code_mode ",
+    "with aggregate as the first call when scope, format and fields are known. ",
+    "It discovers and reads files itself. Use glob for a tree or manifest for an index. ",
+    "Each child follows Deck permissions. Never retry a declined operation.\n",
+);
 
 pub(crate) const SKILLS_HINT: &str = "\nDeck keeps skills: short guides for particular kinds of work, some written by the person. When a task clearly calls for one that isn't already attached, find it with the apex-code-mode MCP server's search_skills tool and read it with load_skill, giving your reason. Load at most a few, and none for simple questions.\n";
 
@@ -297,6 +302,34 @@ mod tests {
         assert!(result["output"]["read"].as_str().unwrap().contains("units"));
         assert!(result["output"]["write"].is_null());
         assert!(!dir.join("denied.txt").exists());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn code_mode_mcp_advertised_aggregate_executes_as_written() {
+        let dir = std::env::temp_dir().join(format!("mcp-aggregate-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("meters/west")).unwrap();
+        std::fs::write(dir.join("meters/west/a.log"), "USE {\"day\":true,\"watts\":51}\n").unwrap();
+        std::fs::write(dir.join("meters/b.log"), concat!(
+            "USE {\"day\":false,\"watts\":33}\n", "USE {\"day\":true,\"watts\":-5}\n",
+        )).unwrap();
+        let tools = ToolBox::new(&crate::BuildContext { cwd:Some(dir.clone()), ..Default::default() });
+        let mut turn = Turn::new(&tools, Access::Read, false, Access::Read, &NoApprover, &|_| {});
+        let catalog = dispatch(&mut turn, json!({"id":1,"method":"tools/list"}), "test", 1).await.unwrap();
+        let tool = &catalog["result"]["tools"][0];
+        let schema = &tool["inputSchema"];
+        assert!(schema["properties"]["aggregate"].is_object());
+        assert!(schema["required"].as_array().is_none_or(Vec::is_empty));
+        let description = tool["description"].as_str().unwrap();
+        let start = description.find(r#"{"aggregate":"#).unwrap();
+        let example = serde_json::Deserializer::from_str(&description[start..])
+            .into_iter::<Value>().next().unwrap().unwrap();
+        let reply = dispatch(&mut turn, json!({"id":2,"method":"tools/call","params":{
+            "name":tool["name"],"arguments":example
+        }}), "test", 2).await.unwrap();
+        let result: Value = serde_json::from_str(reply["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(result["status"], "ok");
+        assert_eq!(result["output"], json!({"count":2,"total":46}));
         std::fs::remove_dir_all(dir).unwrap();
     }
 
