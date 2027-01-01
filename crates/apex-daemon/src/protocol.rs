@@ -43,7 +43,7 @@ pub const PROTOCOL: u64 = 1;
 /// runtime where the platform supports local voice (see `OPTIONAL_CAPABILITIES`).
 pub const CAPABILITIES: &[&str] = &["monitor", "monitor_profile_update", "monitor_watch_v1", "assistant_delegation", "plan_run_v1", "assistant_isolation", "assistant_workspace_v3", "assistant_workspace_v4", "assistant_task_lifecycle_v1", "assistant_task_purge_v1", "assistant_archive_v1", "assistant_task_revise_startup_v1", "assistant_voice_v1", "assistant_live_context_v1", "design_context_v1", "design_files_v1", "assistant_permissions_v1", "alfred_home_v1", "alfred_delivery_v1", "alfred_reply_stop_v1", "alfred_worker_health_v1", "assistant_approval_grants_v1", "room_trash_v1", "sub_threads_v1", "sub_threads_anchor_v1", "project_lifecycle_v1", "assistant_provider_conversations_v1", "assistant_all_providers_v1", "assistant_project_folder_grant_v1", "assistant_avatar_generation_v1", "assistant_project_memory_v1", "assistant_legacy_import_v1", "personal_assistant", "assistant_conversation_handoff_v1", "voice_turn_correlation_v1", "model_metrics_v1", "chat_rooms", "work_profile_ids_v1", "chat_delivery_v1", "participant_holds_v1", "room_runner_v1", "attachment_chunks_v1", "search_v1", "reply_suggestions_v1", "telemetry_layer_v1", "git_settings_v1", "auto_compact_v1", "assistant_ship_v1", "tool_inventory_v1", "usage_v1", "auto_resets_v1", "finance_v1", "skills_v1", "alfred_machine_v2", "alfred_selection_v1", "alfred_task_controls_v1", "alfred_chat_work_v1", "alfred_remote_projects_v1", "alfred_worker_threads_v1", "push_gateway_v1", "provider_connections_v1"];
 /// Capabilities a daemon lists only when it has them.
-pub const OPTIONAL_CAPABILITIES: &[&str] = &["voice_server_v1", "maintenance_v1", "phone_thread_git_v1", "alfred_owner_transfer_v1", "alfred_return_preview_v1", "alfred_paired_setup_v1", "deck_viewer_v1"];
+pub const OPTIONAL_CAPABILITIES: &[&str] = &["voice_server_v1", "maintenance_v1", "phone_thread_git_v1", "alfred_owner_transfer_v1", "alfred_return_preview_v1", "alfred_agent_location_v1", "alfred_return_receipt_v1", "alfred_paired_setup_v1", "deck_viewer_v1"];
 
 /// The answer to `hello`. `apex-protocol-schema` prints its schema and
 /// `scripts/gen-protocol-types.mjs` gives the clients the matching type.
@@ -240,7 +240,7 @@ impl Daemon {
         // The worker stamps operations with this machine's id, so make it first.
         let host_id = crate::identity::host_id(&paths.data)?;
         #[cfg(feature="remote")]
-        crate::owner_transfer::configure(&host, &paths.data, &host_id);
+        crate::owner_transfer::configure(&host, &paths.data, &host_id, Arc::clone(&devices));
         #[cfg(feature="test-support")]
         if crate::test_support::assumed() && crate::test_support::deterministic_images(){
             apex_host::test_support::register_deterministic_avatar_adapter(&host)?;
@@ -301,7 +301,7 @@ pub enum Trust {
     Token,
     /// A remote device, by the endpoint ID its transport authenticated. It
     /// must be in the registry and not revoked; `hello`'s token is ignored.
-    Device(String),
+    Device(String, u64),
 }
 
 /// How a session ended, so a transport can say why when it closes.
@@ -341,6 +341,7 @@ struct Guard {
     linux_trust_data: Option<std::path::PathBuf>,
     devices: Arc<Devices>,
     id: String,
+    revision: u64,
     revokes: broadcast::Receiver<String>,
 }
 
@@ -348,6 +349,9 @@ impl Guard {
     /// The device as the registry has it right now; `None` once revoked.
     fn device(&self) -> Option<Device> {
         let device = self.devices.get(&self.id)?;
+        if self.devices.revision(&self.id) != self.revision {
+            return None;
+        }
         if let Some(data) = &self.linux_trust_data {
             crate::trust_host::check_device_epoch(data, &device).ok()?;
         }
@@ -488,7 +492,7 @@ where
     // A device hears of revokes from before its registry check, so one that
     // lands between the check and `hello` is caught by one or the other.
     let mut guard = match &trust {
-        Trust::Device(id) => Some(Guard { linux_trust_data: daemon.uses_linux_device_policy().then(|| daemon.data.clone()), devices: Arc::clone(&daemon.devices), id: id.clone(), revokes: daemon.devices.subscribe() }),
+        Trust::Device(id, revision) => Some(Guard { revision: *revision, linux_trust_data: daemon.uses_linux_device_policy().then(|| daemon.data.clone()), devices: Arc::clone(&daemon.devices), id: id.clone(), revokes: daemon.devices.subscribe() }),
         _ => None,
     };
     if guard.as_ref().is_some_and(|g| g.device().is_none()) {
@@ -501,7 +505,7 @@ where
         first = async {
             match trust {
                 Trust::Local => input.next().await,
-                Trust::Token | Trust::Device(_) => tokio::time::timeout(HELLO_WAIT, input.next()).await.unwrap_or(None),
+                Trust::Token | Trust::Device(..) => tokio::time::timeout(HELLO_WAIT, input.next()).await.unwrap_or(None),
             }
         } => first,
         _ = cut_off(&mut guard) => return Ended::Revoked,
@@ -552,10 +556,12 @@ where
     let mut capabilities: Vec<&'static str> = CAPABILITIES.to_vec();
     let move_allowed = match &trust {
         Trust::Local => daemon.host.owner_transfer_admitted(None),
-        Trust::Device(id) => daemon.host.owner_transfer_admitted(Some(id)),
+        Trust::Device(id, _) => daemon.host.owner_transfer_admitted(Some(id)),
         Trust::Token => false,
     };
     if move_allowed { capabilities.extend(["alfred_owner_transfer_v1", "alfred_return_preview_v1"]); }
+    let locations = trust != Trust::Token && daemon.host.supports_agent_locations();
+    if locations { capabilities.extend(["alfred_agent_location_v1", "alfred_return_preview_v1", "alfred_return_receipt_v1"]); }
     if daemon.voice.status().supported { capabilities.push("voice_server_v1"); }
     if cfg!(target_os = "linux") { capabilities.push("maintenance_v1"); }
     // A device also learns what it may do now (so the phone can hide what
@@ -611,7 +617,7 @@ where
     let owner = crate::voice::Owner {
         session: VOICE_SESSION.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
         device: match &trust {
-            Trust::Device(id) => Some(id.clone()),
+            Trust::Device(id, _) => Some(id.clone()),
             _ => None,
         },
         label: guard
@@ -871,7 +877,7 @@ where
                                 Ok(value) => json!({ "id": id, "ok": value }),
                                 Err(why) => json!({ "id": id, "err": why }),
                             },
-                            Trust::Token | Trust::Device(_) => json!({ "id": id, "err": "not allowed from a remote connection" }),
+                            Trust::Token | Trust::Device(..) => json!({ "id": id, "err": "not allowed from a remote connection" }),
                         };
                         if let Err(stop) = send(&mut output, &mut guard, frame.to_string()).await {
                             return stop.into();
@@ -893,7 +899,7 @@ where
                                 Ok(value) => json!({ "id": id, "ok": value }),
                                 Err(why) => json!({ "id": id, "err": why }),
                             },
-                            Trust::Token | Trust::Device(_) => json!({ "id": id, "err": "not allowed from a remote connection" }),
+                            Trust::Token | Trust::Device(..) => json!({ "id": id, "err": "not allowed from a remote connection" }),
                         };
                         if let Err(stop) = send(&mut output, &mut guard, frame.to_string()).await {
                             return stop.into();
@@ -916,7 +922,7 @@ where
                                 let _ = frames_tx.send(frame.to_string());
                             });
                         }
-                        Trust::Token | Trust::Device(_) => {
+                        Trust::Token | Trust::Device(..) => {
                             if let Err(stop) = send(&mut output, &mut guard, refusal(json!(id), "not allowed from a remote connection")).await {
                                 return stop.into();
                             }
@@ -935,7 +941,7 @@ where
                                 | Command::PersonalTransfer { expected_host_id: Some(_), .. }) => {
                                 Err("Pair this computer with the intended machine first.".into())
                             }
-                            _ if matches!(&*command, Command::PersonalTransfer { .. }) && !move_allowed => {
+                            _ if matches!(&*command, Command::PersonalTransfer { .. }) && !move_allowed && !locations => {
                                 Err("This connection is not authorized to move Alfred.".into())
                             }
                             _ if trust == Trust::Token && matches!(&*command, Command::PersonalReplyCancel { expected_host_id: Some(_), .. }) => {
@@ -1002,7 +1008,7 @@ where
                                 in_flight += 1;
                                 let device_intent = guard.as_ref().map(|g| {
                                     let frame: Value = serde_json::from_str(&text).expect("request already parsed");
-                                    (g.id.clone(), session.to_string(), json!({"cmd":frame["cmd"],"args":frame.get("args").cloned().unwrap_or(json!({}))}))
+                                    (g.id.clone(), g.revision, session.to_string(), json!({"cmd":frame["cmd"],"args":frame.get("args").cloned().unwrap_or(json!({}))}))
                                 });
                                 let caller = apex_host::Caller { capability: hello.client_capability, session: Some(Arc::clone(&session)), cancel: Some(Arc::clone(&session_cancel)) };
                                 run(Arc::clone(&daemon), id, *command, context, replies_tx.clone(), caller, device_intent, local_linux_cli);
@@ -1145,7 +1151,7 @@ impl Drop for SearchSession {
 
 /// Run `command` on its own task and send its result to `replies`.
 #[allow(clippy::too_many_arguments)]
-fn run(daemon: Arc<Daemon>, id: u64, command: Command, context: CommandContext, replies: mpsc::UnboundedSender<Reply>, caller: apex_host::Caller, device_intent: Option<(String, String, Value)>, local_linux_cli: bool) {
+fn run(daemon: Arc<Daemon>, id: u64, command: Command, context: CommandContext, replies: mpsc::UnboundedSender<Reply>, caller: apex_host::Caller, device_intent: Option<(String, u64, String, Value)>, local_linux_cli: bool) {
     let host = Arc::clone(&daemon.host);
     // Every log line written while the command runs ends in `cmd=… room=…`.
     let span = tracing::info_span!("cmd", cmd = %context.cmd, room = tracing::field::Empty);
@@ -1157,12 +1163,12 @@ fn run(daemon: Arc<Daemon>, id: u64, command: Command, context: CommandContext, 
         tokio::spawn(async move {
             let _maintenance = admission?;
             match device_intent {
-                Some((endpoint, _session, intent)) if daemon.uses_linux_device_policy() => {
+                Some((endpoint, revision, _session, intent)) if daemon.uses_linux_device_policy() => {
                     let peer = endpoint.clone();
                     let check = Arc::new(move || daemon.authorize_linux_device(&endpoint, &command));
-                    host.call_from_confined_device(intent, caller, peer, check).await
+                    host.call_from_confined_device(intent, caller, peer, revision, check).await
                 }
-                Some((endpoint, session, intent)) => host.call_from_device(intent, endpoint, session, id, caller.capability).await,
+                Some((endpoint, revision, session, intent)) => host.call_from_device(intent, endpoint, revision, session, id, caller.capability).await,
                 None if local_linux_cli => host.call_from_local_linux_cli(command, caller).await,
                 None => host.call_from(command, caller).await,
             }
@@ -1429,6 +1435,8 @@ mod tests {
     use apex_host::HostPaths;
     use tokio::io::{AsyncWriteExt, DuplexStream, ReadHalf, WriteHalf};
 
+    #[cfg(feature="remote")]
+    include!("protocol_move_tests.rs");
     include!("protocol_device_access_tests.rs");
     include!("protocol_search_tests.rs");
 
@@ -1543,7 +1551,7 @@ mod tests {
         let (daemon, _data) = daemon();
         let claim = json!({ "generated_ui": { "protocolVersion": 1, "adapterVersion": "open-intelligent-ui-8391a94-deck-1", "securityPolicyVersion": "generated-ui-deny-all-1", "electronVersion": "44.5.1", "chromiumVersion": "152.0.7977.130" } });
         for capabilities in [Value::Null, json!({}), claim.clone(), json!({ "generated_ui": true }), json!({"generated_ui": {"verified":true}}), json!({"generated_ui":claim["generated_ui"],"unexpected":true})] {
-            for trust in [Trust::Local, Trust::Token, Trust::Device("paired-desktop".into())] {
+            for trust in [Trust::Local, Trust::Token, Trust::Device("paired-desktop".into(), 1)] {
                 let frame = json!({"id":0,"cmd":"hello","args":{"protocol":1,"token":"secret","client_capabilities":capabilities}});
                 let hello = read_hello(&frame.to_string(), &trust, &daemon).unwrap();
                 assert_eq!(hello.client_capability, apex_host::GeneratedUiCapability::Unsupported);
@@ -2053,6 +2061,7 @@ mod tests {
         assert!(capabilities.contains(&json!("alfred_paired_setup_v1")));
         assert!(!capabilities.contains(&json!("alfred_owner_transfer_v1")));
         assert!(!capabilities.contains(&json!("alfred_return_preview_v1")));
+        assert!(!capabilities.contains(&json!("alfred_return_receipt_v1")));
         for expected in ["", "other-machine"] {
             let mut stale = create.clone();
             stale["args"]["expectedHostId"] = json!(expected);
@@ -2196,7 +2205,7 @@ mod tests {
         let (ours, theirs) = tokio::io::duplex(buffer);
         let (their_read, their_write) = tokio::io::split(theirs);
         let (input, output) = lines_up_to(their_read, their_write, DEVICE_MAX_FRAME);
-        let session = tokio::spawn(serve(Arc::clone(daemon), Trust::Device(device.to_string()), input, output));
+        let session = tokio::spawn(serve(Arc::clone(daemon), Trust::Device(device.to_string(), daemon.devices.revision(device)), input, output));
         let (read, write) = tokio::io::split(ours);
         let (read, write) = lines(read, write);
         (Client { read, write, _data: None }, session)
@@ -2468,6 +2477,7 @@ mod tests {
             linux_trust_data: daemon.uses_linux_device_policy().then(|| daemon.data.clone()),
             devices: Arc::clone(&daemon.devices),
             id: phone.clone(),
+            revision: daemon.devices.revision(&phone),
             revokes: daemon.devices.subscribe(),
         });
         let reply = Reply { after: 0, id: 7, cmd: "git_status".into(), result: Ok(json!({ "secret": true })) };

@@ -421,6 +421,18 @@ ipcMain.on('daemon:send', async (event, hostId, gen, line, gitClick) => {
     return;
   }
   if (usesPairedAlfred(frame.cmd) && (hostId !== LOCAL || frame.cmd === 'personal_machine_copy' || frame.cmd === 'personal_project_request')) {
+    if (frame.cmd === 'personal_transfer') {
+      const request = frame.args?.request;
+      const route = request?.route ?? request?.approval?.route;
+      if (route?.controller != null) {
+        try {
+          links.bindAgentMove(event.sender.id, LOCAL, undefined, request, () => hosts.hosts, () => desktopEndpoint(remoteKey()));
+        } catch (error) {
+          event.sender.send('daemon:line', hostId, gen, JSON.stringify({id:frame.id,err:error.message}));
+          return;
+        }
+      }
+    }
     links.sendPairedAlfred(event.sender.id, hostId, gen, frame, remoteHost(hostId));
     return;
   }
@@ -440,7 +452,11 @@ ipcMain.on('daemon:send', async (event, hostId, gen, line, gitClick) => {
   if (needsAttestation(frame.cmd, hostId !== LOCAL)) {
     try {
       if (hostId !== LOCAL) throw new Error('Protected assistant submissions currently require the installed UI on the same Mac as the project host.');
+      const verifyMove = frame.cmd === 'personal_transfer'
+        ? links.bindAgentMove(event.sender.id, LOCAL, gen, frame.args?.request, () => hosts.hosts, () => desktopEndpoint(remoteKey()))
+        : undefined;
       const { folder, hmr: hmrProfile, ordinary } = await localSubmission(frame);
+      verifyMove?.();
       if (hmrProfile) {
         if (event.sender.isDestroyed() || !fromUi(event)) return;
         line = JSON.stringify(frame);
@@ -458,6 +474,7 @@ ipcMain.on('daemon:send', async (event, hostId, gen, line, gitClick) => {
           if (event.sender.isDestroyed() || !fromUi(event)) return;
         }
         const outgoing = ordinary ? frame : await attestFrame(frame, { dataDir: folder });
+        verifyMove?.();
         if (event.sender.isDestroyed() || !fromUi(event)) return;
         line = JSON.stringify(outgoing);
       }

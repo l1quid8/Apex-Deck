@@ -490,7 +490,7 @@ mod tests {
                 .call_from_confined_device(
                     value,
                     crate::Caller::in_process(apex_core::GeneratedUiCapability::Unsupported),
-                    "paired".into(),
+                    "paired".into(), 1,
                     Arc::new(|| Ok(()))
                 )
                 .await

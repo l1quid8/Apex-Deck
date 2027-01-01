@@ -1,12 +1,16 @@
 //! Bounded data expressions for Code Mode. No I/O or executable model code.
-use serde_json::{Map, Value, json};
-use std::collections::{HashMap, HashSet};
+use serde_json::{json, Map, Number, Value};
+use std::borrow::Cow;
+use std::cmp::Ordering;
+use std::collections::HashMap;
 
 pub(super) const VALUE_MAX: usize = 1_048_576;
 pub(super) const OUTPUT_MAX: usize = 16_384;
 
 /// Most child calls one batch may run, however its plan spells them.
 pub(super) const CALLS_MAX: usize = 128;
+pub(super) const PIPE_MAX: usize = 8;
+const GROUPS_MAX: usize = 128;
 
 /// Why a call has no result. Fixed words only: a child's own error text may
 /// hold private content, so it stays with its visible work step.
@@ -33,16 +37,33 @@ pub(super) struct Plan<'a> {
     pub output: &'a Value,
 }
 
-pub(super) fn validate(value: &Value) -> Result<Plan<'_>, String> {
+pub(super) fn check_size(value: &Value) -> Result<(), String> {
     if value.to_string().len() > 65_536 {
         return Err("plan exceeds 64KiB".into());
     }
+    Ok(())
+}
+
+pub(super) fn validate(value: &Value) -> Result<Plan<'_>, String> {
+    check_size(value)?;
     let stages = value["stages"]
         .as_array()
         .filter(|v| !v.is_empty())
         .ok_or("stages must be a nonempty array of arrays")?;
     let output = value.get("output").ok_or("output expression is required")?;
-    let mut available = HashSet::new();
+    // Index declarations up front so a forward reference can identify the
+    // producer's stage even when it is written after the consumer.
+    let mut declarations = HashMap::new();
+    for (index, stage) in stages.iter().enumerate() {
+        for call in stage.as_array().into_iter().flatten() {
+            if call["id"]
+                .as_str()
+                .is_some_and(|id| declarations.insert(id, index).is_some())
+            {
+                return Err("duplicate call id".into());
+            }
+        }
+    }
     let mut count = 0;
     let mut validated = Vec::new();
     for (index, stage) in stages.iter().enumerate() {
@@ -52,7 +73,6 @@ pub(super) fn validate(value: &Value) -> Result<Plan<'_>, String> {
         if stage.is_empty() {
             return Err(format!("stages[{index}] must not be empty"));
         }
-        let mut ids = HashSet::new();
         let mut calls = Vec::new();
         for call in stage {
             let for_each = call.get("forEach");
@@ -65,17 +85,8 @@ pub(super) fn validate(value: &Value) -> Result<Plan<'_>, String> {
             }
             let id = call["id"]
                 .as_str()
-                .filter(|id| {
-                    !id.is_empty()
-                        && id.len() <= 40
-                        && id.bytes().all(|c| {
-                            c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'_' || c == b'-'
-                        })
-                })
+                .filter(|id| valid_id(id))
                 .ok_or("call id must be 1-40 lowercase letters, digits, underscores or hyphens")?;
-            if available.contains(id) || !ids.insert(id) {
-                return Err("duplicate call id".into());
-            }
             let tool = call["tool"]
                 .as_str()
                 .filter(|name| super::TOOLS.contains(name))
@@ -97,19 +108,34 @@ pub(super) fn validate(value: &Value) -> Result<Plan<'_>, String> {
                 if !yields_list {
                     return Err("forEach must be an array, or a $ref/$collect expression that yields one".into());
                 }
-                validate_expression(list, &available, 0, false)?;
+                validate_expression(list, &declarations, index, 0, false)
+                    .map_err(|why| format!("stages[{index}] call \"{id}\" forEach: {why}"))?;
             }
-            validate_expression(args, &available, 0, for_each.is_some())?;
-            calls.push(Call { id, tool, args, for_each });
+            validate_expression(args, &declarations, index, 0, for_each.is_some())
+                .map_err(|why| format!("stages[{index}] call \"{id}\" args: {why}"))?;
+            calls.push(Call {
+                id,
+                tool,
+                args,
+                for_each,
+            });
         }
-        available.extend(ids);
         validated.push(calls);
     }
-    validate_expression(output, &available, 0, false)?;
+    validate_expression(output, &declarations, stages.len(), 0, false)
+        .map_err(|why| format!("output: {why}"))?;
     Ok(Plan {
         stages: validated,
         output,
     })
+}
+
+fn valid_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= 40
+        && id
+            .bytes()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'_' || c == b'-')
 }
 
 fn validate_path(path: Option<&Value>) -> Result<(), String> {
@@ -131,7 +157,8 @@ fn validate_path(path: Option<&Value>) -> Result<(), String> {
 
 fn validate_expression(
     value: &Value,
-    available: &HashSet<&str>,
+    declarations: &HashMap<&str, usize>,
+    stage: usize,
     depth: usize,
     item: bool,
 ) -> Result<(), String> {
@@ -151,9 +178,16 @@ fn validate_expression(
         return Err("an expression cannot contain both $ref and $collect".into());
     }
     if let Some(reference) = value.get("$ref") {
-        let reference = reference.as_str().ok_or("$ref must be a call id")?;
-        if !available.contains(reference) {
-            return Err("$ref must name a call from an earlier stage".into());
+        let reference = reference.as_str().filter(|id| valid_id(id)).ok_or(
+            "$ref must be a call id of 1-40 lowercase letters, digits, underscores or hyphens",
+        )?;
+        let Some(producer) = declarations.get(reference) else {
+            return Err(format!(
+                "$ref \"{reference}\" names no call. Use an id declared in stages"
+            ));
+        };
+        if *producer >= stage {
+            return Err(format!("$ref \"{reference}\" is declared in stages[{producer}]. Put its call in an earlier stage than the consumer. Calls in the same stage run independently"));
         }
         validate_path(value.get("path"))?;
         return validate_pipe(value.get("pipe"));
@@ -165,18 +199,18 @@ fn validate_expression(
             .ok_or("$collect must be an array of at most 128 expressions")?;
         validate_pipe(value.get("pipe"))?;
         for child in collection {
-            validate_expression(child, available, depth + 1, item)?;
+            validate_expression(child, declarations, stage, depth + 1, item)?;
         }
     } else {
         match value {
             Value::Array(values) => {
                 for child in values {
-                    validate_expression(child, available, depth + 1, item)?;
+                    validate_expression(child, declarations, stage, depth + 1, item)?;
                 }
             }
             Value::Object(values) => {
                 for child in values.values() {
-                    validate_expression(child, available, depth + 1, item)?;
+                    validate_expression(child, declarations, stage, depth + 1, item)?;
                 }
             }
             _ => (),
@@ -191,13 +225,39 @@ fn validate_pipe(pipe: Option<&Value>) -> Result<(), String> {
     };
     let pipe = pipe
         .as_array()
-        .filter(|v| v.len() <= 8)
-        .ok_or("pipe must be an array of at most 8 filters")?;
+        .filter(|v| v.len() <= PIPE_MAX)
+        .ok_or_else(|| format!("pipe must be an array of at most {PIPE_MAX} filters"))?;
     for op in pipe {
+        if op.get("requireMatch").is_some_and(|v| !v.is_boolean() ||
+            !matches!(op["op"].as_str(), Some("lines" | "jsonLines"))) {
+            return Err("requireMatch must be a boolean on lines or jsonLines".into());
+        }
         match op["op"].as_str() {
             Some("jsonLines") => {
-                if op["prefix"].as_str().filter(|s| !s.is_empty()).is_none() {
-                    return Err("jsonLines requires a nonempty prefix".into());
+                if !op["prefix"].is_string() {
+                    return Err("jsonLines needs a literal prefix (empty string for JSONL)".into());
+                }
+                if let Some(keys) = op.get("requireFields") {
+                    if keys.as_array().is_none_or(|fields| {
+                        fields.len() > 8 || fields.iter().any(|k| k.as_str().is_none_or(str::is_empty))
+                    }) {
+                        return Err("requireFields must list at most 8 nonempty field names".into());
+                    }
+                }
+            }
+            Some("latestBy") => {
+                if op["field"].as_str().is_none_or(str::is_empty)
+                    || op["order"].as_str().is_none_or(str::is_empty)
+                    || op.as_object().is_none_or(|fields| fields.len() != 3)
+                {
+                    return Err("use {op:latestBy,field:keyName,order:numericField}".into());
+                }
+            }
+            Some("stats") => {
+                if op.get("field").is_some_and(|v| v.as_str().is_none_or(str::is_empty))
+                    || op.as_object().is_none_or(|fields| fields.keys().any(|k| !matches!(k.as_str(), "op" | "field")))
+                {
+                    return Err("use {op:stats} for count or {op:stats,field:name} for count and total".into());
                 }
             }
             Some("fieldEquals") => {
@@ -207,6 +267,23 @@ fn validate_pipe(pipe: Option<&Value>) -> Result<(), String> {
                         .is_some_and(|v| !v.is_array() && !v.is_object())
                 {
                     return Err("fieldEquals requires a field name and a scalar value".into());
+                }
+            }
+            Some("fieldCompare") => {
+                if op["field"].as_str().is_none_or(str::is_empty)
+                    || !matches!(op["cmp"].as_str(), Some("gt" | "gte" | "lt" | "lte"))
+                    || !op["value"].is_number()
+                    || op.as_object().is_some_and(|fields| fields.len() != 4)
+                {
+                    return Err("use {op:fieldCompare,field:name,cmp:gt|gte|lt|lte,value:number}".into());
+                }
+            }
+            Some("groupBy") => {
+                if op["field"].as_str().is_none_or(str::is_empty)
+                    || op.get("sum").is_some_and(|field| field.as_str().is_none_or(str::is_empty))
+                    || op.as_object().is_some_and(|fields| fields.keys().any(|k| !matches!(k.as_str(), "op" | "field" | "sum")))
+                {
+                    return Err("use {op:groupBy,field:name} for counts. Add sum:name for a numeric total per group".into());
                 }
             }
             Some("pick") => {
@@ -224,7 +301,7 @@ fn validate_pipe(pipe: Option<&Value>) -> Result<(), String> {
                 }
             }
             Some("length" | "lines") => (),
-            _ => return Err("unknown filter; use lines, jsonLines, fieldEquals, pick, sum or length".into()),
+            _ => return Err("unknown filter; use lines, jsonLines, latestBy, fieldEquals, fieldCompare, groupBy, pick, stats, sum or length".into()),
         }
     }
     Ok(())
@@ -447,6 +524,225 @@ fn texts(value: &Value) -> Result<Vec<&str>, String> {
     }
 }
 
+// JSON integers can exceed f64's exact range. For mixed operands compare
+// the integral portion first; only a tie depends on the fractional portion.
+fn compare_numbers(left: &Number, right: &Number) -> Ordering {
+    fn integer_float(integer: i128, float: f64) -> Ordering {
+        integer.cmp(&(float as i128)).then_with(|| {
+            0.0_f64
+                .partial_cmp(&float.fract())
+                .expect("JSON numbers are finite")
+        })
+    }
+    match (left.as_i128(), right.as_i128()) {
+        (Some(a), Some(b)) => a.cmp(&b),
+        (Some(a), None) => integer_float(a, right.as_f64().unwrap()),
+        (None, Some(b)) => integer_float(b, left.as_f64().unwrap()).reverse(),
+        (None, None) => left
+            .as_f64()
+            .unwrap()
+            .partial_cmp(&right.as_f64().unwrap())
+            .unwrap(),
+    }
+}
+
+// At 2^53 a floating input can already be a rounded adjacent integer,
+// e.g. 9007199254740993e0. Plain JSON integers retain their full range.
+fn check_number(value: &Number) -> Result<(), String> {
+    if value.is_f64() && value.as_f64().unwrap().abs() >= (1u64 << 53) as f64 {
+        return Err("number outside the supported exact range; use i64 or u64 integers".into());
+    }
+    Ok(())
+}
+
+// serde_json hashes integers and floats separately. Normalize the lookup key
+// only, keeping the first row's representation for display and further stages.
+fn comparison_key(value: &Value) -> Result<Cow<'_, Value>, String> {
+    if let Some(number) = value.as_number() {
+        check_number(number)?;
+        if number.is_f64() {
+            let n = number.as_f64().unwrap();
+            if n.fract() == 0.0 {
+                // check_number restricts floats to the exact integer range.
+                return Ok(Cow::Owned(Value::from(n as i64)));
+            }
+        }
+    }
+    Ok(Cow::Borrowed(value))
+}
+
+// Duplicate revisions can differ only in how JSON numbers were written,
+// including inside nested payloads. A real payload difference is a conflict.
+fn same_record(left: &Value, right: &Value) -> bool {
+    match (left, right) {
+        (Value::Object(a), Value::Object(b)) => {
+            a.len() == b.len()
+                && a.iter().all(|(k, v)| b.get(k).is_some_and(|other| same_record(v, other)))
+        }
+        (Value::Array(a), Value::Array(b)) => {
+            a.len() == b.len() && a.iter().zip(b).all(|(v, other)| same_record(v, other))
+        }
+        (Value::Number(a), Value::Number(b)) => {
+            check_number(a).is_ok() && check_number(b).is_ok() && compare_numbers(a, b).is_eq()
+        }
+        _ => left == right,
+    }
+}
+
+// Add the canonical decimals of parsed JSON numbers with a checked i128
+// coefficient. Keep integer-only rows allocation-free. Rounding a group
+// subtotal before applying a threshold could change which groups qualify.
+#[derive(Default)]
+struct NumericTotal {
+    coefficient: i128,
+    places: u32,
+}
+
+impl NumericTotal {
+    const RANGE: &'static str = "sum exceeds supported precision. Narrow the range or use integer units";
+
+    fn add(&mut self, value: &Number) -> Result<(), String> {
+        let (coefficient, places) = if let Some(n) = value.as_i128() {
+            (n, 0)
+        } else {
+            check_number(value)?;
+            // f64 Display uses decimal notation even for very small numbers.
+            let text = value.as_f64().unwrap().to_string();
+            let places = text.split_once('.').map_or(0, |(_, tail)| tail.len() as u32);
+            (text.replace('.', "").parse::<i128>().map_err(|_| Self::RANGE)?, places)
+        };
+        if coefficient == 0 {
+            return Ok(());
+        }
+        let scale = self.places.max(places);
+        let align = |n: i128, from: u32| {
+            if n == 0 || from == scale {
+                return Ok(n);
+            }
+            let factor = 10_i128.checked_pow(scale - from).ok_or(Self::RANGE)?;
+            n.checked_mul(factor).ok_or(Self::RANGE)
+        };
+        self.coefficient = align(self.coefficient, self.places)?
+            .checked_add(align(coefficient, places)?)
+            .ok_or(Self::RANGE)?;
+        self.places = if self.coefficient == 0 { 0 } else { scale };
+        while self.places > 0 && self.coefficient % 10 == 0 {
+            self.coefficient /= 10;
+            self.places -= 1;
+        }
+        Ok(())
+    }
+
+    fn finish(self) -> Result<Number, String> {
+        if self.places == 0 {
+            return Number::from_i128(self.coefficient)
+                .ok_or_else(|| "the total is outside the supported JSON numeric range".into());
+        }
+        let places = self.places as usize;
+        let mut exact = format!("{:0width$}", self.coefficient.unsigned_abs(), width = places + 1);
+        exact.insert(exact.len() - places, '.');
+        if self.coefficient < 0 {
+            exact.insert(0, '-');
+        }
+        let result = exact.parse::<f64>().map_err(|_| Self::RANGE)?;
+        if result.to_string() != exact {
+            return Err(Self::RANGE.into());
+        }
+        Number::from_f64(result).ok_or_else(|| Self::RANGE.into())
+    }
+}
+
+// Select across all files before applying row predicates. Keep only a
+// reference to each winner. A tie at a superseded revision is irrelevant.
+fn latest_rows(value: &Value, op: &Value) -> Result<Value, String> {
+    let rows = value.as_array().ok_or("expected a list of rows")?;
+    let key = op["field"].as_str().ok_or("invalid key")?;
+    let order = op["order"].as_str().ok_or("invalid order field")?;
+    let mut positions: HashMap<_, usize> = HashMap::new();
+    let mut winners: Vec<(&Number, &Value, bool)> = Vec::new();
+    for (index, row) in rows.iter().enumerate() {
+        let id = row.get(key).filter(|id| id.is_string() || id.is_number() || id.is_boolean())
+            .ok_or_else(|| format!("row {index}: expected a non-null scalar key"))?;
+        let revision = row.get(order).and_then(Value::as_number)
+            .ok_or_else(|| format!("row {index}: expected a numeric order field"))?;
+        let id = comparison_key(id)?;
+        check_number(revision)?;
+        if let Some(&position) = positions.get(&id) {
+            let winner = &mut winners[position];
+            match compare_numbers(revision, winner.0) {
+                Ordering::Greater => *winner = (revision, row, false),
+                Ordering::Equal => winner.2 |= !same_record(winner.1, row),
+                Ordering::Less => (),
+            }
+        } else {
+            if winners.len() == GROUPS_MAX {
+                return Err(format!("more than {GROUPS_MAX} distinct keys"));
+            }
+            positions.insert(id, winners.len());
+            winners.push((revision, row, false));
+        }
+    }
+    if winners.iter().any(|winner| winner.2) {
+        return Err("conflicting rows tied for highest order".into());
+    }
+    // A subset of the already bounded rows cannot increase their size.
+    Ok(Value::Array(winners.into_iter().map(|(_, row, _)| row.clone()).collect()))
+}
+
+fn group_rows(value: &Value, op: &Value) -> Result<Value, String> {
+    let rows = value.as_array().ok_or("expected a list of rows")?;
+    let field = op["field"].as_str().ok_or("invalid group field")?;
+    let sum = op.get("sum").and_then(Value::as_str);
+    // Borrow the keys and maintain explicit insertion order. No input rows
+    // are copied into the groups, regardless of how large each group grows.
+    let mut positions = HashMap::new();
+    let mut groups: Vec<(&Value, usize, NumericTotal)> = Vec::new();
+    for (index, row) in rows.iter().enumerate() {
+        let fields = row
+            .as_object()
+            .ok_or_else(|| format!("row {index}: expected an object"))?;
+        let key = fields
+            .get(field)
+            .filter(|key| !key.is_array() && !key.is_object())
+            .ok_or_else(|| format!("row {index}: the grouping field must contain a scalar"))?;
+        let lookup = comparison_key(key)?;
+        let position = match positions.get(&lookup) {
+            Some(position) => *position,
+            None => {
+                if groups.len() == GROUPS_MAX {
+                    return Err(format!(
+                        "more than {GROUPS_MAX} groups. Narrow the rows before groupBy"
+                    ));
+                }
+                let position = groups.len();
+                positions.insert(lookup, position);
+                groups.push((key, 0, NumericTotal::default()));
+                position
+            }
+        };
+        let (_, count, total) = &mut groups[position];
+        *count += 1;
+        if let Some(sum) = sum {
+            let value = fields
+                .get(sum)
+                .and_then(Value::as_number)
+                .ok_or_else(|| format!("row {index}: the sum field must contain a number"))?;
+            total.add(value)?;
+        }
+    }
+    let mut output = Vec::with_capacity(groups.len());
+    let mut size = 2;
+    for (key, count, total) in groups {
+        let mut row = json!({"key":key, "count":count});
+        if sum.is_some() {
+            row["sum"] = Value::Number(total.finish()?);
+        }
+        account(&mut size, &row)?;
+        output.push(row);
+    }
+    Ok(Value::Array(output))
+}
+
 fn filter(value: &Value, op: &Value) -> Result<Value, String> {
     match op["op"].as_str() {
         Some("lines") => {
@@ -461,6 +757,9 @@ fn filter(value: &Value, op: &Value) -> Result<Value, String> {
                     }
                 }
             }
+            if rows.is_empty() && op["requireMatch"] == true {
+                return Err("no paths matched. Check the glob and project folder".into());
+            }
             Ok(Value::Array(rows))
         }
         Some("jsonLines") => {
@@ -469,6 +768,9 @@ fn filter(value: &Value, op: &Value) -> Result<Value, String> {
             let mut size = 2;
             for text in texts(value)? {
                 for line in text.split('\n') {
+                    if prefix.is_empty() && line.trim().is_empty() {
+                        continue;
+                    }
                     if let Some(json) = line.strip_prefix(prefix) {
                         let row: Value = serde_json::from_str(json)
                             .map_err(|_| "a line with the prefix is not followed by valid JSON")?;
@@ -477,26 +779,72 @@ fn filter(value: &Value, op: &Value) -> Result<Value, String> {
                     }
                 }
             }
+            // A manifest predicate selecting no files is an actual empty
+            // population. A file with no recognized records may mean the
+            // model guessed the wrong format. Never certify it as zero.
+            if rows.is_empty() && op["requireMatch"] == true
+                && !value.as_array().is_some_and(Vec::is_empty) {
+                return Err("no records matched. Check the literal prefix on a sample line".into());
+            }
+            // An empty selection has no schema. Otherwise even a sparse
+            // field or explicit null establishes that the key exists.
+            if !rows.is_empty() {
+                for field in op["requireFields"].as_array().into_iter().flatten() {
+                    let key = field.as_str().ok_or("invalid field name")?;
+                    if !rows.iter().any(|row| row.get(key).is_some()) {
+                        return Err(format!(
+                            "no input row has field {field}. Check the exact key on a sample row"
+                        ));
+                    }
+                }
+            }
             Ok(Value::Array(rows))
         }
-        Some("fieldEquals") => {
-            let rows = value
-                .as_array()
-                .ok_or("fieldEquals expects a list of rows")?;
+        Some("fieldEquals" | "fieldCompare") => {
+            let rows = value.as_array().ok_or("expected a list of rows")?;
             let key = op["field"].as_str().ok_or("invalid field")?;
+            let expected = comparison_key(&op["value"])?;
+            let cmp = if op["op"] == "fieldCompare" {
+                Some((
+                    op["cmp"].as_str().ok_or("invalid comparison")?,
+                    op["value"]
+                        .as_number()
+                        .ok_or("expected a numeric threshold")?,
+                ))
+            } else {
+                None
+            };
             let mut matches = Vec::new();
             let mut size = 2;
             for (index, row) in rows.iter().enumerate() {
                 let fields = row
                     .as_object()
                     .ok_or_else(|| format!("row {index}: expected an object"))?;
-                if fields.get(key) == op.get("value") {
+                let Some(actual) = fields.get(key) else { continue };
+                let keep = match cmp {
+                    None => comparison_key(actual)? == expected,
+                    Some((cmp, threshold)) => {
+                        let Some(n) = actual.as_number() else { continue };
+                        check_number(n)?;
+                        let order = compare_numbers(n, threshold);
+                        match cmp {
+                            "gt" => order.is_gt(),
+                            "gte" => order.is_ge(),
+                            "lt" => order.is_lt(),
+                            "lte" => order.is_le(),
+                            _ => false, // validate_pipe preflights every comparison.
+                        }
+                    }
+                };
+                if keep {
                     account(&mut size, row)?;
                     matches.push(row.clone());
                 }
             }
             Ok(Value::Array(matches))
         }
+        Some("latestBy") => latest_rows(value, op),
+        Some("groupBy") => group_rows(value, op),
         Some("pick") => {
             let fields = op["fields"].as_array().ok_or("invalid fields")?;
             let pick = |row: &Value| -> Result<Value, String> {
@@ -523,11 +871,15 @@ fn filter(value: &Value, op: &Value) -> Result<Value, String> {
                 pick(value)
             }
         }
-        Some("sum") => {
+        Some("stats" | "sum") => {
             let rows = value
                 .as_array()
                 .ok_or_else(|| format!("got {}; expected a list", kind(value)))?;
-            let mut total = 0.0;
+            let stats = op["op"] == "stats";
+            if stats && op.get("field").is_none() {
+                return Ok(json!({"count":rows.len()}));
+            }
+            let mut total = NumericTotal::default();
             for (index, row) in rows.iter().enumerate() {
                 let number = match op.get("field") {
                     // The usual slip: $collect of per-call rows is a list of
@@ -540,16 +892,16 @@ fn filter(value: &Value, op: &Value) -> Result<Value, String> {
                     Some(key) => field(row, key).map_err(|why| format!("row {index}: {why}"))?,
                     None => row,
                 };
-                total += number
-                    .as_f64()
-                    .filter(|n| n.is_finite())
+                let number = number.as_number()
                     .ok_or_else(|| format!("item {index} is {}; expected a number", kind(number)))?;
-                if !total.is_finite() {
-                    return Err("the total overflowed".into());
-                }
+                total.add(number)?;
             }
-            // Match the JSON prototype's integer representation for whole sums.
-            serde_json::from_str(&total.to_string()).map_err(|_| "the total overflowed".into())
+            let sum = Value::Number(total.finish()?);
+            if stats {
+                Ok(json!({"count":rows.len(),"total":sum}))
+            } else {
+                Ok(sum)
+            }
         }
         Some("length") => match value {
             Value::Array(rows) => Ok(json!(rows.len())),
@@ -564,6 +916,30 @@ fn filter(value: &Value, op: &Value) -> Result<Value, String> {
 #[cfg(test)]
 mod field_equals_tests {
     use super::*;
+
+    #[test]
+    fn filter_fields_only_require_presence_when_requested() {
+        let text = json!(r#"{"id":1,"rev":1,"flag":null}
+{"id":1,"rev":2}"#);
+        let parse = json!({"op":"jsonLines","prefix":"","requireFields":["flag"]});
+        let latest = json!({"op":"latestBy","field":"id","order":"rev"});
+        let is_null = json!({"op":"fieldEquals","field":"flag","value":null});
+        let stats = json!({"op":"stats","field":"id"});
+        for (ops, expected) in [
+            (json!([parse, is_null, stats]), json!({"count":1,"total":1})),
+            (json!([parse, latest, is_null, stats]), json!({"count":0,"total":0})),
+            (json!([{"op":"jsonLines","prefix":""},
+                    {"op":"fieldEquals","field":"unknown","value":true}, stats]),
+             json!({"count":0,"total":0})),
+        ] {
+            validate_pipe(Some(&ops)).unwrap();
+            assert_eq!(pipe(&text, Some(&ops)).unwrap(), expected);
+        }
+        for keys in [json!("x"), json!([null]), json!([""]), json!(vec!["x"; 9])] {
+            let ops = json!([{"op":"jsonLines","prefix":"","requireFields":keys}]);
+            assert!(validate_pipe(Some(&ops)).is_err());
+        }
+    }
 
     #[test]
     fn conditional_count_and_sum_preserve_types_and_skip_missing_fields() {
@@ -583,5 +959,229 @@ mod field_equals_tests {
             );
         }
         assert!(validate_pipe(Some(&json!([{"op":"fieldEquals","field":"x"}]))).is_err());
+    }
+}
+
+#[cfg(test)]
+mod aggregation_tests {
+    use super::*;
+
+    #[test]
+    fn numeric_keys_match_across_json_spellings_without_coercing_other_types() {
+        let rows: Value = serde_json::from_str(
+            r#"[{"k":1},{"k":1.0},{"k":1e0},{"k":"1"},{"k":true},{"k":1.5},
+                {"k":0},{"k":-0.0},{"k":9007199254740992},{"k":9007199254740993}]"#,
+        ).unwrap();
+        for (value, count) in [
+            (json!(1), 3),
+            (json!(1.0), 3),
+            (json!(-0.0), 2),
+            (json!("1"), 1),
+            (json!(true), 1),
+            (json!(1.5), 1),
+            (json!(9007199254740993u64), 1),
+        ] {
+            let op = json!({"op":"fieldEquals","field":"k","value":value});
+            assert_eq!(filter(&rows, &op).unwrap().as_array().unwrap().len(), count);
+        }
+        let group = json!({"op":"groupBy","field":"k"});
+        assert_eq!(filter(&rows, &group).unwrap(), json!([
+            {"key":1,"count":3},{"key":"1","count":1},{"key":true,"count":1},
+            {"key":1.5,"count":1},{"key":0,"count":2},
+            {"key":9007199254740992u64,"count":1},{"key":9007199254740993u64,"count":1}
+        ]));
+    }
+
+    #[test]
+    fn latest_numeric_keys_reconcile_equivalent_retries_but_keep_real_conflicts() {
+        let op = json!({"op":"latestBy","field":"key","order":"rev"});
+        let mut rows = json!([
+            {"key":1,"rev":1,"amount":3},
+            {"key":1.0,"rev":2,"amount":4,"info":[{"v":0}]},
+            {"key":1,"rev":2.0,"amount":4.0,"info":[{"v":-0.0}]},
+            {"key":"1","rev":3,"amount":7}
+        ]);
+        assert_eq!(filter(&rows, &op).unwrap(), json!([rows[1],rows[3]]));
+        for conflict in [json!(1), json!("0"), json!(false), json!([])] {
+            rows[2]["info"][0]["v"] = conflict;
+            assert!(filter(&rows, &op).unwrap_err().contains("conflicting"));
+        }
+    }
+
+    #[test]
+    fn decimal_alignment_is_checked_and_cancellation_releases_the_scale() {
+        let sum = |rows: Value| filter(&rows, &json!({"op":"sum"}));
+        assert_eq!(sum(json!([1e-100, -1e-100, 2])).unwrap(), 2);
+        assert_eq!(sum(json!([2, -2, 1e-100])).unwrap(), json!(1e-100));
+        assert_eq!(sum(json!([0.03, -0.25, -0.1])).unwrap(), json!(-0.32));
+        for rows in [json!([1, 1e-100]), json!([1e-100, 1]), json!([u64::MAX, 1e-20])] {
+            assert!(sum(rows).unwrap_err().contains("precision"));
+        }
+    }
+
+    #[test]
+    fn summing_qualifying_groups_preserves_large_integers() {
+        let rows = json!([{"k":"a","n":9_007_199_254_740_993_u64},{"k":"b","n":4}]);
+        let ops = json!([
+            {"op":"groupBy","field":"k","sum":"n"},
+            {"op":"fieldCompare","field":"sum","cmp":"gt","value":100},
+            {"op":"sum","field":"sum"}
+        ]);
+        assert_eq!(pipe(&rows, Some(&ops)).unwrap(), json!(9_007_199_254_740_993_u64));
+    }
+
+    #[test]
+    fn field_compare_preserves_integer_precision_and_never_coerces_text() {
+        let edge = 9_007_199_254_740_992_u64;
+        let rows = json!([
+            {"x": edge + 1}, {"x": edge}, {"x": -2}, {"x": -2.5}, {"x": u64::MAX},
+            {"x": "9007199254740993"}, {"x": null}, {}
+        ]);
+        for (cmp, threshold, expected) in [
+            (
+                "gt",
+                json!(edge),
+                json!([{"x":edge + 1},{"x":u64::MAX}]),
+            ),
+            (
+                "gt",
+                json!((edge - 1) as f64),
+                json!([{"x":edge + 1},{"x":edge},{"x":u64::MAX}]),
+            ),
+            (
+                "gte",
+                json!(edge + 1),
+                json!([{"x":edge + 1},{"x":u64::MAX}]),
+            ),
+            ("lt", json!(-2), json!([{"x":-2.5}])),
+            ("lte", json!(-2.0), json!([{"x":-2},{"x":-2.5}])),
+            ("gt", json!(u64::MAX), json!([])),
+        ] {
+            let op = json!({"op":"fieldCompare","cmp":cmp,"field":"x","value":threshold});
+            validate_pipe(Some(&json!([op]))).unwrap();
+            assert_eq!(filter(&rows, &op).unwrap(), expected);
+        }
+        let ambiguous = json!({"op":"fieldCompare","cmp":"gt","field":"x","value":edge as f64});
+        assert!(filter(&rows, &ambiguous).is_err());
+        let op = json!({"op":"fieldCompare","cmp":"gt","field":"x","value":edge});
+        assert!(filter(&json!([{}, "PRIVATE"]), &op)
+            .unwrap_err()
+            .contains("row 1"));
+        let order =
+            |a: Value, b: Value| compare_numbers(a.as_number().unwrap(), b.as_number().unwrap());
+        assert_eq!(order(json!(edge + 1), json!(edge as f64)), Ordering::Greater);
+        assert_eq!(
+            order(json!(i64::MIN), json!(-2f64.powi(63))),
+            Ordering::Equal
+        );
+        assert_eq!(order(json!(i64::MAX), json!(2f64.powi(63))), Ordering::Less);
+        assert_eq!(order(json!(u64::MAX), json!(2f64.powi(64))), Ordering::Less);
+        assert_eq!(
+            order(json!(-2f64.powi(64)), json!(i64::MIN)),
+            Ordering::Less
+        );
+        assert_eq!(
+            order(json!(-1), json!(-1.0000000000000002)),
+            Ordering::Greater
+        );
+        assert_eq!(order(json!(-0.0000000000000002), json!(0)), Ordering::Less);
+    }
+
+    #[test]
+    fn grouped_counts_and_sums_preserve_keys_order_and_large_integer_totals() {
+        let rows = json!([
+            {"k":"1","n":u64::MAX}, {"k":1,"n":0.75}, {"k":null,"n":-1},
+            {"k":"1","n":-2}, {"k":1,"n":0.125}, {"k":false,"n":0}
+        ]);
+        let op = json!({"op":"groupBy","field":"k","sum":"n"});
+        assert_eq!(
+            filter(&rows, &op).unwrap(),
+            json!([
+                {"key":"1","count":2,"sum":u64::MAX - 2},
+                {"key":1,"count":2,"sum":0.875},
+                {"key":null,"count":1,"sum":-1},
+                {"key":false,"count":1,"sum":0}
+            ])
+        );
+        let counts = json!({"op":"groupBy","field":"k"});
+        assert_eq!(
+            filter(&json!([{"k":"A"},{"k":"A"}]), &counts).unwrap(),
+            json!([{"key":"A","count":2}])
+        );
+        assert_eq!(filter(&json!([]), &op).unwrap(), json!([]));
+    }
+
+    #[test]
+    fn group_limits_and_invalid_data_fail_without_disclosing_values() {
+        let op = json!({"op":"groupBy","field":"k","sum":"n"});
+        let mut rows: Vec<_> = (0..GROUPS_MAX).map(|i| json!({"k":i,"n":1})).collect();
+        assert_eq!(
+            filter(&Value::Array(rows.clone()), &op)
+                .unwrap()
+                .as_array()
+                .unwrap()
+                .len(),
+            GROUPS_MAX
+        );
+        rows.push(json!({"k":GROUPS_MAX,"n":1}));
+        assert!(filter(&Value::Array(rows), &op)
+            .unwrap_err()
+            .contains("128 groups"));
+        for invalid in [
+            json!([{"k":"PRIVATE","n":"PRIVATE"}]),
+            json!([{"k":"PRIVATE"}]),
+            json!([{"n":1}]),
+            json!([{"k":["PRIVATE"],"n":1}]),
+            json!([{"k":"PRIVATE","n":u64::MAX},{"k":"PRIVATE","n":1}]),
+            json!([{"k":"PRIVATE","n":1e308},{"k":"PRIVATE","n":1e308}]),
+        ] {
+            assert!(!filter(&invalid, &op).unwrap_err().contains("PRIVATE"));
+        }
+        let huge = json!([{"k":"x".repeat(VALUE_MAX),"n":1}]);
+        assert!(filter(&huge, &op).unwrap_err().contains("1MiB"));
+    }
+
+    #[test]
+    fn new_filters_are_preflighted_and_unavailable_inputs_never_return_totals() {
+        let write =
+            json!([[{"id":"w","tool":"write_file","args":{"path":"out","content":"data"}}]]);
+        for op in [
+            json!({"op":"fieldCompare","field":"n","cmp":"ne","value":1}),
+            json!({"op":"fieldCompare","field":"n","cmp":"lt","value":"1"}),
+            json!({"op":"fieldCompare","field":"","cmp":"lt","value":1}),
+            json!({"op":"groupBy","field":"k","sum":null}),
+            json!({"op":"groupBy","field":"k","sumField":"n"}),
+        ] {
+            let invalid = json!({"stages":write,"output":{"$ref":"w","pipe":[op]}});
+            assert!(validate(&invalid).is_err());
+        }
+        let results = Results::from([("denied".to_string(), Err(REFUSED))]);
+        let mut lost = Vec::new();
+        let output = json!({"safe":1,"totals":{"$collect":[{"k":"a","n":1},{"$ref":"denied"}],
+                    "pipe":[{"op":"groupBy","field":"k","sum":"n"}]}});
+        assert_eq!(
+            resolve_output(&output, &results, &mut lost).unwrap(),
+            json!({"safe":1,"totals":null})
+        );
+        assert_eq!(lost.len(), 1);
+        assert!(lost[0].1.contains(REFUSED));
+    }
+
+    #[test]
+    fn reference_diagnostics_locate_the_consumer_and_producer() {
+        let consumer = json!({"id":"f","tool":"read_file","forEach":{"$ref":"d","pipe":[{"op":"lines"}]},
+                              "args":{"path":{"$item":true}}});
+        let producer = json!({"id":"d","tool":"read_file","args":{"path":"dispatch.txt"}});
+        let invalid = json!({"stages":[[consumer,producer]],"output":{"$ref":"f"}});
+        let why = validate(&invalid).err().unwrap();
+        assert!(why.contains("stages[0] call \"f\" forEach") && why.contains("$ref \"d\""));
+        assert!(why.contains("earlier stage"));
+        let corrected = json!({"stages":[[producer],[consumer]],"output":{"$ref":"f"}});
+        assert!(validate(&corrected).is_ok());
+        let unknown = json!({"stages":[[producer]],"output":{"$ref":"typo"}});
+        let why = validate(&unknown).err().unwrap();
+        assert!(why.contains("output") && why.contains("\"typo\" names no call"));
+        let malformed = json!({"stages":[[producer]],"output":{"$ref":"UNTRUSTED\n".repeat(100)}});
+        assert!(!validate(&malformed).err().unwrap().contains("UNTRUSTED"));
     }
 }

@@ -84,7 +84,7 @@ impl Fixture {
             .call_from_confined_device(
                 intent,
                 crate::Caller::in_process(apex_core::GeneratedUiCapability::Unsupported),
-                peer.into(),
+                peer.into(), 1,
                 Arc::new(|| Ok(())),
             )
             .await

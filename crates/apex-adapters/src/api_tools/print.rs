@@ -201,10 +201,9 @@ impl Turn<'_> {
                     }
                 );
                 Done {
-                    text,
-                    images: Vec::new(),
                     failed: r.timed_out || r.code != Some(0),
                     code: r.code,
+                    ..Done::text(text)
                 }
             });
             return (step, result);

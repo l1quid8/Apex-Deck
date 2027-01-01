@@ -45,7 +45,7 @@ async fn from(f: &Fixture, endpoint: &str, request: Value) -> Result<Value, Stri
         .call_from_confined_device(
             intent(f, request),
             crate::Caller::in_process(apex_core::GeneratedUiCapability::Unsupported),
-            endpoint.into(),
+            endpoint.into(), 1,
             Arc::new(|| Ok(())),
         )
         .await
@@ -192,7 +192,7 @@ async fn privacy_revocation_cancellation_and_changed_permissions_stop_work_witho
                     .call_from_confined_device(
                         stale,
                         crate::Caller::in_process(apex_core::GeneratedUiCapability::Unsupported),
-                        DEVICE.into(),
+                        DEVICE.into(), 1,
                         Arc::new(|| Ok(()))
                     )
                     .await
@@ -275,7 +275,7 @@ async fn supply(f: &Fixture, input: Value) -> Result<Value, String> {
         .call_from_confined_device(
             input,
             crate::Caller::in_process(apex_core::GeneratedUiCapability::Unsupported),
-            "paired-phone".into(),
+            "paired-phone".into(), 1,
             Arc::new(|| Ok(())),
         )
         .await

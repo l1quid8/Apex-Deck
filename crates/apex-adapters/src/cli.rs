@@ -143,12 +143,17 @@ pub struct CliParticipant {
     /// settings instead of requiring the standalone `gemini` CLI.
     prefer_agy: bool,
     code_mode: Option<crate::code_mode_mcp::Launch>,
+    /// A reply bridge accepts frames in round zero and feeds private tool results to later rounds.
+    reply_round: Option<usize>,
     code_mode_cancel: std::sync::Arc<crate::code_mode_mcp::Cancellation>,
     /// Skills the agent may look up itself.
     skills: Option<apex_core::deck_skills::AgentSkills>,
     /// Where the person's own settings are, if not in their home folder.
     home: Option<PathBuf>,
 }
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CodeModeTransport { Mcp, Reply }
 
 /// A start with Deck's approval hook, and the arguments that load it.
 struct Hooked {
@@ -179,7 +184,7 @@ enum Unloaded {
 
 impl CliParticipant {
     pub fn new(config: ParticipantConfig) -> Self {
-        Self { config, live: None, timeout: TURN_TIMEOUT, watchdog_managed: false, cwd: None, path: None, find_path: None, codex_hook: None, temp: None, plan: None, tools_disabled: false, native_guarded: false, review_scoped: false, mcp_disabled: false, isolation: None, processes: Registry::default(), cargo_target_dir: None, attachment_roots: Vec::new(), deck: None, data_dir: None, observed_addrs: Vec::new(), computer: None, computer_only: false, own_login: false, prefer_agy: false, code_mode: None, code_mode_cancel: Default::default(), skills: None, home: None }
+        Self { config, live: None, timeout: TURN_TIMEOUT, watchdog_managed: false, cwd: None, path: None, find_path: None, codex_hook: None, temp: None, plan: None, tools_disabled: false, native_guarded: false, review_scoped: false, mcp_disabled: false, isolation: None, processes: Registry::default(), cargo_target_dir: None, attachment_roots: Vec::new(), deck: None, data_dir: None, observed_addrs: Vec::new(), computer: None, computer_only: false, own_login: false, prefer_agy: false, code_mode: None, reply_round: None, code_mode_cancel: Default::default(), skills: None, home: None }
     }
 
     /// Start a conversation turn with tools disabled at both the CLI and
@@ -289,15 +294,29 @@ impl CliParticipant {
         self.computer.is_some() && (self.computer_only || (!self.mcp_disabled && !self.tools_disabled))
     }
 
-    fn code_mode_on(&self) -> bool {
-        if !crate::code_mode_policy::policy(self.data_dir.as_deref()).enabled() { return false; }
-        // The Linux jail has its own network namespace and helper channel;
-        // a host-loopback relay must never be advertised inside that jail.
+    fn code_mode_transport(&self) -> Option<CodeModeTransport> {
+        if self.tools_disabled || self.mcp_disabled || self.review_scoped || self.isolation.is_some()
+            || !crate::code_mode_policy::policy(self.data_dir.as_deref()).enabled() {
+            return None;
+        }
         #[cfg(unix)]
-        if crate::linux_jail::should_jail(self.config.access) { return false; }
-        !self.tools_disabled && !self.mcp_disabled && self.isolation.is_none()
-            && self.codex_hook.as_ref().is_some_and(|p| p.is_file())
-            && matches!(self.config.backend, Backend::Agent { tool: AgentTool::ClaudeCode | AgentTool::Codex, .. })
+        if crate::linux_jail::should_jail(self.config.access) { return None; }
+        match self.config.backend {
+            Backend::Agent { tool: AgentTool::ClaudeCode | AgentTool::Codex, .. }
+                if self.codex_hook.as_ref().is_some_and(|p| p.is_file()) => Some(CodeModeTransport::Mcp),
+            Backend::Agent { tool: AgentTool::Gemini, .. } if self.cwd.is_some() => Some(CodeModeTransport::Reply),
+            _ => None,
+        }
+    }
+
+    fn cli_toolbox(&self) -> crate::api_tools::ToolBox {
+        let context = BuildContext {
+            cwd: self.cwd.clone(), path: self.path.clone(), temp: self.temp.clone(),
+            cargo_target_dir: self.cargo_target_dir.clone(), attachment_roots: self.attachment_roots.clone(),
+            data_dir: self.data_dir.clone(), observed_addrs: self.observed_addrs.clone(), skills: self.skills.clone(),
+            ..Default::default()
+        };
+        crate::api_tools::ToolBox::new_with_bot(&context, self.config.id.to_string())
     }
 
     /// The program that relays Deck's tools to the agent: Deck itself.
@@ -1135,16 +1154,24 @@ fn random_token() -> String {
         stderr_text: &str,
         reader: EventReader,
     ) -> Result<Reply, ParticipantError> {
-        let private=self.computer.is_some() || reader.has_computer_content();
-        let shown = if private {"[computer content hidden]".into()} else {reader.streamed().to_string()};
-        let private_summary = private.then(|| reader.private_failure_summary());
-        let incomplete = self.bridges_computer() && !reader.complete_response();
+        let private_input = self.computer.is_some() || reader.has_computer_content()
+            || self.reply_round.is_some_and(|round| round > 0);
+        let streamed = if private_input { String::new() } else { reader.streamed().to_string() };
+        let private_summary = (private_input || self.reply_round.is_some()).then(|| reader.private_failure_summary());
+        let incomplete = self.reply_round.is_some() && !reader.complete_response();
         let outcome = reader.outcome();
         if !success || outcome.error.is_some() {
             if self.bridges_computer() && (outcome.error.as_deref().is_some_and(|e| crate::openai::refuses_images(&e.to_lowercase()))
                 || crate::openai::refuses_images(&stderr_text.to_lowercase())) {
                 return Err(ParticipantError::Failed(crate::api_tools::NO_SCREENSHOTS.into()));
             }
+            // Even round zero can fail while echoing its request or the framed prompt.
+            let echoes_frame = |text: &str| text.contains(computer_bridge::PREFIX) ||
+                (text.contains('\x1b') && AnsiStripper::default().push(text).contains(computer_bridge::PREFIX));
+            let private = private_input || (self.reply_round.is_some() &&
+                [Some(streamed.as_str()), Some(stderr_text), Some(outcome.text.as_str()), outcome.error.as_deref()]
+                    .into_iter().flatten().any(echoes_frame));
+            let shown = if private { "[computer content hidden]" } else { &streamed };
             let detail = if private {"[computer content hidden]".into()} else {AnsiStripper::default().push(stderr_text.trim())};
             // The full output can run to pages; keep it in the app's log
             // and show the chat only the part that says what went wrong.
@@ -1154,16 +1181,20 @@ fn random_token() -> String {
             );
             // A tool's own statement of what went wrong beats anything
             // picked out of its log.
-            let summary = private_summary.unwrap_or_else(|| outcome
+            let gemini_summary = if private && self.reply_round.is_some() && matches!(program, "agy" | "antigravity" | "gemini") {
+                [outcome.error.as_deref(), Some(stderr_text), (!success).then_some(outcome.text.as_str())]
+                    .into_iter().flatten().find_map(computer_bridge::gemini_failure).map(str::to_owned)
+            } else { None };
+            let summary = gemini_summary.or(private_summary.filter(|_| private)).unwrap_or_else(|| outcome
                 .error
                 .as_deref()
                 .and_then(last_lines)
-                .unwrap_or_else(|| failure_summary(&detail, &shown)));
+                .unwrap_or_else(|| failure_summary(&detail, shown)));
             // Private errors can still give sign-in guidance. Only the
             // fixed local hint is displayed, never provider diagnostics.
             let hint = self.sign_in_hint(program, &summary)
                 .or_else(|| {
-                    if !self.bridges_computer() { return None; }
+                    if !private || self.reply_round.is_none() { return None; }
                     outcome.error.as_deref().and_then(|error| self.sign_in_hint(program, error))
                         .or_else(|| self.sign_in_hint(program, stderr_text))
                 })
@@ -1171,8 +1202,8 @@ fn random_token() -> String {
             let how = if success { "reported an error".to_string() } else { format!("exited with {status}") };
             return Err(ParticipantError::Failed(format!("`{program}` {how}: {summary}{hint}")));
         }
-        if incomplete && outcome.text.contains(computer_bridge::PREFIX) {
-            return Err(ParticipantError::Failed("Incomplete computer tool response. No call was made.".into()));
+        if incomplete && computer_bridge::mentions_request(&outcome.text) {
+            return Err(ParticipantError::Failed("Incomplete private tool response. No call was made.".into()));
         }
         Ok(Reply {
             cached_input_tokens: outcome.cached_input_tokens,
@@ -1691,7 +1722,10 @@ impl Participant for CliParticipant {
         let skipped_image = !loaded.skipped.is_empty();
         let images = loaded.images;
         // The bridge stages each round after adding its tool results.
-        let _staged = if self.bridges_computer() {
+        let transport = self.code_mode_transport();
+        let reply_batch = transport == Some(CodeModeTransport::Reply);
+        let reply_bridge = self.bridges_computer() || reply_batch;
+        let _staged = if reply_bridge {
             self.code_mode_cancel.reset();
             None
         } else {
@@ -1710,7 +1744,7 @@ impl Participant for CliParticipant {
             on_progress(update);
         };
         let on_progress: ProgressSink<'_> = &heard;
-        let code_mode = self.code_mode_on();
+        let code_mode = transport == Some(CodeModeTransport::Mcp);
         let bridge = if code_mode || self.skills_bridge_on() {
             self.code_mode_cancel.reset();
             match crate::code_mode_mcp::Bridge::bind().await {
@@ -1789,17 +1823,14 @@ impl Participant for CliParticipant {
                 finish(live, &reply);
                 return Ok(reply);
             }
-            if self.bridges_computer() {
-                return self.run_computer_bridge(program, &args, format, prompt, images, on_progress, &approver).await;
+            if reply_bridge {
+                return runner.run_reply_bridge(program, &args, format, prompt, images, on_progress, &approver, reply_batch).await;
             }
             self.run_one_shot(program, args, format, prompt, on_progress, &approver).await
         });
         let turn = async {
             if let Some(bridge) = &bridge {
-                let context = BuildContext {cwd:self.cwd.clone(),path:self.path.clone(),temp:self.temp.clone(),
-                    cargo_target_dir:self.cargo_target_dir.clone(),attachment_roots:self.attachment_roots.clone(),
-                    data_dir:self.data_dir.clone(),observed_addrs:self.observed_addrs.clone(),skills:self.skills.clone(),..Default::default()};
-                let mut tools = crate::api_tools::ToolBox::new_with_bot(&context, self.config.id.to_string());
+                let mut tools = self.cli_toolbox();
                 if !code_mode { tools.code_mode_policy = crate::code_mode_policy::off(); }
                 let mut batch = crate::api_tools::Turn::new(&tools,self.config.access,self.plan.is_some(),self.plan.unwrap_or(self.config.access),&approver,on_progress);
                 tokio::select! {
@@ -1872,7 +1903,7 @@ mod tests {
         let review = bot.for_review(&mut request);
         assert!(request.computer.is_none());
         assert!(review.live.is_none() && !review.computer_on() && review.computer.is_none());
-        assert!(!review.computer_only && review.codex_hook.is_none() && !review.code_mode_on());
+        assert!(!review.computer_only && review.codex_hook.is_none() && review.code_mode_transport().is_none());
         assert!(review.tools_disabled && review.mcp_disabled);
         assert!(review.review_scoped);
         assert!(bot.computer_on() && bot.live.is_some());
@@ -1966,22 +1997,22 @@ mod tests {
 
     #[cfg(target_os = "macos")]
     #[test]
-    fn code_mode_registration_is_automatic_only_for_worker_claude_and_codex() {
+    fn code_mode_uses_the_worker_transport_and_obeys_host_policy() {
         for tool in [AgentTool::ClaudeCode, AgentTool::Codex, AgentTool::Gemini] {
             let config = serde_json::from_value(serde_json::json!({"id":"test","display_name":"Test","backend":{"kind":"agent","tool":tool}})).unwrap();
             let bot = super::CliParticipant::new(config).with_context(&crate::BuildContext {
                 codex_hook: Some(std::env::current_exe().unwrap()), ..Default::default()
             });
-            assert_eq!(bot.code_mode_on(), tool != AgentTool::Gemini);
+            assert_eq!(bot.code_mode_transport().is_some(), tool != AgentTool::Gemini);
             let data = std::env::temp_dir().join(format!("cli-code-mode-policy-{}-{tool:?}", std::process::id()));
-            let bot = bot.with_context(&crate::BuildContext { data_dir: Some(data.clone()), codex_hook: Some(std::env::current_exe().unwrap()), ..Default::default() });
+            let bot = bot.with_context(&crate::BuildContext { cwd: Some(data.clone()), data_dir: Some(data.clone()), codex_hook: Some(std::env::current_exe().unwrap()), ..Default::default() });
             crate::set_code_mode_enabled(&data, false);
-            assert!(!bot.code_mode_on(), "Off must disable automatic MCP setup for {tool:?}");
+            assert!(bot.code_mode_transport().is_none(), "Off must disable automatic MCP setup for {tool:?}");
             crate::set_code_mode_enabled(&data, true);
-            assert_eq!(bot.code_mode_on(), tool != AgentTool::Gemini);
-            assert!(!bot.clone().with_tools_disabled().code_mode_on());
-            assert!(!bot.clone().with_mcp_disabled().code_mode_on());
-            assert!(!bot.with_computer_tools_only().code_mode_on());
+            assert_eq!(bot.code_mode_transport(), Some(if tool == AgentTool::Gemini { super::CodeModeTransport::Reply } else { super::CodeModeTransport::Mcp }));
+            assert!(bot.clone().with_tools_disabled().code_mode_transport().is_none());
+            assert!(bot.clone().with_mcp_disabled().code_mode_transport().is_none());
+            assert!(bot.with_computer_tools_only().code_mode_transport().is_none());
         }
     }
 

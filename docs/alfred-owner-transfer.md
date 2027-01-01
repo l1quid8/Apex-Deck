@@ -1,10 +1,50 @@
-# Moving Alfred between two paired machines
+# Choose where an Apex agent lives
 
-This preview is disabled by default. Existing Mac and Windows assistants continue working locally. Use isolated test profiles and synthetic conversations while validating the preview.
+New desktop agents start on **This computer**. No VPS or pairing is required. The agent can work while its computer is awake and Deck is running. A VPS is optional if you want a machine that can stay online.
 
-## Configure a test pair
+## Move an agent
 
-Both daemons must include remote support and already have paired identities. Use a signed Mac or Windows desktop and a paired Linux destination. Update both machines first. The desktop must have full paired access to the destination. A LAN token, SSH session or ordinary phone connection cannot perform a move.
+1. Open the agent’s **Settings → Agent location** on the computer running it or the desktop that created it there or moved it there. Use **Manage machines** to pair another Mac, Windows PC or Linux VPS if needed. Both ends of the move must be online and updated. Each remote machine needs a full-access pairing with the desktop you’re using. A LAN token or SSH connection alone cannot authorize a move.
+2. Choose a destination and a text provider configured there. Deck can use a saved provider, a detected agent on a machine with no saved profiles, or an eligible existing assistant’s provider. Check its sign-in on the destination. Moving does not copy credentials or change the other assistant.
+3. Choose **Review move**. Finish outstanding work and approvals, stop active watches and disconnect iMessage first. Local-only agents, agents with endpoint restrictions and participants in shared Alfred sessions cannot use this transfer.
+4. Review the destination, provider and history. Chat, memory, preferences, budget, spending history and schedule activity travel with the agent. The daily limit still accounts for worker spending and holds for unknown charges. History and files can contain private information. Projects, tasks, folder access, logins, approval grants and executable commands stay on their machine. Select any managed PNG, JPEG, WebP, text or PDF attachments you want to send. The total limit is 20 MB and may be lower when either machine has little room for the encoded history.
+5. Confirm and choose **Move to** the selected machine. The original stays writable until the destination verifies a copy. If the original changes, discard the staged copy and review again. Deck makes the original read-only before activating the new copy. The new copy has its own ID and starts with read-only permissions. Review unsent drafts and grant folder access on the destination as needed.
+
+Deck waits up to 30 seconds for each transfer reply. If the activation reply goes missing, Deck checks the saved move on both machines. It shows the new location only when the original is read-only and the destination has activated that same copy. If Deck cannot confirm the move, choose **Check both machines**. Checking never starts the agent again.
+
+To replace an eligible schedule, grant a folder on the new machine. Reopen **Agent location**, select the schedule and enter a new executable and its arguments, one per line. Check the folder, command and interval, then choose **Propose in chat**. Approve each proposal separately in chat. Only future occurrences run. Other schedules move as history.
+
+## Return or choose another location
+
+Open **Agent location** on the active agent or choose **Choose another location** after a move. For example, after moving from a Mac to a PC, you can open Deck on the PC and move directly to a paired VPS while the Mac is offline. You can also use the Mac to coordinate that move if it has full access to both machines. The PC stays in charge until it signs the handoff. Earlier locations stay locked.
+
+Choose **Return to previous location** and **Review return** to restore the previous copy using the desktop that coordinated that move. Finish work on the current machine and select new files to return. Deck verifies the latest chat, memory and selected files before the current machine stops. The previous copy stays locked until it receives the signed release. Previously active command schedules stay paused for review.
+
+After the destination saves an active copy, it sends a signed receipt for that exact move. Only then can the frozen machine drop duplicate chat and memory text. It keeps the identity locked, with request IDs, local-only details, files, spending and memory changes needed for a verified return. If the receipt is lost, the full frozen copy stays in place until Deck can verify it. When the desktop that managed the move starts or reconnects with both machines, it requests the receipt again, even if the agent has since moved onward. If activation is still pending or you close the move dialog, Deck keeps checking while both machines stay connected. If a cleanup request goes unanswered for 30 seconds, Deck stops waiting for that reply. It checks the frozen move again before requesting another receipt. The delay between retries increases up to one minute. This retries cleanup only. It cannot activate, stop or return an agent. Both machines need a version of Deck that supports receipt recovery. Local records and transfer checkpoints still take space.
+
+If the restore reply goes missing, Deck checks the saved return on both machines. If either is offline, reconnect and choose **Check both machines**. Once Deck verifies the return, you can open the restored agent. Checking never repeats the restore.
+
+Once the restore is saved, Deck sends a signed receipt. The machine you left can then drop identical chat and memory from that visit while keeping the old identity locked. Local files and history with local-only details stay there. A lost receipt leaves the restored agent usable. The desktop that managed the return retries cleanup even if you close the dialog, reconnect later or move the agent again. It requests the signed receipt for that specific visit. A later move can stay active while Deck cleans up the earlier visit. If either machine runs an older version, Deck checks the saved visit on both machines before sending the receipt. If a later move blocks that check, the duplicate stays locked until Deck can verify the return. A new move on the same route still requires your confirmation.
+
+## Recover an older agent on a headless Linux VPS
+
+An agent created before Deck recorded its desktop may have no controller. A full pairing alone cannot claim it. For an eligible agent, **Agent location → Authorize this desktop → VPS administrator instructions** shows a separate JSON grant for this agent and desktop. Opening it makes no change.
+
+1. The VPS administrator must verify the daemon user ID, host ID, public server and desktop endpoint IDs, agent ID and creation time, and current pairing revision independently against the installation and pairing records. Never put private keys or invitations in this file.
+2. Install the verified JSON as `/etc/apex-deck/agent-owner.json`, readable by the daemon. The file and all parent directories must be owned by root, without symlinks or group or other write access. Use a regular file with one link and at most 4096 bytes. Restart the daemon. A managed route cannot use recovery.
+3. Reconnect and choose **Check again**. After the destination picker appears, remove the grant file. The desktop stays recorded as controller for this agent. To revoke access, remove its pairing. A new grant cannot replace a saved creator, claim a transferred agent, or override sharing and privacy restrictions.
+
+## Recover an interrupted move
+
+Keep both machines’ saved data and pairing intact. Reconnect them and use **Resume an agent move** or **Check both machines** to review the last saved step. Reopening the dialog never authorizes a write. You can discard a staged copy before activation. If the original is already read-only, also restore it. If a file cannot be written, correct the file or disk problem and retry.
+
+If you lose the destination before the original becomes read-only, choose **Stop move** to keep using the agent on its current machine. The staged data may remain there but cannot run. If you reconnect, discard that staged copy before moving there again.
+
+Once the original is read-only, it stays locked if the destination cannot be checked. Do not downgrade either daemon or restore an independent backup while a move is in progress. Reconnect both ends of the interrupted move to finish it. A completed move can continue from its new location even if an earlier machine is offline.
+
+## Managed installations with a fixed route
+
+A configured administrator route restricts moves to the original two machines and uses separate confirmations for each step. The paired location picker applies when neither machine has a fixed route. An invalid or conflicting setting disables moves. Keep the same settings on both machines until a fixed move has returned. Removing them preserves the lock and prevents resuming that move until the route is restored.
 
 Configure the same UTF-8 JSON object without a byte order mark on both machines before starting the daemons. Compare each public ID independently with the existing pairing. Use only one configuration source per daemon. Conflicting or unreadable settings disable moves.
 
@@ -20,19 +60,3 @@ Configure the same UTF-8 JSON object without a byte order mark on both machines 
 | `clientEndpointId` | The desktop client's public paired device ID on the Linux host |
 
 Never supply a secret key, a token, a provider credential or an invitation. The destination's existing assistant remains separate. Its provider is used locally and the new assistant starts with read-only access.
-
-## Review and move
-
-1. Open the assistant's Settings and choose **Move or restore Alfred**. Check both machine names and the destination provider. Resolve pending work, approvals, integrations and active watches first. Disconnect iMessage. Local-only assistants and profiles with endpoint restrictions stay on their machine.
-2. Review the counts. Conversation, memory and file contents may include private information. Choose individual managed PNG, JPEG, WebP, text or PDF attachments up to 20 MB in total. Both computers also need space for the encoded copy alongside their saved conversations. The usable limit can be much smaller. If the copy does not fit, leave the assistant on its current machine and select fewer attachments. The preview selects none by default. Other files, designs, project or folder grants, old approval records, login credentials and executable commands stay on their machine. Schedule timing and run counts move as history.
-3. Prepare and send a test copy. The original continues accepting messages during this step. Each part is verified and large copies can resume after a disconnect. A changed source revision or a changed selected file requires a new copy. The destination cannot use the staged copy for chat or work.
-4. Confirm **Make the original read-only**. The destination verifies the signed freeze receipt when you authorize activation. Check the destination provider and access before choosing **Activate on destination**. A new assistant ID keeps earlier clients' queued messages separate. After both identities match, review any old draft text and attach files again as needed.
-5. Check the file verification receipts. To replace an eligible schedule, grant a folder in the new assistant’s settings first. Reopen **Move or restore Alfred**, select the prior schedule by ID and timing, then enter a new executable and its arguments, one per line. Review the folder, command and interval before choosing **Propose in chat**. The new schedule requires separate approval in chat. Resolve each proposal before reviewing the next one. It starts at a future occurrence. A declined replacement stays declined. Create other schedules directly in chat.
-
-## Resume or return
-
-Reopen **Move or restore Alfred** from Settings or **Add a teammate**. Choose **Check both machines** after a dropped connection. A copy can be discarded before activation. If the original is already read-only, also confirm the restore.
-
-To return after activation, finish work on the destination, select any new managed attachments to return, then choose **Stop the destination**. The desktop receives the selected data in verified parts and checks the complete return copy before the destination stops. If the connection drops, check both machines and resume. If history or your selection changed, verify the new copy again. The original remains read-only until it receives the final release receipt. Check the final counts and restore the original. If writing a file fails during restore, keep the data on both machines and retry after fixing the file or disk issue. Returned history includes new messages, memory changes, finished operation records and schedule run counts. Receipts for verified files and proposed replacement schedules stay with the returned assistant. Previously active command schedules stay paused until reviewed.
-
-If the destination cannot be checked, the original stays read-only. Keep the paired identities, configuration and saved data intact until both machines can reconnect. Removing the route setting disables the move controls and preserves the lock. Re-enable the same route to resume. Do not use a downgraded daemon or restore an independent backup on either side during a move.
