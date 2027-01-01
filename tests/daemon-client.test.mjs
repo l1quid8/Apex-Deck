@@ -4,6 +4,7 @@ import { DaemonClient, LOST } from '../src/daemon/client.ts';
 import { daemonTransport } from '../src/daemon/transport.ts';
 import { hostConnectionStore } from '../src/hostConnections.ts';
 import { PersonalAssistantsCollection } from '../src/usePersonalAssistants.ts';
+import { watchActivationReceipts } from '../src/alfred/transfer.ts';
 
 const tick = async () => { for (let i = 0; i < 5; i++) await new Promise(r => setImmediate(r)); };
 
@@ -134,6 +135,89 @@ test('calls carry increasing ids and are answered by id, in any order', async ()
   assert.equal(await a, null);
   assert.deepEqual(await b, { version: 1 });
   await assert.rejects(c, (e) => e instanceof Error && e.message === 'no such room');
+});
+
+test('cleanup deadlines retire only unanswered request IDs and leave ownership changes alone', async t => {
+  const { daemon, client, timers, statuses } = await connected();
+  t.after(() => client.close());
+  const link = daemon.last();
+  const transfer = step => client.call('personal_transfer', { request: { step } });
+  const activation = transfer('activate');
+  const activationId = link.sent.at(-1).id;
+  for (const step of ['locations', 'inspectRoute', 'activationReceipt', 'acknowledgeActivation', 'acknowledgeReturn']) {
+    const first = transfer(step);
+    const id = link.sent.at(-1).id;
+    assert.deepEqual(timers.pending(), [30_000], step);
+    const expired = assert.rejects(first, { message: LOST });
+    timers.advance(30_000);
+    await expired;
+    const retry = transfer(step);
+    link.receive({ id, ok: 'late' });
+    link.receive({ id: link.sent.at(-1).id, ok: 'current' });
+    assert.equal(await retry, 'current');
+    assert.deepEqual(timers.pending(), []);
+  }
+  link.receive({ id: activationId, ok: 'active' });
+  assert.equal(await activation, 'active');
+  assert.equal(statuses.at(-1).kind, 'connected');
+});
+
+test('a missing activation receipt on a live link retries the same frozen move without replaying activation', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const capabilities = ['alfred_agent_location_v1', 'alfred_return_preview_v1', 'alfred_paired_setup_v1'];
+  const { daemon, client, timers } = await connected({ welcomeFields: { capabilities } });
+  t.after(() => client.close());
+  const link = daemon.last();
+  const route = {
+    sourceHostId: 'desktop', sourceEndpointId: 'local-key', sourceAssistantId: 'agent',
+    destinationHostId: 'h1', destinationEndpointId: 'remote-key', clientEndpointId: 'client',
+  };
+  const approval = { route, phase: 'frozen', attempt: 'one' };
+  const targetId = 'alfred-one';
+  const localSteps = [], folded = [];
+  const local = {
+    supports: cap => capabilities.includes(cap),
+    async call(cmd, { request }) {
+      localSteps.push(request.step);
+      if (request.step === 'locations') return { hostId: 'desktop', endpointId: 'local-key',
+        pending: [{ route, targetId, needsReceipt: true }] };
+      if (request.step === 'inspectRoute') return { role: 'source', approval, targetId, proof: {} };
+      folded.push(request);
+    },
+  };
+  const remote = daemonTransport(client);
+  for (const [backend, hostId] of [[local, 'desktop'], [remote, 'h1']]) {
+    backend.host = { connection: hostConnectionStore(hostId, hostId) };
+    backend.host.connection.setStatus({ kind: 'connected', hostId });
+  }
+  const backend = id => id === 'local' ? local : remote;
+  const hosts = [{ id: 'server', remote: true, transport: 'paired', tier: 'full',
+    daemonHostId: 'h1', hostEndpointId: 'remote-key' }];
+  t.after(watchActivationReceipts({ hosts, backend }, id => backend(id).host.connection));
+  await tick();
+  const [, scan, first] = link.sent;
+  assert.equal(scan.args.request.step, 'locations');
+  link.receive({ id: scan.id, ok: { hostId: 'h1', endpointId: 'remote-key', clientEndpointId: 'client', pending: [] } });
+  assert.deepEqual(first.args, { expectedHostId: 'h1', request: { step: 'activationReceipt', approval } });
+  await tick();
+  timers.advance(30_000);
+  await tick();
+  t.mock.timers.tick(1000);
+  await tick();
+  const retry = link.sent.at(-1);
+  assert.notEqual(retry.id, first.id);
+  assert.deepEqual(retry.args, first.args);
+  const active = { body: 'proof', signature: 'current', count: 0 };
+  link.receive({ id: first.id, ok: { ...active, signature: 'late' } });
+  await tick();
+  assert.deepEqual(folded, []);
+  link.receive({ id: retry.id, ok: active });
+  await tick();
+  t.mock.timers.tick(600_000);
+  await tick();
+  assert.deepEqual(folded, [{ step: 'acknowledgeActivation', approval, active }]);
+  assert.deepEqual(localSteps, ['locations', 'inspectRoute', 'locations', 'inspectRoute', 'acknowledgeActivation']);
+  assert.equal(link.sent.length, 4);
 });
 
 const checkedSend = { expectedHostId: 'h1', assistantId: 'a', requestId: 'r', afterEvent: 1, text: 'hello' };

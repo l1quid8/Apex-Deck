@@ -69,6 +69,17 @@ interface Pending {
   reject: (error: Error) => void;
 }
 
+function needsReplyDeadline([cmd, args]: HostCommandArgs): boolean {
+  if (cmd === "personal_send_checked") return true;
+  if (cmd !== "personal_transfer") return false;
+  // A lost reply on an otherwise live link must not stall receipt recovery.
+  // Only expire checkpoint reads and acknowledgements. The watcher rechecks
+  // the frozen attempt before retrying and never replays ownership changes.
+  const step = args.request.step;
+  return step === "locations" || step === "inspectRoute" || step === "activationReceipt"
+    || step === "acknowledgeActivation" || step === "acknowledgeReturn";
+}
+
 export class DaemonClient {
   private readonly connect: Connect;
   private readonly delay: (attempt: number) => number;
@@ -149,7 +160,8 @@ export class DaemonClient {
     return this.started;
   }
 
-  call<T>(...[cmd, args = {}]: HostCommandArgs): Promise<T> {
+  call<T>(...request: HostCommandArgs): Promise<T> {
+    const [cmd, args = {}] = request;
     const link = this.link;
     if (!link || !this.ready) return Promise.reject(new RequestNotSent(NOT_CONNECTED));
     const id = this.nextId++;
@@ -168,7 +180,7 @@ export class DaemonClient {
       try { link.send(line); }
       catch (error) { this.pending.delete(id); reject(error instanceof Error ? error : new Error(String(error))); }
     });
-    if (cmd !== "personal_send_checked") return response;
+    if (!needsReplyDeadline(request)) return response;
     const waiting = this.pending.get(id);
     if (!waiting) return response;
     const deadline = this.timers.setTimeout(() => {
