@@ -1568,6 +1568,7 @@ export function PhoneApp() {
   const startRunner=({kind,objective,interval}:RunnerOffer)=>{
     if(!openPane||!openLink||!runnerBackend)return;
     const box=openKey??openPane.id;
+    const sent=draftFor(box).text;
     const text=objective.trim();
     if(!text){setNotice(kind==='goal'?'Type the outcome first, then start the goal.':'Type the prompt first, then start the loop.');return;}
     const arg=kind==='loop'?`${formatInterval(interval)} ${text}`:`start ${text}`;
@@ -1578,7 +1579,7 @@ export function PhoneApp() {
         if(result.confirmEnd){runnerClear.current=result.snapshot?.id??runner?.id??null;}
         if(result.message)setNotice(result.message);
         nameFromRun(openPane,text);
-        setDraft(box,{...draftFor(box),text:''});
+        clearCommand(box,sent);
         setRunnerMode(null);
       })
       .catch(error=>setNotice(words(error)));
@@ -1766,6 +1767,8 @@ export function PhoneApp() {
 
   const draftFor = (id: string) => drafts[id] ?? emptyDraft();
   const setDraft = (id: string, next: Draft) => setDrafts((all) => ({ ...all, [id]: next }));
+  /** Empty a box once its command has run. Words typed meanwhile stay, and so do its files and skills. */
+  const clearCommand = (id: string, sent: string) => setDrafts((all) => all[id]?.text === sent ? { ...all, [id]: { ...all[id], text: "" } } : all);
 
   useEffect(() => {
     const watch = deliveryRef.current!.watch(hosts.filter((host) => host.supports("chat_delivery_v1")).map((host) => ({ machine: { id: host.machine.id }, backend: host.backend, connection: host.connection })));
@@ -3136,9 +3139,9 @@ export function PhoneApp() {
             setRunnerMode(null);
           }
           if(result.started)nameFromRun(sentPane,result.started);
-          setDraft(sentBox,{...draft,text:''});return;
+          clearCommand(sentBox,draft.text);return;
         }
-        await runCommand(command, host, sentPane, notify, () => setDraft(sentBox, { ...draft, text: "" }));
+        await runCommand(command, host, sentPane, notify, () => clearCommand(sentBox, draft.text));
         return;
       }
       const paths: string[] = [];
