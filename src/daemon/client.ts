@@ -75,7 +75,7 @@ function needsReplyDeadline([cmd, args]: HostCommandArgs): boolean {
   // A lost reply on an otherwise live link must not stall receipt recovery.
   // Only expire checkpoint reads and acknowledgements. The watcher rechecks
   // the frozen attempt before retrying and never replays ownership changes.
-  const step = args.request.step;
+  const step = args?.request?.step;
   return step === "locations" || step === "inspectRoute" || step === "activationReceipt"
     || step === "acknowledgeActivation" || step === "acknowledgeReturn";
 }
