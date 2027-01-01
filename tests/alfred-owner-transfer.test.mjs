@@ -283,7 +283,7 @@ function locationFixture() {
   const inspected = [];
   for (const [id, backend] of Object.entries(f.backends)) {
     const base = backend.call;
-    backend.supports = cap => ['alfred_agent_location_v1', 'alfred_return_preview_v1'].includes(cap)
+    backend.supports = cap => ['alfred_agent_location_v1', 'alfred_return_preview_v1', 'alfred_return_receipt_v1'].includes(cap)
       || (id === 'server' && cap === 'alfred_paired_setup_v1');
     backend.call = async (cmd, args) => {
       if (args.request.step === 'locations') {
@@ -388,7 +388,7 @@ test('manual return checks reject a different visit and recognize cleanup that w
 test('return cleanup after another move requests only the saved receipt and rechecks the connection', async t => {
   const {watchActivationReceipts} = await import('../src/alfred/transfer.ts');
   t.mock.timers.enable({apis:['setTimeout']});
-  for (const switched of [false, true]) {
+  for (const outcome of ['saved','switched','refused']) {
     const f = locationFixture();
     const targetId = 'alfred-id1';
     const restored = {body:'saved return',signature:'signed',count:0};
@@ -399,7 +399,8 @@ test('return cleanup after another move requests only the saved receipt and rech
       if (request.step === 'locations') return {hostId:'desktop',endpointId:'desktop-key',pending:[]};
       requests.push(request);
       if (request.step === 'inspectRoute') throw new Error('Resume the existing move for this agent first.');
-      if (switched) f.connections.server = 'replacement';
+      if (outcome === 'refused') throw new Error('Receipt unavailable');
+      if (outcome === 'switched') f.connections.server = 'replacement';
       return restored;
     };
     f.backends.server.call = async (cmd,args) => {
@@ -412,8 +413,47 @@ test('return cleanup after another move requests only the saved receipt and rech
     stop();
     assert.deepEqual(requests, [
       {step:'returnReceipt',route,targetId},
-      ...(switched ? [] : [{step:'acknowledgeReturn',approval:{route,phase:'released',attempt:'id1',revision:7,digest:'returned'},restored}]),
+      ...(outcome === 'saved' ? [{step:'acknowledgeReturn',approval:{route,phase:'released',attempt:'id1',revision:7,digest:'returned'},restored}] : []),
     ]);
+  }
+});
+
+test('return cleanup with an older source inspects both machines and verifies the advertised visit', async t => {
+  const {watchActivationReceipts} = await import('../src/alfred/transfer.ts');
+  t.mock.timers.enable({apis:['setTimeout']});
+  for (const change of ['none','target','revision','digest','partial','invalid','missing proof']) {
+    const f = locationFixture();
+    f.state.source = 'restored';
+    f.state.destination = 'released';
+    for (const backend of Object.values(f.backends)) backend.host.connection.subscribe = () => () => {};
+    const item = {route,targetId:'alfred-id1',revision:3,digest:'history'};
+    if (change === 'target') item.targetId = 'alfred-old';
+    if (change === 'revision') item.revision++;
+    if (change === 'digest') item.digest = 'different';
+    if (change === 'partial') delete item.digest;
+    if (change === 'invalid') item.revision = 0;
+    const source = f.backends.local, supports = source.supports, local = source.call, remote = f.backends.server.call;
+    source.supports = cap => cap !== 'alfred_return_receipt_v1' && supports(cap);
+    const requests = [];
+    source.call = async (cmd,args) => {
+      if (args.request.step !== 'locations') requests.push(args.request.step);
+      if (args.request.step === 'returnReceipt') throw new Error('Unknown request');
+      const result = await local(cmd,args);
+      if (change === 'missing proof' && args.request.step === 'inspectRoute') result.proof = null;
+      return result;
+    };
+    f.backends.server.call = async (cmd,args) => {
+      const result = await remote(cmd,args);
+      if (args.request.step === 'locations') result.returnReceipts = [item];
+      return result;
+    };
+    const stop = watchActivationReceipts(f.live(),id=>f.backends[id].host.connection);
+    await new Promise(resolve => setImmediate(resolve));
+    stop();
+    const invalid = ['partial','invalid'].includes(change);
+    assert.deepEqual(requests, invalid ? [] : ['inspectRoute'], change);
+    assert.deepEqual(f.inspected, invalid ? [] : ['local','server'], change);
+    assert.deepEqual(f.calls, change === 'none' ? [['destination','acknowledgeReturn']] : [], change);
   }
 });
 

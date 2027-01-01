@@ -153,18 +153,22 @@ async function acknowledgeReturn(live: () => Connections, move: Move) {
 async function recoverReturn(live: () => Connections, backend: Backend,
     item: NonNullable<Locations["returnReceipts"]>[number]) {
   const {route, targetId, revision, digest} = item;
-  if (revision == null || digest == null) {
-    // Older hosts advertise only the route and target.
+  const attempt = targetId?.startsWith("alfred-") && targetId.slice("alfred-".length);
+  const legacy = revision === undefined && digest === undefined;
+  if (!attempt || (!legacy && (typeof digest !== "string" || !digest || !Number.isSafeInteger(revision) || revision <= 0))) return;
+  const source = resolve(live(), route, "source", true).backend;
+  if (resolve(live(), route, "destination", true).backend !== backend) return;
+  // The destination lists the visit, but only the source knows whether
+  // it can serve a receipt independently of ordinary route inspection.
+  if (legacy || !source.supports?.("alfred_return_receipt_v1")) {
     const saved = await inspectMove(live, route);
-    if (saved.destinationBackend !== backend || !sameAttempt(saved, targetId) ||
-        saved.destination.approval.phase !== "released" || !saved.destination.proof) return;
+    const approval = saved.destination.approval;
+    if (saved.sourceBackend !== source || saved.destinationBackend !== backend || !sameAttempt(saved, targetId) ||
+        approval.phase !== "released" || !saved.destination.proof ||
+        (!legacy && (approval.revision !== revision || approval.digest !== digest))) return;
     if (saved.source.approval.phase === "frozen") throw new Error("Waiting for the return.");
     return acknowledgeReturn(live, saved);
   }
-  const attempt = targetId?.startsWith("alfred-") && targetId.slice("alfred-".length);
-  if (!attempt || !digest || !Number.isSafeInteger(revision) || revision <= 0) return;
-  const source = resolve(live(), route, "source", true).backend;
-  if (resolve(live(), route, "destination", true).backend !== backend) return;
   const restored = await submit<NonNullable<Report["proof"]>>(source, "source", route,
     {step: "returnReceipt", route, targetId});
   if (resolve(live(), route, "source", true).backend !== source ||

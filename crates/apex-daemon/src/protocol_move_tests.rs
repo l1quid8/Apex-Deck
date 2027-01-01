@@ -58,16 +58,17 @@ mod paired_moves {
                 let hello = client.hello().await;
                 let caps = hello["ok"]["capabilities"].as_array().unwrap();
                 assert!(caps.contains(&json!("alfred_agent_location_v1")));
+                assert!(caps.contains(&json!("alfred_return_receipt_v1")));
                 assert!(!caps.contains(&json!("alfred_owner_transfer_v1")));
             }
             let mut token = connect_to(&source, Trust::Token);
             token
                 .send(json!({"id":0,"cmd":"hello","args":{"protocol":1,"token":"secret"}}))
                 .await;
-            assert!(!token.next().await.unwrap()["ok"]["capabilities"]
-                .as_array()
-                .unwrap()
-                .contains(&json!("alfred_agent_location_v1")));
+            let welcome = token.next().await.unwrap();
+            let caps = welcome["ok"]["capabilities"].as_array().unwrap();
+            assert!(!caps.contains(&json!("alfred_agent_location_v1")));
+            assert!(!caps.contains(&json!("alfred_return_receipt_v1")));
             token.send(json!({"id":1,"cmd":"personal_transfer","args":{"request":{"step":"locations"}}})).await;
             assert!(token.until_reply(1).await.last().unwrap()["err"].is_string());
 
