@@ -3,7 +3,7 @@ import { effortLabel } from './models';
 
 const label = (value: string, defaultLabel?: string) => value === 'xhigh' ? 'xHigh' : value ? effortLabel(value) : defaultLabel ? `Default (${effortLabel(defaultLabel)})` : 'Default';
 
-export function ReasoningSlider({ efforts, value, onCommit, defaultLabel, compact = false, accessory }: {
+export function ReasoningSlider({ efforts, value, onCommit, defaultLabel, compact = false, accessory, thumb }: {
   efforts: string[];
   value: string;
   onCommit: (value: string) => void;
@@ -12,19 +12,22 @@ export function ReasoningSlider({ efforts, value, onCommit, defaultLabel, compac
   /** Compact phone menu: no overlapping tick captions; an optional control beside the value. */
   compact?: boolean;
   accessory?: ReactNode;
+  thumb?: ReactNode;
 }) {
   const steps = ['', ...efforts];
   const selected = Math.max(0, steps.indexOf(value));
   const [position, setPosition] = useState(selected);
   const raw = useRef(selected);
   const input = useRef<HTMLInputElement>(null);
+  const rail = useRef<HTMLDivElement>(null);
   const gesture = useRef<{ pointer: number; start: number } | null>(null);
   const update = (next: number) => { raw.current = next; setPosition(next); };
   useEffect(() => { if (!gesture.current) update(selected); }, [selected]);
   const stop = Math.max(0, Math.min(steps.length - 1, Math.round(position)));
-  const pointerPosition = (input: HTMLInputElement, clientX: number) => {
-    const rect = input.getBoundingClientRect();
-    return Math.max(0, Math.min(efforts.length, (clientX - rect.left - 7) / Math.max(1, rect.width - 14) * efforts.length));
+  const pointerPosition = (clientX: number) => {
+    const rect = rail.current?.getBoundingClientRect();
+    if (!rect?.width) return raw.current;
+    return Math.max(0, Math.min(efforts.length, (clientX - rect.left) / rect.width * efforts.length));
   };
   const commit = (next = Math.round(raw.current)) => {
     update(next);
@@ -37,12 +40,12 @@ export function ReasoningSlider({ efforts, value, onCommit, defaultLabel, compac
   };
   useEffect(() => {
     const move = (event: PointerEvent) => {
-      if (gesture.current?.pointer === event.pointerId && input.current) update(pointerPosition(input.current, event.clientX));
+      if (gesture.current?.pointer === event.pointerId) update(pointerPosition(event.clientX));
     };
     const release = (event: PointerEvent) => {
       if (gesture.current?.pointer !== event.pointerId || !input.current) return;
       gesture.current = null;
-      commit(Math.round(pointerPosition(input.current, event.clientX)));
+      commit(Math.round(pointerPosition(event.clientX)));
       if (input.current.hasPointerCapture(event.pointerId)) input.current.releasePointerCapture(event.pointerId);
     };
     const abort = (event: PointerEvent) => { if (gesture.current?.pointer === event.pointerId) cancel(); };
@@ -58,7 +61,7 @@ export function ReasoningSlider({ efforts, value, onCommit, defaultLabel, compac
   return <div className={`effort-slider${compact ? " effort-slider-compact" : ""}`}>
     <div className="effort-heading"><span>Reasoning</span><span className="effort-value">{efforts.length ? label(steps[stop], defaultLabel) : 'Not supported'}{accessory}</span></div>
     <div className={`effort-control${gesture.current ? ' dragging' : ''}`} style={{ '--effort-position': `${efforts.length ? position / efforts.length * 100 : 0}%` } as CSSProperties}>
-      <div className="effort-rail" aria-hidden="true"><div className="effort-fill" /><div className="effort-thumb" /></div>
+      <div ref={rail} className="effort-rail" aria-hidden="true"><div className="effort-fill" /><div className="effort-thumb">{thumb}</div></div>
       <input ref={input} type="range" aria-label="Reasoning" aria-valuetext={label(steps[stop], defaultLabel)} min={0} max={efforts.length} step={compact ? 1 : "any"} value={compact ? stop : position} disabled={!efforts.length}
         onChange={event => { if (gesture.current) update(Number(event.currentTarget.value)); else if (compact) commit(Math.round(Number(event.currentTarget.value))); }}
         onPointerDown={event => {
@@ -67,7 +70,7 @@ export function ReasoningSlider({ efforts, value, onCommit, defaultLabel, compac
           event.currentTarget.focus();
           gesture.current = { pointer: event.pointerId, start: selected };
           event.currentTarget.setPointerCapture(event.pointerId);
-          update(pointerPosition(event.currentTarget, event.clientX));
+          update(pointerPosition(event.clientX));
         }}
         onPointerCancel={cancel} onLostPointerCapture={cancel} onBlur={cancel}
         onKeyDown={event => {

@@ -124,8 +124,17 @@ window.runMenuTest=async()=>{
   check(!$('.ph-agent-bolt'),'provider has no speed');
   check(Math.abs($('.ph-agent-usage').getBoundingClientRect().width-$('.ph-agent-meters').getBoundingClientRect().width)<2,'usage takes full width');
   check($('.ph-sheet-agent-compact').getBoundingClientRect().height<firstHeight,'reduced layout contracts');
-  const slider=$('[aria-label=Reasoning]');key(slider,'End');
-  await wait(()=>slider.getAttribute('aria-valuetext')==='xHigh','provider-specific max');
+  const slider=$('[aria-label=Reasoning]'), thumb=$('.effort-thumb');
+  check(thumb.querySelector('svg[aria-hidden=true]'),'decorative reasoning icon');
+  for(const [command,label] of [['Home','Default'],['End','xHigh']]){
+    key(slider,command);
+    await wait(()=>slider.getAttribute('aria-valuetext')===label,'reasoning at '+label);
+    await Promise.all(thumb.getAnimations().map(animation=>animation.finished));
+    const bounds=slider.getBoundingClientRect(), box=thumb.getBoundingClientRect();
+    check(box.width>0&&box.left>=bounds.left&&box.right<=bounds.right,'whole reasoning thumb fits at '+label);
+    const edge=command==='Home'?'left':'right';
+    check(Math.abs(box[edge]-bounds[edge])<1,'reasoning thumb reaches '+label);
+  }
   check(calls.at(-1).effort==='xhigh','saves actual provider level');
   offline=true;render();
   await wait(()=>$('.ph-agent-settings').disabled,'offline controls disabled');

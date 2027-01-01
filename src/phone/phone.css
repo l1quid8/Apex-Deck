@@ -2013,8 +2013,10 @@
 .ph-agent-effort .effort-heading { display: grid; color: var(--muted); font-size: 12px; }
 .ph-agent-effort .effort-value { display: flex; align-items: center; justify-content: flex-start; min-width: 0; min-height: 34px; text-align: left; gap: 2px; opacity: 1; color: var(--text); font-size: 15px; font-weight: 600; overflow-wrap: anywhere; }
 .ph-agent-effort .effort-control, .ph-agent-effort .effort-control input[type="range"] { height: 44px; }
+.ph-agent-effort .effort-control { --effort-thumb-size: 24px; }
 .ph-agent-effort .effort-rail { top: 20px; }
-.ph-agent-effort .effort-thumb { width: 17px; height: 17px; }
+.ph-agent-effort .effort-thumb { background: var(--panel); color: var(--accent); }
+.ph-agent-effort .effort-thumb svg { display: block; width: 100%; height: 100%; }
 .ph-agent-bolt.ph-agent-bolt { display: inline-grid; flex: none; place-items: center; width: 44px; min-width: 44px; min-height: 44px; height: 44px; border: 0; border-radius: 7px; background: transparent; padding: 0; color: var(--muted); }
 .ph-agent-bolt[aria-pressed="true"] { color: var(--mint); }
 .ph-agent-fast-only { display: flex; align-items: center; justify-content: space-between; color: var(--muted); font-size: 12px; }
