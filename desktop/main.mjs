@@ -7,7 +7,8 @@ import { installApexDriver } from './apexDriver.mjs';
 // relays lines and does what needs the machine with the screen. Each window
 // runs on one host, this Mac or another machine, so two can sit side by side.
 
-import { app, BrowserWindow, clipboard, dialog, ipcMain, Menu, net, powerMonitor, protocol, safeStorage, screen, session, shell, systemPreferences, Tray, WebContentsView, webContents } from 'electron';
+import { app, BrowserWindow, clipboard, dialog, ipcMain, Menu, net, powerMonitor, protocol, safeStorage, screen, session, shell, systemPreferences, Tray, WebContentsView, webContents, nativeImage } from 'electron';
+import { createBadge } from './badge.mjs';
 import { installMachineService } from './machineDesktop.mjs';
 import { createTextEditSelection } from './textEditSelection.mjs';
 import { VoiceRuntimeManager } from './voiceRuntime.mjs';
@@ -502,6 +503,7 @@ ipcMain.on('apex:tauriStorage', (event) => {
 
 /** Every Deck window by BrowserWindow id: `{ win, host, browser, badge }`. */
 const windows = new Map();
+const badge = createBadge({ app, nativeImage, windows, popouts: () => popoutWindows.values() });
 installApexDriver({
   ipcMain, deckWindow, windows,
   enabled: process.platform === 'darwin' && app.isPackaged && channel.name === 'stable' && !devUrl && !dataDir,
@@ -965,10 +967,10 @@ handle('connection:remove', async (entry, id) => {
   return hostList();
 });
 
-/** The dock's count: what every window is waiting on. */
+/** The app icon's count: what every window is waiting on. */
 handle('shell:setBadge', async (entry, count) => {
   entry.badge = Math.max(0, Number(count) || 0);
-  app.setBadgeCount([...windows.values()].reduce((sum, e) => sum + e.badge, 0));
+  badge.update();
 });
 
 handle('shell:attention', async ({ win }, critical) => {
@@ -1310,6 +1312,7 @@ function createWindow(host, beside) {
   });
   const entry = { win, host: LOCAL, browser, badge: 0, references: null };
   windows.set(win.id, entry);
+  badge.attach(win);
   // The window reloading takes the pages down with it; it shows them again as it comes back.
   win.webContents.on('did-start-navigation', (details, _url, inPlace, mainFrame) => {
     if ((details.isMainFrame ?? mainFrame) && !(details.isSameDocument ?? inPlace)) browser.hideAll();
@@ -1325,7 +1328,7 @@ function createWindow(host, beside) {
     closePopoutsOf(win.id);
     windows.delete(win.id);
     if (!gate.confirmed && windows.size > 0) {
-      app.setBadgeCount([...windows.values()].reduce((sum, e) => sum + e.badge, 0));
+      badge.update();
       Menu.setApplicationMenu(menu());
     }
   });
@@ -1433,6 +1436,7 @@ function createPopout(ownerEntry, snapshot, bounds) {
   const ownerId = ownerEntry.win.id;
   popoutWindows.set(win.id, { win, browser, ownerId, token, role: 'popout', ...(float ? { floatId: snapshot.id } : {}) });
   popoutSnapshots.set(token, snapshot);
+  badge.attach(win);
   trackPopoutWindow(win, snapshot, popoutLayout, () => float || gate.confirmed || ownerEntry.win.isDestroyed());
   if (!float && !bounds && saved?.maximized) win.maximize();
   win.webContents.on('did-start-navigation', (details, _url, inPlace, mainFrame) => {
