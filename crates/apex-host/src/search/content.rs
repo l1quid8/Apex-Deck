@@ -296,7 +296,7 @@ pub(super) fn scan(host: &Host, query: &Query, request: &SearchRequest, cancel: 
     }
 
     if wants(SearchKind::Note) {
-        let notes = host.project_memory.all_current().map_err(|e| e.to_string())?;
+        let notes = host.project_memory.all_current(crate::maintenance::now_ms()).map_err(|e| e.to_string())?;
         let found = notes.iter().filter(|note| in_scope(Some(note.project.cwd.as_str())))
             .filter_map(|note| {
                 let ranges = query.matches(&note.text)?;

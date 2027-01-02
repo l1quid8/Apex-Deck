@@ -245,6 +245,27 @@ async fn task_note_library_and_assistant_hits_carry_their_ids() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn expired_notes_are_not_found() {
+    use crate::personal_workspace::ProjectRef;
+    let f = fixture("expired-note");
+    let project = f.data.join("project");
+    std::fs::create_dir_all(&project).unwrap();
+    let project = project.canonicalize().unwrap().to_string_lossy().into_owned();
+    let save = |text: &str, expires_at| f.host.project_memory.save(crate::project_memory::SaveNote {
+        project: ProjectRef { host_id: "host".into(), workspace_id: "ws".into(), cwd: project.clone() },
+        id: None, expected_version: None, text: text.into(),
+        kind: crate::personal::FactKind::Fact, author: None, source: Default::default(), expires_at, now: 5,
+    }).unwrap();
+    // Long past by the real clock, though still in the future when saved.
+    save("The installer is unsigned for now.", Some(6));
+    let current = save("The installer needs notarization.", None);
+    f.open("a").await;
+    let reply = f.find("a", "installer").await;
+    assert_eq!(targets(&hits(&reply, "note")), [json!({"type": "note", "id": current.id, "project": project})]);
+    assert_eq!(reply["totals"]["note"], json!({"count": 1, "exact": true}));
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn newer_request_cancels_older() {
     let f = seeded("newer").await;
     let gate = Gate::install(&f);

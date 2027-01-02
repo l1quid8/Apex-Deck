@@ -251,11 +251,9 @@ impl ProjectMemory {
         }
     }
 
-    /// All project history, including expired/superseded/deleted metadata.
-    /// Use `current` for context retrieval. Forgotten records contain no text.
     /// Every saved note that is still current, across projects, for Search.
     /// The caller holds a search grant; nothing here is owner-scoped.
-    pub(crate) fn all_current(&self) -> Result<Vec<ProjectNote>, TaskError> {
+    pub(crate) fn all_current(&self, now: u64) -> Result<Vec<ProjectNote>, TaskError> {
         let document = self
             .inner
             .document
@@ -264,11 +262,13 @@ impl ProjectMemory {
         Ok(document
             .notes
             .values()
-            .filter(|n| n.deleted_at.is_none() && n.superseded_by.is_none())
+            .filter(|n| n.current(now))
             .cloned()
             .collect())
     }
 
+    /// All project history, including expired/superseded/deleted metadata.
+    /// Use `current` for context retrieval. Forgotten records contain no text.
     pub fn list(&self, project: &ProjectRef, _now: u64) -> Result<Vec<ProjectNote>, TaskError> {
         validate_project(project)?;
         let document = self
@@ -982,6 +982,57 @@ mod tests {
     }
     fn error<T: std::fmt::Debug>(value: Result<T, TaskError>, kind: TaskErrorKind) {
         assert_eq!(value.unwrap_err().kind, kind);
+    }
+
+    #[test]
+    fn all_current_returns_only_current_notes_across_projects() {
+        let fixture = Fixture::new();
+        let store = fixture.store();
+        let expiring = |text: &str, expires_at| SaveNote {
+            expires_at,
+            ..save(text, 10)
+        };
+        store.save(expiring("expired", Some(50))).unwrap();
+        store.save(expiring("expires now", Some(100))).unwrap();
+        let later = store.save(expiring("expires later", Some(101))).unwrap();
+        let never = store.save(expiring("never expires", None)).unwrap();
+        let deleted = store.save(expiring("deleted", None)).unwrap();
+        store
+            .forget(&project(), &deleted.id, deleted.version, 20)
+            .unwrap();
+        let replaced = store.save(expiring("replaced", None)).unwrap();
+        let replacement = store
+            .save(SaveNote {
+                id: Some(replaced.id.clone()),
+                expected_version: Some(replaced.version),
+                ..save("replacement", 20)
+            })
+            .unwrap();
+        let other = store
+            .save(SaveNote {
+                project: other_project(),
+                ..save("other project", 10)
+            })
+            .unwrap();
+        store
+            .save(SaveNote {
+                project: other_project(),
+                ..expiring("other project expired", Some(50))
+            })
+            .unwrap();
+
+        let found: std::collections::BTreeSet<_> = store
+            .all_current(100)
+            .unwrap()
+            .into_iter()
+            .map(|note| note.id)
+            .collect();
+        assert_eq!(
+            found,
+            [later.id, never.id, replacement.id, other.id]
+                .into_iter()
+                .collect()
+        );
     }
 
     // A missing project filter would disclose the first project's text.
