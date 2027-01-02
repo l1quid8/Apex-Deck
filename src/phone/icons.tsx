@@ -55,13 +55,52 @@ export const CreditCard = icon(<><rect width="20" height="14" x="2" y="5" rx="2"
 export const Eye = icon(<><path d="M2 12s3.6-7 10-7 10 7 10 7-3.6 7-10 7S2 12 2 12Z" /><circle cx="12" cy="12" r="3" /></>);
 export const EyeOff = icon(<><path d="M9.88 9.88a3 3 0 1 0 4.24 4.24" /><path d="M10.73 5.08A10.43 10.43 0 0 1 12 5c6.4 0 10 7 10 7a13.16 13.16 0 0 1-1.67 2.68" /><path d="M6.61 6.61A13.52 13.52 0 0 0 2 12s3.6 7 10 7a9.74 9.74 0 0 0 5.39-1.61" /><line x1="2" x2="22" y1="2" y2="22" /></>);
 
-export const Brain = icon(
-  <g transform="translate(24 0) scale(-1 1)" strokeWidth={1.85}>
-    <path d="M5.5 15.1C1 14.8 0 9.2 3.7 7.5Q4 4.3 8.2 4C10 1.9 13.2 1.9 15 3.8Q19.3 3.5 20.2 7.8C23.6 9.8 22.6 15.1 18.6 15.1h-4.2c-2.1 0-2.9 2.2-5.5 2.2q-2.5 0-3.4-2.2Z" />
-    <path d="M8.2 4q-1.3 3.2 2 4M15 3.8q-1.3.5-1.5 2.4M20.2 7.8q-2.3-.7-3.4 1.8M14.3 10.3q-3.7-.8-4.3 2.7M5.5 15.1q-1-2.7 1.4-3.9" />
-    <path d="m13 15.4 2.8 6M14.5 18.6q5.6 2.4 6-4" />
-  </g>
-);
+const chessPieces = {
+  pawn: <path d="M10 10a4 4 0 1 1 4 0c0 3 1 5 4 8H6c3-3 4-5 4-8Z" />,
+  rook: <path d="M4 3h3v3h3.5V3h3v3H17V3h3v6l-4 2v4l2 3H6l2-3v-4L4 9ZM8 11h8" />,
+  knight: <>
+    <path d="M5.5 18V13Q5.5 6 13 4l3.5-2v4l4.5 6-2.5 2.5-5.5-2.5m1.5 1q-.7 3 2.5 5H5.5" />
+    <circle cx="15" cy="8.5" r="1.1" fill="currentColor" stroke="none" />
+  </>,
+  bishop: <>
+    <circle cx="12" cy="3" r="1" />
+    <path d="M12 4Q3 11 9 15l-3 3h12l-3-3q6-4-3-11ZM9 15h6m-3-4 3-4" />
+  </>,
+  queen: <path d="m3 6 5 4 4-7 4 7 5-4-4 9 1 3H6l1-3Z M7 15h10" />,
+  king: <>
+    <path d="M12 2v7m-3-4h6M6 14.5 4 12c-2-5 4-7 8-2 4-5 10-3 8 2l-2 2.5Z" />
+    <path d="m6 14.5 1 3.5h10l1-3.5" fill="none" />
+  </>,
+};
+
+// Providers skip levels and some report modes instead of a scale.
+function pieceForEffort(effort: string) {
+  switch (effort) {
+    case "low": return "rook";
+    case "adaptive":
+    case "medium": return "knight";
+    case "enabled":
+    case "high": return "bishop";
+    case "xhigh": return "queen";
+    case "max":
+    case "ultra": return "king";
+    default: return "pawn";
+  }
+}
+
+export function ReasoningPiece({ effort }: { effort: string }) {
+  const piece = pieceForEffort(effort);
+  const filled = effort === "ultra" || effort === "minimal";
+  return (
+    <svg viewBox="0 0 24 24" data-piece={piece} aria-hidden="true" fill={filled ? "currentColor" : "none"}
+      stroke="currentColor" strokeWidth={1.9} strokeLinecap="round" strokeLinejoin="round">
+      {chessPieces[piece]}
+      <path d="M4 21.5h16" />
+      {(effort === "none" || effort === "disabled") && <path d="M3 3l18 18" />}
+    </svg>
+  );
+}
+
 export const Lightning = icon(<path d="m13 2-9 12h7l-1 8 10-12h-7l1-8Z" />);
 export const AskAccess = icon(<><circle cx="12" cy="12" r="10" /><path d="M9 9a3 3 0 1 1 4 3c-1 .5-1 1-1 2m0 3h.01" /></>);
 export const EditAccess = icon(<><path d="m15 5 4 4M4 20l5-1 12-12-4-4L5 15z" /></>);

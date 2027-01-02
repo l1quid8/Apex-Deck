@@ -230,7 +230,7 @@ import { createFolderUnsupported, folderRows, plainListing, plainPath } from "..
 import { addFolders } from "../workspaces";
 import {
   ArrowDown, ArrowLeft, ArrowUp, Check, CheckCircle, ChevronDown, ChevronLeft, ChevronRight, ChevronUp, Eye, EyeOff, Folder, GitBranch, Globe, Laptop, Lock, MessageSquare,
-  SectionGrid, SectionThread, More, Plug, Plus, Settings, X, Brain, Lightning, AskAccess, EditAccess, FullAccess,
+  SectionGrid, SectionThread, More, Plug, Plus, Settings, X, ReasoningPiece, Lightning, AskAccess, EditAccess, FullAccess,
 } from "./icons";
 import { PhoneResets } from "./PhoneResets";
 import { AgentMenuUsage } from "./AgentMenuUsage";
@@ -6381,7 +6381,7 @@ function BotSheet(props: {
       {showSettings && <fieldset className="ph-turn ph-agent-settings" disabled={Boolean(props.offline)} aria-busy={result.saving}>
         {(showReasoning || fastAvailable) && <div className="ph-agent-effort">
           {showReasoning ? <ReasoningSlider key={JSON.stringify([model, levels])} compact efforts={levels} value={levels.includes(effort) ? effort : ""}
-            defaultLabel={props.apiModels.find(m => m.id === model)?.default_effort ?? undefined} thumb={<Brain />} accessory={bolt}
+            defaultLabel={props.apiModels.find(m => m.id === model)?.default_effort ?? undefined} thumb={ReasoningPiece} accessory={bolt}
             onCommit={(value) => { setEffort(value); if (value !== (levels.includes(effort) ? effort : "")) void apply({ effort: value }); }} />
             : <div className="ph-agent-fast-only"><span>Fast mode</span>{bolt}</div>}
           {fastAvailable && speed !== "" && <button type="button" className="ph-agent-speed-default" onClick={() => { setSpeed(""); void apply({ speed: "" }); }}>Use default speed</button>}

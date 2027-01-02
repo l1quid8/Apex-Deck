@@ -26,12 +26,15 @@ let variant='full', config, reported, apiModels, windows, provider, offline=fals
 function select(next){
   variant=next; offline=false;
   if(next==='full'){
-    provider='claude_code'; reported=[{id:'opus',label:'Opus',efforts:['low','high','xhigh','max']},{id:'haiku',label:'Haiku',efforts:[]}]; apiModels=[];
+    provider='claude_code'; reported=[{id:'opus',label:'Opus',efforts:['low','medium','high','xhigh','max']},{id:'haiku',label:'Haiku',efforts:[]}]; apiModels=[];
     config={id:who.id,display_name:who.display_name,backend:{kind:'agent',tool:provider,model:'opus'},access:'ask',effort:'xhigh'};
     windows=[short,week];
   }else if(next==='reduced'){
     provider='gemini'; reported=[{id:'pro',label:'Pro',efforts:['low','xhigh']}]; apiModels=[];
     config={id:who.id,display_name:who.display_name,backend:{kind:'agent',tool:provider,model:'pro'},access:'read',effort:'low'}; windows=[week];
+  }else if(next==='codex'){
+    provider='codex'; reported=[{id:'model',efforts:['max','ultra']}]; apiModels=[];
+    config={id:who.id,display_name:who.display_name,backend:{kind:'agent',tool:provider,model:'model'},access:'read',effort:'max'}; windows=[];
   }else{
     provider=null; reported=[]; apiModels=[{id:'plain',label:'Plain API',efforts:[]}];
     config={id:who.id,display_name:who.display_name,backend:{kind:'open_ai_compatible',base_url:'https://example.test/v1',model:'plain'},access:'read'};windows=[];
@@ -68,7 +71,11 @@ window.runMenuTest=async()=>{
   check(all('.ph-agent-meter time').length===2,'both actual reset times');
   check(all('.ph-agent-bolt').length===1,'one fast bolt');
   check($('.ph-agent-bolt').parentElement.classList.contains('effort-value'),'fast beside selected reasoning');
-  check($('[aria-label=Reasoning]').max==='4','four reported effort choices and Default');
+  const reasoning=$('[aria-label=Reasoning]');
+  check(reasoning.max==='5','five reported effort choices and Default');
+  const icon=()=>$('.effort-thumb svg[aria-hidden=true]');
+  const piece=()=>icon()?.dataset.piece;
+  check(piece()==='queen','saved xHigh opens on the queen');
   check(calls.length===0,'no inherited speed write on open');
   const accessNames=all('[role=radio] .ph-agent-access-value').map(n=>n.textContent);
   check(accessNames.join()==='Read,Ask,Edit,Full','every access choice shows its name: '+accessNames);
@@ -86,6 +93,10 @@ window.runMenuTest=async()=>{
   $('.ph-agent-speed-default').click();
   await wait(()=>!$('.ph-agent-speed-default'),'speed follows the default again');
   check(calls.at(-1).speed===''&&!config.speed,'default speed saved');
+  for(const [level,expected] of [['','pawn'],['low','rook'],['medium','knight'],['high','bishop'],['xhigh','queen'],['max','king']]){
+    key(reasoning,level?'ArrowRight':'Home');
+    await wait(()=>piece()===expected&&calls.at(-1).effort===level,'reasoning piece and saved level for '+expected);
+  }
   bank.click();
   await wait(()=>$('.ph-bank-details .ph-reset'),'credit rows expand');
   check(all('.ph-bank-details .ph-reset').length===2,'individual credits preserved');
@@ -125,10 +136,11 @@ window.runMenuTest=async()=>{
   check(Math.abs($('.ph-agent-usage').getBoundingClientRect().width-$('.ph-agent-meters').getBoundingClientRect().width)<2,'usage takes full width');
   check($('.ph-sheet-agent-compact').getBoundingClientRect().height<firstHeight,'reduced layout contracts');
   const slider=$('[aria-label=Reasoning]'), thumb=$('.effort-thumb');
-  check(thumb.querySelector('svg[aria-hidden=true]'),'decorative reasoning icon');
-  for(const [command,label] of [['Home','Default'],['End','xHigh']]){
+  check(piece()==='rook','Low stays a rook on a model with fewer levels');
+  for(const [command,label,expected] of [['Home','Default','pawn'],['End','xHigh','queen']]){
     key(slider,command);
     await wait(()=>slider.getAttribute('aria-valuetext')===label,'reasoning at '+label);
+    check(piece()===expected,'reasoning piece at '+label);
     await Promise.all(thumb.getAnimations().map(animation=>animation.finished));
     const bounds=slider.getBoundingClientRect(), box=thumb.getBoundingClientRect();
     check(box.width>0&&box.left>=bounds.left&&box.right<=bounds.right,'whole reasoning thumb fits at '+label);
@@ -138,6 +150,11 @@ window.runMenuTest=async()=>{
   check(calls.at(-1).effort==='xhigh','saves actual provider level');
   offline=true;render();
   await wait(()=>$('.ph-agent-settings').disabled,'offline controls disabled');
+  select('codex');
+  await wait(()=>piece()==='king'&&icon().getAttribute('fill')==='none','Max has an outlined king');
+  key($('[aria-label=Reasoning]'),'End');
+  await wait(()=>calls.at(-1).effort==='ultra','Ultra saved');
+  check(piece()==='king'&&icon().getAttribute('fill')==='currentColor','Ultra fills the king');
   select('plain');
   await wait(()=>!$('[aria-label=Reasoning]')&&$('.ph-agent-meter'),'no reasoning or provider usage');
   check(all('.ph-agent-meter').length===1,'context only');

@@ -1,9 +1,9 @@
-import { useEffect, useRef, useState, type CSSProperties, type ReactNode } from 'react';
+import { useEffect, useRef, useState, type ComponentType, type CSSProperties, type ReactNode } from 'react';
 import { effortLabel } from './models';
 
 const label = (value: string, defaultLabel?: string) => value === 'xhigh' ? 'xHigh' : value ? effortLabel(value) : defaultLabel ? `Default (${effortLabel(defaultLabel)})` : 'Default';
 
-export function ReasoningSlider({ efforts, value, onCommit, defaultLabel, compact = false, accessory, thumb }: {
+export function ReasoningSlider({ efforts, value, onCommit, defaultLabel, compact = false, accessory, thumb: Thumb }: {
   efforts: string[];
   value: string;
   onCommit: (value: string) => void;
@@ -12,7 +12,8 @@ export function ReasoningSlider({ efforts, value, onCommit, defaultLabel, compac
   /** Compact phone menu: no overlapping tick captions; an optional control beside the value. */
   compact?: boolean;
   accessory?: ReactNode;
-  thumb?: ReactNode;
+  /** Follows the previewed level while dragging, before the change is committed. */
+  thumb?: ComponentType<{ effort: string }>;
 }) {
   const steps = ['', ...efforts];
   const selected = Math.max(0, steps.indexOf(value));
@@ -61,7 +62,10 @@ export function ReasoningSlider({ efforts, value, onCommit, defaultLabel, compac
   return <div className={`effort-slider${compact ? " effort-slider-compact" : ""}`}>
     <div className="effort-heading"><span>Reasoning</span><span className="effort-value">{efforts.length ? label(steps[stop], defaultLabel) : 'Not supported'}{accessory}</span></div>
     <div className={`effort-control${gesture.current ? ' dragging' : ''}`} style={{ '--effort-position': `${efforts.length ? position / efforts.length * 100 : 0}%` } as CSSProperties}>
-      <div ref={rail} className="effort-rail" aria-hidden="true"><div className="effort-fill" /><div className="effort-thumb">{thumb}</div></div>
+      <div ref={rail} className="effort-rail" aria-hidden="true">
+        <div className="effort-fill" />
+        <div className="effort-thumb">{Thumb && <Thumb effort={steps[stop]} />}</div>
+      </div>
       <input ref={input} type="range" aria-label="Reasoning" aria-valuetext={label(steps[stop], defaultLabel)} min={0} max={efforts.length} step={compact ? 1 : "any"} value={compact ? stop : position} disabled={!efforts.length}
         onChange={event => { if (gesture.current) update(Number(event.currentTarget.value)); else if (compact) commit(Math.round(Number(event.currentTarget.value))); }}
         onPointerDown={event => {
