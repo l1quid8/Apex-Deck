@@ -8,10 +8,13 @@ export interface RecentFile { path: string; name: string; at: number }
 
 const LIMIT = 30;
 const KEY = "apex-deck.recent-files.v1";
+/** The list as it was before this version first changed it. */
+const BACKUP = `${KEY}.backup`;
 
 export function rememberFile(list: RecentFile[], path: string, at: number): RecentFile[] {
   const name = pathBase(path);
-  return [{ path, name, at }, ...list.filter((f) => f.path !== path)].slice(0, LIMIT);
+  // Newest pick first: a slow copy can finish after a later one.
+  return [{ path, name, at }, ...list.filter((f) => f.path !== path)].sort((a, b) => b.at - a.at).slice(0, LIMIT);
 }
 
 export function fileKind(name: string): "img" | "doc" {
@@ -36,7 +39,25 @@ export function loadRecentFiles(): RecentFile[] {
 }
 
 export function saveRecentFiles(list: RecentFile[]): void {
-  try { localStorage.setItem(KEY, JSON.stringify(list)); } catch { /* storage unavailable: the list lasts this session */ }
+  try {
+    // No backup, no change: if this write fails, the saved list stays as it was.
+    if (localStorage.getItem(BACKUP) === null) localStorage.setItem(BACKUP, localStorage.getItem(KEY) ?? "[]");
+    localStorage.setItem(KEY, JSON.stringify(list));
+  } catch { /* storage unavailable: the list lasts this session */ }
+}
+
+/** The way back: put the backed-up list in place of the saved one. */
+export function restoreRecentFiles(): boolean {
+  try {
+    const backup = localStorage.getItem(BACKUP);
+    if (backup === null) return false;
+    localStorage.setItem(KEY, backup);
+    current = null;
+    listeners.forEach((fn) => fn());
+    return true;
+  } catch {
+    return false;
+  }
 }
 
 /** One list for every pane, so a file attached in one thread shows in the others. */
@@ -44,8 +65,8 @@ let current: RecentFile[] | null = null;
 const listeners = new Set<() => void>();
 export const recentFiles = {
   get(): RecentFile[] { return (current ??= loadRecentFiles()); },
-  remember(path: string): void {
-    current = rememberFile(recentFiles.get(), path, Date.now());
+  remember(path: string, at = Date.now()): void {
+    current = rememberFile(recentFiles.get(), path, at);
     saveRecentFiles(current);
     listeners.forEach((fn) => fn());
   },

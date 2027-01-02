@@ -19880,6 +19880,23 @@ done
         let _ = std::fs::remove_dir_all(data);
     }
 
+    /// The composer tells folders from files by the copy's trailing slash.
+    #[test]
+    fn copy_attachment_ends_a_folder_in_a_slash_and_not_a_file() {
+        let (host, _runtime, data) = host("copy-slash");
+        let folder = data.join("picked");
+        std::fs::create_dir_all(&folder).unwrap();
+        let file = folder.join("note.txt");
+        std::fs::write(&file, b"hi").unwrap();
+        let copy = |path: &Path| {
+            host.copy_attachment("room-1".into(), path.to_string_lossy().into_owned())
+                .unwrap()
+        };
+        assert!(copy(&folder).ends_with('/'));
+        assert!(!copy(&file).ends_with(['/', '\\']));
+        let _ = std::fs::remove_dir_all(data);
+    }
+
     #[test]
     fn data_lives_under_the_given_folder() {
         let (host, _runtime, data) = host("paths");
