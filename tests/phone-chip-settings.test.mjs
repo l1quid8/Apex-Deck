@@ -49,6 +49,10 @@ test('phone Settings previews chip styles and restores the selected style after 
         for (const icon of icons) {
           await run("document.querySelector('.reasoning-choices [data-icon="+icon+"]').closest('button').click()");
           await wait(preview+"==='"+icon+"'");
+          if (['linked-dots','branches','pulse'].includes(icon)) {
+            assert.equal(await run("getComputedStyle(document.querySelector('.reasoning-picker .effort-thumb')).backgroundImage"),'none','no opaque patch on glass');
+            assert.notEqual(await run("getComputedStyle(document.querySelector('.reasoning-picker .effort-fill')).clipPath"),'none','the rail stops at the line icon');
+          }
           assert.equal(await run("document.querySelector('.reasoning-choices [aria-pressed=true] svg').dataset.icon"),icon);
         }
         const names='[aria-label="Name on replies"] [role=radio]';

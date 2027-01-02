@@ -3872,15 +3872,19 @@ div.ws-name:focus-visible { outline: 2px solid var(--accent); outline-offset: 1p
 .effort-heading { display: flex; justify-content: space-between; align-items: center; }
 .effort-value { min-width: 90px; text-align: right; opacity: 0.75; }
 .effort-control { position: relative; height: 44px; }
-.effort-rail { position: absolute; inset-inline: calc(var(--effort-thumb-size) / 2); top: calc(50% - 1.5px); height: 3px; border-radius: 4px; background: color-mix(in srgb, var(--text) 26%, transparent); }
+.effort-rail { display: flex; position: absolute; inset-inline: calc(var(--effort-thumb-size) / 2); top: calc(50% - 1.5px); height: 3px; border-radius: 4px; }
+.effort-rail::after { content: ""; flex: 1; border-radius: inherit; background: color-mix(in srgb, var(--text) 26%, transparent); }
 .effort-fill { width: var(--effort-position); height: 100%; border-radius: inherit; background: var(--accent); transition: width 140ms ease-out; }
 .effort-thumb { position: absolute; left: var(--effort-position); top: 50%; width: var(--effort-thumb-size); height: var(--effort-thumb-size); color: var(--accent); transform: translate(-50%, -50%); transition: left 140ms ease-out; }
 .effort-thumb svg { display: block; width: 100%; height: 100%; }
 /* Hide the rail only inside hollow silhouettes. The line icons meet it at their outer nodes. */
 .effort-thumb svg[data-piece][fill="none"] > path:first-of-type,
 .effort-thumb svg[data-icon="brain"] path:first-child { fill: var(--effort-surface, var(--panel)); }
-.effort-thumb:has([data-icon="linked-dots"], [data-icon="pulse"], [data-icon="branches"]) {
-  background: linear-gradient(90deg, transparent 3px, var(--effort-surface, var(--panel)) 3px calc(100% - 3px), transparent calc(100% - 3px));
+/* Clip both halves to the outer nodes without painting over translucent themes. */
+.effort-rail:has([data-icon="linked-dots"], [data-icon="pulse"], [data-icon="branches"]) {
+  --node-offset: 9px;
+  & > .effort-fill { clip-path: inset(0 var(--node-offset) 0 0); }
+  &::after { clip-path: inset(0 0 0 var(--node-offset)); }
 }
 .effort-thumb [data-icon="linked-dots"]:is([data-level="1"], [data-level="2"]) { transform: translateY(-4px); }
 .effort-thumb [data-icon="linked-dots"]:is([data-level="5"], [data-level="6"]) { transform: translateY(2px); }
