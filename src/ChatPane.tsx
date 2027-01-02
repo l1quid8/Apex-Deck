@@ -3098,12 +3098,15 @@ export function ChatPane({ onRunner, onRunnerStarted, tagThreads, onTagThread, m
   }, [newestServer, onServer, pane.id, profileMode]);
 
   /** Save each file as soon as it is attached, so sending never waits. */
-  const track = (name: string, preview: string | undefined, save: () => Promise<string>) => {
+  const track = (name: string, preview: string | undefined, save: () => Promise<string>, saved?: (path: string) => void) => {
     if (talkOnly) return;
     const id = `${Date.now()}-${Math.random()}`;
     setAttached((list) => [...list, { id, name, preview }]);
     save()
-      .then((path) => setAttached((list) => list.map((a) => (a.id === id ? { ...a, path } : a))))
+      .then((path) => {
+        setAttached((list) => list.map((a) => (a.id === id ? { ...a, path } : a)));
+        saved?.(path);
+      })
       .catch((error) => {
         setAttached((list) => list.filter((a) => a.id !== id));
         if (preview) URL.revokeObjectURL(preview);
@@ -3142,6 +3145,14 @@ export function ChatPane({ onRunner, onRunnerStarted, tagThreads, onTagThread, m
     if (gone?.preview) URL.revokeObjectURL(gone.preview);
     return list.filter((a) => a.id !== id);
   });
+  /** Attach a file or folder on this Mac by its path. A file that attached goes in Recent files,
+   *  under its own path and the time it was picked. A folder's copy ends in a slash. */
+  const trackLocal = (path: string) => {
+    const at = Date.now();
+    track(pathBase(path), undefined, () => backend.copyAttachment(pane.id, path), (copy) => {
+      if (![path, copy].some((p) => /[\\/]$/.test(p))) recentFiles.remember(path, at);
+    });
+  };
   // The desktop window takes file drops itself and reports their paths.
   const attachDropped = useRef<(paths: string[], x: number, y: number) => void>(() => {});
   attachDropped.current = (paths, x, y) => {
@@ -3155,19 +3166,12 @@ export function ChatPane({ onRunner, onRunnerStarted, tagThreads, onTagThread, m
       ? (contains(root.current) && contains(map)) || (!!dock?.target && contains(composer.current?.closest('.composer-dock')))
       : contains(composer.current?.parentElement);
     if (!hit || (dock && !dock.target && !showComposer())) return;
-    for (const path of paths) {
-      const name = path.replace(/\/+$/, "").split("/").pop() || path;
-      track(name, undefined, () => backend.copyAttachment(pane.id, path));
-      // Files (not folders) dropped from this Mac come back in the Work bar's Files list.
-      if (!path.endsWith("/")) recentFiles.remember(path);
-    }
+    for (const path of paths) trackLocal(path);
   };
   /** Attach a file on this Mac by its path: Files' list and Browse all. A server thread gets a copy. */
   const attachPath = (path: string) => {
     if (!showComposer()) return;
-    const name = path.replace(/\/+$/, "").split("/").pop() || path;
-    track(name, undefined, () => backend.copyAttachment(pane.id, path));
-    recentFiles.remember(path);
+    trackLocal(path);
     input.current?.focus();
   };
   const recent = useSyncExternalStore(recentFiles.subscribe, recentFiles.get);
