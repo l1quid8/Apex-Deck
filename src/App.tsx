@@ -682,8 +682,12 @@ export function App() {
     setPanel((p) => setFull(p, full));
 
   };
+  const [openChat, setOpenChatState] = useState<ChatPlace | null>(() => readOpenChat(localStorage));
+  const setOpenChat = (place: ChatPlace | null) => { setOpenChatState(place); saveOpenChat(localStorage, place); };
+  /** A chat on screen covers the side panel. The panel stays mounted, hidden, so unsaved file edits survive. */
+  const chatShown = !!openChat && mainView.kind === "workspace" && !creatingAssistant;
   // Only one of the two fills the window: ApexAgent going full collapses the side panel.
-  const sidePanelFull = detailsOpen && panel.full;
+  const sidePanelFull = detailsOpen && panel.full && !chatShown;
   const asideRef = useRef<HTMLElement | null>(null);
   const [detailsCollapsed, setDetailsCollapsed] = useState<Partial<Record<DetailsSection, boolean>>>({});
   const [detailsSlot, setDetailsSlot] = useState<HTMLElement | null>(null);
@@ -765,7 +769,7 @@ export function App() {
     if (panel.open && detailsTabActive) { closeDetails(); return; }
     showDetails();
   };
-  const detailsHostBase = { slot: detailsSlot, open: panel.open && detailsTabActive && (section === "threads" || mainView.kind === "assistant"), overlay: overlayDetails, collapsed: detailsCollapsed,
+  const detailsHostBase = { slot: detailsSlot, open: panel.open && !chatShown && detailsTabActive && (section === "threads" || mainView.kind === "assistant"), overlay: overlayDetails, collapsed: detailsCollapsed,
     toggle: (target: DetailsSection) => setDetailsCollapsed(old => ({ ...old, [target]: !old[target] })), show: showDetails, close: closeDetails };
   useEffect(() => {
     const body = bodyRef.current;
@@ -796,11 +800,11 @@ export function App() {
     if (panel.open) frontRunnerSlot?.focus();
   }, [panel.open, frontRunnerSlot]);
   useEffect(() => {
-    if (!detailsOpen || section !== "threads" || !overlayDetails || !detailsTargetRef.current) return;
+    if (!detailsOpen || chatShown || section !== "threads" || !overlayDetails || !detailsTargetRef.current) return;
     const key = (event: KeyboardEvent) => { if (event.key === "Escape") { event.preventDefault(); closeDetails(); } };
     window.addEventListener("keydown", key);
     return () => window.removeEventListener("keydown", key);
-  }, [detailsOpen, section, overlayDetails]);
+  }, [detailsOpen, chatShown, section, overlayDetails]);
   /** Where each terminal's program is: stopped, running or exited. TerminalPane reports it. */
   const [runs, setRuns] = useState<Record<string, TerminalRun>>({});
   /** The title each terminal's program gives itself, cleaned. TerminalPane reports it. */
@@ -1299,7 +1303,7 @@ export function App() {
   const scheduled = useMemo(() => scheduledLoops(roomRunners, (roomId) => viewPanes.find((p) => p.id === roomId && p.kind === "chat")?.title), [roomRunners, viewPanes]);
   const artifactsHost: ArtifactsHost = {
     slot: artifactsSlot,
-    open: panel.open && artifactsTabActive && section === "threads",
+    open: panel.open && !chatShown && artifactsTabActive && section === "threads",
     target: detailsTarget,
     overlay: overlayDetails,
     full: sidePanelFull,
@@ -2154,7 +2158,13 @@ export function App() {
   };
 
   /** Open a side-panel tab in its own window. The tab leaves the strip (remembered for return). */
-  const popOutTab = (tabId: string, bounds?: { x: number; y: number; width: number; height: number }) => {
+  const popOutTab = (tabId: string, bounds?: { x: number; y: number; width: number; height: number }, discard = false) => {
+    // The new window reads Files from disk, so unsaved edits are asked about before it opens.
+    const file = !discard && panel.tabs.some((tab) => tab.id === tabId && tab.kind === "files") ? unsavedEditName() : null;
+    if (file) {
+      setQuestion({ ...discardQuestion(file), onConfirm: () => void popOutLive.current(tabId, bounds, true) });
+      return;
+    }
     const bridge = window.apexDeck?.popout;
     if (!bridge) {
       toast("Pop-outs need the Deck app.");
@@ -2188,6 +2198,9 @@ export function App() {
       toast(error instanceof Error ? error.message : String(error));
     });
   };
+  /** The newest popOutTab, so one agreed to after a question starts from the panel as it is by then. */
+  const popOutLive = useRef(popOutTab);
+  popOutLive.current = popOutTab;
 
   useRestorePopouts(Boolean(backend), externalPopouts, {
     panes: listed.filter(pane => !pane.closed && !pane.archived && !deleting.has(pane.id) && !popoutRefusal(pane)).map(pane => pane.id),
@@ -2742,12 +2755,9 @@ export function App() {
       return thread&&project?{id:thread.id,title:thread.title,project:{hostId:project.hostId,cwd:project.cwd}}:undefined;
     },
     onOpen: ref => { if(ref){setMainView({kind:'assistant',assistant:ref,section:'chat'});setCreatingAssistant(false);setApexAgentWorkspace(null);} } });
-  const [openChat, setOpenChatState] = useState<ChatPlace | null>(() => readOpenChat(localStorage));
-  const setOpenChat = (place: ChatPlace | null) => { setOpenChatState(place); saveOpenChat(localStorage, place); };
   const [newChatOpen, setNewChatOpen] = useState(false);
   // A restored chat its machine no longer lists (deleted, or moved by the phone) is dropped, not shown empty.
   useEffect(() => { if (openChat && restoredChat(chats.catalog, openChat) === "drop") setOpenChat(null); }, [openChat, chats.catalog]);
-  const chatShown = !!openChat && mainView.kind === "workspace" && !creatingAssistant;
   /** The panes themselves are on screen, with no chat, assistant, new-pane picker, settings, side panel or full-window preview over them. */
   const deckShown = mainView.kind === "workspace" && !creatingAssistant && !chatShown && !picking && !settingsOpen && !(detailsOpen && (panel.full || overlayDetails)) && !fullPreview;
 
@@ -3583,14 +3593,14 @@ export function App() {
     } else if (action.kind === "maximize") {
       if (focusedPane && visiblePanes.some((p) => p.id === focusedPane)) setMaximized((m) => (m === focusedPane ? null : focusedPane));
     } else if (action.kind === "side_panel_full") {
+      if (chatShown) return;
       setSidePanelFull(!(panel.open && panel.full));
     } else if (action.kind === "toggle_terminal_tool") {
-      setPanel((current) => {
-        const term = current.tabs.find((t) => t.kind === "terminal");
-        const showing = term && current.open && current.active === term.id;
-        if (showing) return closePanel(current);
-        return openTab(current, "terminal", Date.now());
-      });
+      if (chatShown) return;
+      const term = panel.tabs.find((t) => t.kind === "terminal");
+      // Only closing the panel can drop Files edits; switching to Terminal keeps them.
+      if (term && panel.open && panel.active === term.id) guardUnsavedEdits(() => setPanel(closePanel));
+      else setPanel((current) => openTab(current, "terminal", Date.now()));
     }
   };
   useEffect(() => {
@@ -3804,7 +3814,7 @@ export function App() {
       {newChatOpen && <NewChatDialog chats={chats} onClose={() => setNewChatOpen(false)} onStarted={(row) => { setNewChatOpen(false); setMainView({kind:"workspace"}); setCreatingAssistant(false); setOpenChat({ hostId: row.hostId, room: row.id }); }} />}
       {storageError && <div className="storage-error" role="alert">{storageError}</div>}
       {appearanceStudio.pending.length > 0 && settingsOpen !== "appearance" && <AppearanceDraftBar studio={appearanceStudio} settings={settings} systemDark={systemDark} onResume={resumeAppearance} />}
-      <div className={`body${reviewProject ? " project-review-open" : ""}${sidePanelFull && !chatShown ? " right-panel-expanded" : ""}${planStacked && !chatShown ? " plan-stacked" : ""}`} ref={bodyRef}>
+      <div className={`body${reviewProject ? " project-review-open" : ""}${sidePanelFull ? " right-panel-expanded" : ""}${planStacked && !chatShown ? " plan-stacked" : ""}`} ref={bodyRef}>
         {railVisible && (
           <ProjectSidebar
             onLauncherError={toast}
@@ -3879,7 +3889,7 @@ export function App() {
           />
         )}
 
-        <main ref={canvasRef} className={`canvas section-${section}`} inert={sidePanelFull && !chatShown ? true : undefined} aria-hidden={sidePanelFull && !chatShown ? true : undefined}>
+        <main ref={canvasRef} className={`canvas section-${section}`} inert={sidePanelFull ? true : undefined} aria-hidden={sidePanelFull ? true : undefined}>
           {chatShown && (openChatRow
             ? <TalkOnlyChat onManageSkills={() => openSkills(openChat!.hostId)} onCreateSkill={skillCreator(openChat!.hostId)} onOpenChat={id => setOpenChat({hostId:openChat!.hostId,room:id})} incomingQuotes={waitingQuotes[subThreadKey(openChat!.hostId, openChat!.room)]?.[0]} onIncomingQuotesTaken={onIncomingQuotesTaken} onQueueQuote={(id, quote) => queueQuote(openChat!.hostId, id, quote)} settings={settings} agents={agents} profiles={profiles} onProfilesChange={saveAgents} key={chatKey(openChat!)} row={openChatRow} chats={chats} onClose={() => setOpenChat(null)}
                 draft={chatDrafts.current[chatKey(openChat!)] ?? ""} onDraft={(text) => { chatDrafts.current[chatKey(openChat!)] = text; }}
@@ -4100,9 +4110,9 @@ export function App() {
         </main>}
 
 
-        {detailsOpen && !chatShown && <>
-          {overlayDetails && <button className="details-backdrop" style={{ left: railOpen ? bodyRef.current?.querySelector<HTMLElement>(".rail")?.getBoundingClientRect().width ?? 0 : 0 }} aria-label="Close side panel overlay" onClick={closeDetails} />}
-          {!sidePanelFull && !planStacked && <SidebarHandle
+        {detailsOpen && <>
+          {!chatShown && overlayDetails && <button className="details-backdrop" style={{ left: railOpen ? bodyRef.current?.querySelector<HTMLElement>(".rail")?.getBoundingClientRect().width ?? 0 : 0 }} aria-label="Close side panel overlay" onClick={closeDetails} />}
+          {!chatShown && !sidePanelFull && !planStacked && <SidebarHandle
             which="details"
             width={sidebarWidths.details}
             measure={() => asideRef.current?.getBoundingClientRect().width ?? detailsWidth}
@@ -4111,8 +4121,8 @@ export function App() {
             className={overlayDetails ? "overlay" : ""}
             style={overlayDetails ? { right: `calc(min(${detailsWidth}px, 100% - 2 * var(--deck-gap, 0px)) + var(--deck-gap, 0px))` } : undefined}
           />}
-          <aside id="thread-details" tabIndex={-1} ref={asideRef} role={overlayDetails ? "dialog" : undefined} className={`thread-details ${overlayDetails ? "overlay" : "docked"}${sidePanelFull ? " full" : ""}${planStacked ? " plan-stacked" : ""}`} style={sidePanelFull ? undefined : planStacked ? { width: `calc(${availableWidth}px - 2 * var(--deck-gap, 0px))` } : { width: overlayDetails ? `min(${detailsWidth}px, 100% - 2 * var(--deck-gap, 0px))` : detailsWidth }} aria-label="Side panel">
-            <RightPanel inAssistant={mainView.kind === "assistant"} state={reviewProject ? { ...panel, open: false } : panel} onChange={changePanel} onClose={closeDetails} onFull={setSidePanelFull} onOpenTool={(kind) => {
+          <aside id="thread-details" tabIndex={-1} ref={asideRef} hidden={chatShown} inert={chatShown ? true : undefined} role={overlayDetails && !chatShown ? "dialog" : undefined} className={`thread-details ${overlayDetails ? "overlay" : "docked"}${sidePanelFull ? " full" : ""}${planStacked ? " plan-stacked" : ""}`} style={chatShown ? { display: "none" } : sidePanelFull ? undefined : planStacked ? { width: `calc(${availableWidth}px - 2 * var(--deck-gap, 0px))` } : { width: overlayDetails ? `min(${detailsWidth}px, 100% - 2 * var(--deck-gap, 0px))` : detailsWidth }} aria-label="Side panel">
+            <RightPanel inAssistant={mainView.kind === "assistant"} state={reviewProject || chatShown ? { ...panel, open: false } : panel} onChange={changePanel} onClose={closeDetails} onFull={setSidePanelFull} onOpenTool={(kind) => {
               if (kind !== "design") { setPanel((p) => openTab(p, kind, Date.now())); return; }
               // Add tool on a detached design reopens that design, so it keeps the detached
               // tab's own worktree and host instead of pinning to whichever room has focus.
