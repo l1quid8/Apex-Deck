@@ -1524,7 +1524,7 @@ impl ConcurrentRoom {
             request.computer = None;
             let mut profile = expected.clone();
             profile.access = Access::Read;
-            request.system = self.room.lock().await.turn_system(&profile, answers, generated_ui, false);
+            request.system = self.room.lock().await.turn_system(&profile, answers, generated_ui, false, access_override.is_some());
         }
         if let Some(grant) = &ticket.grant {
             if !grant.matches(participant.config()) || request.plan {
@@ -1680,7 +1680,7 @@ impl ConcurrentRoom {
                     let e = configs.iter().find(|c| c.id == held_by).map(|c| c.display_name.clone()).unwrap_or_else(|| held_by.to_string());
                     (b, e)
                 };
-                request.system = room.turn_system(&config, answers, generated_ui, request.plan);
+                request.system = room.turn_system(&config, answers, generated_ui, request.plan, access_override.is_some());
                 let line = read_only_line(&bot_name, &editor_name, &reason);
                 request.system.push_str("\n\n");
                 request.system.push_str(&line);
@@ -2066,6 +2066,26 @@ impl Drop for EditorGuard<'_> {
 mod tests {
     use super::*;
     use crate::RoomOptions;
+
+    #[test]
+    fn a_role_change_reaches_the_next_turn_including_goal_turns_but_never_chats() {
+        futures::executor::block_on(async {
+            let bot = Arc::new(crate::testing::ScriptedParticipant::new("coder", &["one", "two", "three"]));
+            let id = bot.config().id.clone();
+            let held = Arc::new(Mutex::new(crate::AgentRoles::new()));
+            let lookup: crate::RoleLookup = { let held = held.clone(); Arc::new(move |_: &Room| held.lock().unwrap().clone()) };
+            let runtime = ConcurrentRoom::new(Room::new(vec![bot.clone()], RoomOptions::default()).with_role_lookup(lookup.clone()));
+            let turn = || async { runtime.begin_turn(vec![id.clone()], Some(0)).await.unwrap().with_runner_context("Goal".into(), false) };
+            runtime.run(turn().await, &|_| {}).await;
+            held.lock().unwrap().insert(id.clone(), vec!["Worker"]);
+            runtime.run(turn().await, &|_| {}).await;
+            let requests = bot.requests();
+            assert!(!requests[0].system.contains("Roles the person gave"));
+            assert!(requests[1].system.contains("only model in the room right now.\nRoles the person gave agents here: coder (@coder, you): Worker. "), "{}", requests[1].system);
+            let chat = Room::new(vec![bot.clone()], RoomOptions::default()).with_kind(crate::RoomKind::Chat).with_role_lookup(lookup);
+            assert!(!chat.next_steps_request(&id).unwrap().1.system.contains("Roles the person gave"));
+        });
+    }
 
     #[test]
     fn post_stop_cancels_only_the_original_turn() {

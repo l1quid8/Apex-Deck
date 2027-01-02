@@ -4,7 +4,7 @@ use crate::agents;
 use crate::thread_git::{Workflow, WorkflowKey};
 use crate::triage_review_ledger::{ReviewKey, ReviewRequest};
 use crate::Host;
-use apex_core::{Access, Backend, GeneratedUiCapability, ParticipantConfig, RoomKind, RoomOptions};
+use apex_core::{Access, Backend, GeneratedUiCapability, ParticipantConfig, ParticipantId, RoomKind, RoomOptions};
 use serde::Serialize;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
@@ -214,6 +214,17 @@ fn dedicated_reviewer(
     Reviewer::new(config, &id, None, title, linked, false, detected, disabled)
 }
 
+const AUDITOR: &str = "Auditor";
+
+/// Within the linked thread and within the saved agents, Auditors who can be
+/// picked come first. Everyone else keeps their order.
+fn auditors_first(reviewers: &mut [Reviewer], auditors: &HashSet<(bool, ParticipantId)>) {
+    reviewers.sort_by_key(|reviewer| {
+        let first = reviewer.eligible && auditors.contains(&(reviewer.linked, reviewer.config.id.clone()));
+        (!reviewer.linked, !first)
+    });
+}
+
 fn saved_profiles(host: &Host) -> Result<Vec<ParticipantConfig>, String> {
     Ok(host
         .session()?
@@ -315,6 +326,9 @@ impl Host {
         let mut reviewers = Vec::new();
         let mut members = HashSet::new();
         let mut link = None;
+        // (in the linked thread, participant id) of every agent with the Auditor role.
+        let roles = self.agent_roles("", saved_profiles.iter().map(|p| &p.id), &Default::default(), &Default::default());
+        let mut auditors: HashSet<(bool, ParticipantId)> = roles.into_iter().filter(|(_, held)| held.contains(&AUDITOR)).map(|(id, _)| (false, id)).collect();
         if let Some(room) = row["roomId"].as_str() {
             let workflow: Workflow =
                 serde_json::from_value(row["workflow"].clone()).map_err(|_| CHANGED)?;
@@ -333,6 +347,14 @@ impl Host {
                 workflow,
             };
             let holds = &saved.snapshot.participant_holds;
+            // `profiles` already holds the thread's saved profile names.
+            let roles = self.agent_roles(
+                room,
+                saved.snapshot.participants.iter().map(|p| &p.id),
+                &saved.snapshot.agent_copies,
+                &profiles.clone().into_iter().collect(),
+            );
+            auditors.extend(roles.into_iter().filter(|(_, held)| held.contains(&AUDITOR)).map(|(id, _)| (true, id)));
             for config in saved.snapshot.participants {
                 let profile = profiles
                     .get(config.id.as_str())
@@ -366,6 +388,7 @@ impl Host {
                 ));
             }
         }
+        auditors_first(&mut reviewers, &auditors);
         Ok(TargetAgents {
             linked: link,
             branch,
@@ -637,6 +660,40 @@ impl Host {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn eligible_auditors_lead_each_group_without_changing_option_ids_or_self_review() {
+        let workflow = Workflow::draft("/repo".into(), "topic".into(), "o/r".into(), "a".repeat(40), "built".into());
+        let link = LinkedThread { room: "linked".into(), workflow, builder_profile: "built".into() };
+        let rows = || -> Vec<Reviewer> {
+            [("plain", true, false), ("held", true, true), ("built", true, false), ("checker", true, false),
+             ("spare", false, false), ("blocked", false, true), ("outside", false, false)]
+                .into_iter()
+                .map(|(name, linked, held)| {
+                    let config: ParticipantConfig = serde_json::from_value(json!({
+                        "id": name, "display_name": name, "access": "full",
+                        "backend": {"kind":"open_ai_compatible","base_url":"https://api.deepseek.com","model":"model-b"}
+                    })).unwrap();
+                    Reviewer::new(config, name, linked.then_some("linked"), "Thread".into(), Some(&link), held, &[], &[])
+                })
+                .collect()
+        };
+        let names = |rows: &[Reviewer]| rows.iter().map(|r| r.name.clone()).collect::<Vec<_>>();
+        let ids = |rows: &[Reviewer]| rows.iter().map(|r| r.id.clone()).collect::<std::collections::BTreeSet<_>>();
+
+        let mut unchanged = rows();
+        auditors_first(&mut unchanged, &HashSet::new());
+        assert_eq!(names(&unchanged), names(&rows()));
+
+        let auditors = [(true, "held"), (true, "built"), (true, "checker"), (false, "blocked"), (false, "outside")]
+            .into_iter().map(|(linked, id)| (linked, ParticipantId::new(id))).collect();
+        let mut sorted = rows();
+        auditors_first(&mut sorted, &auditors);
+        assert_eq!(names(&sorted), ["built", "checker", "plain", "held", "outside", "spare", "blocked"]);
+        assert_eq!(ids(&sorted), ids(&rows()));
+        assert!(!sorted[0].can_pass_review, "an Auditor that built the work still can't pass it");
+        assert_eq!(sorted[0].note.as_deref(), Some("Built this PR"));
+    }
 
     #[test]
     fn picker_keeps_builder_selectable_with_note_tracks_access_and_rejects_disabled_providers() {

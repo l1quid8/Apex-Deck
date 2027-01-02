@@ -98,6 +98,7 @@ pub mod command;
 mod work_post_routing_tests;
 pub mod documents;
 pub mod agent_profiles;
+mod agent_roles;
 pub mod folders;
 pub mod project_files;
 mod design_files;

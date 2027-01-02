@@ -15,7 +15,7 @@ use crate::mention::{parse_mentions, MentionTarget};
 use crate::participant::{Participant, ParticipantError, Progress, ProgressSink, Reply, TurnRequest};
 use crate::participant_holds::{HeldMessage, ParticipantHolds};
 use crate::types::{AgentTool, FormerParticipant, Message, ParticipantConfig, ParticipantId, PlanWindow, Speaker, TokenTotals};
-use crate::view::{answers_system_for_capability, GeneratedUiCapability, pinned_section, render_view_with_former, system_prompt_with_former, Role, ViewTurn, COMPACT_ASK, COMPACT_SYSTEM, MAX_PIN_CHARS, PASS_TOKEN};
+use crate::view::{answers_system_for_capability, GeneratedUiCapability, pinned_section, render_view_with_former, system_prompt_with_roles, AgentRoles, Role, ViewTurn, COMPACT_ASK, COMPACT_SYSTEM, MAX_PIN_CHARS, PASS_TOKEN};
 
 /// Who answers a human message that does not @mention anyone.
 #[derive(schemars::JsonSchema, Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -725,6 +725,9 @@ impl RoomSnapshot {
     }
 }
 
+/// How the host tells a room which roles its agents have right now.
+pub type RoleLookup = Arc<dyn Fn(&Room) -> AgentRoles + Send + Sync>;
+
 /// One group chat.
 pub struct Room {
     next_origin_seq: usize,
@@ -766,6 +769,8 @@ pub struct Room {
     sub_thread_seed: Option<crate::SubThreadSeed>,
     /// The skills messages here can use: the bundled ones and this machine's own.
     skills: crate::deck_skills::SkillCatalog,
+    /// The host's agent roles, read as each turn is built. Never saved with the thread.
+    role_lookup: Option<RoleLookup>,
     /// Whether bots are told they may end a reply with an interactive answer
     /// card. Always on: every thread starts with it.
     answers: Arc<AtomicBool>,
@@ -795,6 +800,12 @@ impl Room {
     /// Share the host's skills, so a skill saved in Settings works here at once.
     pub fn with_skills(mut self, skills: crate::deck_skills::SkillCatalog) -> Self {
         self.skills = skills;
+        self
+    }
+
+    /// Ask the host for agent roles as each turn is built, so a change applies to the next one.
+    pub fn with_role_lookup(mut self, lookup: RoleLookup) -> Self {
+        self.role_lookup = Some(lookup);
         self
     }
 
@@ -875,6 +886,7 @@ impl Room {
             plan_runs: Arc::new(Mutex::new(snapshot.plan_runs)),
             sub_thread_seed: snapshot.sub_thread_seed,
             skills: Default::default(),
+            role_lookup: None,
             // Card guidance is always on.
             answers: Arc::new(AtomicBool::new(true)),
             desk: Arc::new(desk),
@@ -913,6 +925,7 @@ impl Room {
             plan_runs: Arc::default(),
             sub_thread_seed: None,
             skills: Default::default(),
+            role_lookup: None,
             // Card guidance is always on.
             answers: Arc::new(AtomicBool::new(true)),
             desk: Arc::new(ApprovalDesk::default()),
@@ -1806,7 +1819,8 @@ impl Room {
         self.request_for_capability(id, self.answers.load(Ordering::SeqCst), GeneratedUiCapability::Unsupported)
     }
 
-    pub(crate) fn turn_system(&self, config: &ParticipantConfig, answers: bool, capability: GeneratedUiCapability, plan: bool) -> String {
+    /// `print` is an unattended print run, which is never told about roles. Nor is a talk-only chat.
+    pub(crate) fn turn_system(&self, config: &ParticipantConfig, answers: bool, capability: GeneratedUiCapability, plan: bool, print: bool) -> String {
         let configs = self.configs();
         let has_unknown_former = self.transcript.iter().any(|m| {
             matches!(&m.speaker, Speaker::Bot(id) if id.as_str() != "deck"
@@ -1814,7 +1828,11 @@ impl Room {
                 && !self.former_participants.iter().any(|f| &f.id == id)
                 && crate::agent_copies::original_in_copy_id(id.as_str()).is_none())
         });
-        let mut system = system_prompt_with_former(config, &configs, self.options.status_emojis, &self.former_participants, has_unknown_former)
+        let roles = match &self.role_lookup {
+            Some(lookup) if !print && !self.kind.is_chat() => lookup(self),
+            _ => AgentRoles::new(),
+        };
+        let mut system = system_prompt_with_roles(config, &configs, self.options.status_emojis, &self.former_participants, has_unknown_former, &roles)
             + &pinned_section(&self.pins)
             + &if curation::stands(&self.curations) { curation::journal_section(self.journal_path.lock().unwrap().as_deref()) } else { String::new() }
             + &self.checklist_section(&config.id)
@@ -1886,7 +1904,7 @@ impl Room {
                     notes
                 }).unwrap_or_default(),
             room_reply: true,
-            system: self.turn_system(&system_config, answers, capability, plan),
+            system: self.turn_system(&system_config, answers, capability, plan, print),
             turns,
             unseen,
             plan,

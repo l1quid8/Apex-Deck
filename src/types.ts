@@ -1,6 +1,7 @@
 import type * as Wire from "./generated/protocol.ts";
 import type { NextStep, ProposedAction, TodoItem } from "./generated/protocol.ts";
 import type { ThreadPull } from "./pullRequest.ts";
+import type { AgentRole } from "./agentRoles.ts";
 export type {
   Access, AgentTool, ChangeRecord, Compaction, FileChange, Geometry as PhoneGeometry, Key as PhoneKey,
   MediaSettings, NextStep, PlanRunState, PlanRunStep, PlanStepState, ProposedAction, QuestionEnd,
@@ -12,7 +13,8 @@ type RequiredFields<T, K extends keyof T> = T & Required<Pick<T, K>>;
 type OmitNull<T> = { [K in keyof T]: Exclude<T[K], null> };
 export type ParticipantBackend = Required<Wire.Backend>;
 export type ChatBotRequest = Wire.ChatBotRequest & { id?: string; display_name?: string };
-export type ParticipantConfig = RequiredFields<Wire.ParticipantConfig, "persona" | "access" | "effort"> & { backend: ParticipantBackend };
+/** `roles` is kept on saved agents only: the Host's room participants don't carry it. */
+export type ParticipantConfig = RequiredFields<Wire.ParticipantConfig, "persona" | "access" | "effort"> & { backend: ParticipantBackend; roles?: AgentRole[] };
 
 export type ToolInventorySource = "live" | "cached" | "passive" | "none";
 export interface ToolInventorySnapshot {

@@ -4,6 +4,7 @@ import { botIdentity, slug } from "../slug.ts";
 import { botGroups, phoneSpeed, reasoningLevels } from "../phoneRules.ts";
 import { accessOptions } from "../accessChange.ts";
 import { mediaKind, sameAddress } from "../media.ts";
+import { cleanRoles, sameRoles, withRoles, type AgentRole } from "../agentRoles.ts";
 
 /**
  * The Agents tab creates, changes and deletes the agents saved on the Mac. Those live in the
@@ -19,7 +20,7 @@ import { mediaKind, sameAddress } from "../media.ts";
  */
 
 /** What the sheet edits. The Mac's form has more; these are the ones that pay for themselves on a phone. */
-export type AgentDraft = { name: string; brief: string; access: Access; model: string; effort: string; speed: string };
+export type AgentDraft = { name: string; brief: string; access: Access; model: string; effort: string; speed: string; roles?: AgentRole[] };
 
 /** Work rooms can use every saved profile, including custom CLIs excluded from talk-only chat. */
 export function workDraftRoster(hostId: string, rows: readonly { profile: ParticipantConfig }[]) {
@@ -70,11 +71,15 @@ export function agentDraft(config: ParticipantConfig): AgentDraft {
     model: modelOf(config),
     effort: config.effort ?? "",
     speed: config.speed ?? "",
+    ...(cleanRoles(config.roles).length ? { roles: cleanRoles(config.roles) } : {}),
   };
 }
 
-/** A new agent starts from a bot its machine already knows, with the name left blank to fill in. */
-export const agentTemplateDraft = (template: ParticipantConfig): AgentDraft => ({ ...agentDraft(template), name: "" });
+/** A new agent starts from a bot its machine already knows, with the name left blank to fill in and no roles. */
+export function agentTemplateDraft(template: ParticipantConfig): AgentDraft {
+  const { roles: _, ...draft } = agentDraft(template);
+  return { ...draft, name: "" };
+}
 
 /**
  * The agents a new one can start from: every agent saved on the machine, at Read only until the
@@ -165,8 +170,10 @@ export function mergeAgentDraft(
   if (problem) return problem;
   const identity = identityOf(draft, others, editing);
   if ("error" in identity) return identity.error;
-  const touched = (field: keyof AgentDraft) => !initial || draft[field] !== initial[field];
-  const config: ParticipantConfig = { ...base, id: identity.id };
+  const touched = (field: Exclude<keyof AgentDraft, "roles">) => !initial || draft[field] !== initial[field];
+  let config: ParticipantConfig = { ...base, id: identity.id };
+  // A new agent takes only the roles ticked for it, never those of the bot it started from.
+  if (editing === null || !initial || !sameRoles(draft.roles, initial.roles)) config = withRoles(config, draft.roles);
   if (touched("name")) config.display_name = draft.name.trim();
   if (touched("brief")) config.persona = draft.brief.trim();
   if (touched("access")) config.access = draft.access;
