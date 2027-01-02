@@ -460,6 +460,19 @@ mod tests {
             .await
             .text
             .contains("second"));
+        std::fs::write(root.join("docs/windows.txt"), "one\r\ntwo\r\nthree\r\n").unwrap();
+        assert!(turn
+            .run(&call(
+                "edit_file",
+                json!({"path":"docs/windows.txt","old_string":"one\ntwo","new_string":"1\n2\nmore"})
+            ))
+            .await
+            .text
+            .contains("Wrote"));
+        assert_eq!(
+            std::fs::read_to_string(root.join("docs/windows.txt")).unwrap(),
+            "1\r\n2\r\nmore\r\nthree\r\n"
+        );
         assert!(turn
             .run(&call(
                 "write_file",

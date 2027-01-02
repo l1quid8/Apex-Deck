@@ -1713,6 +1713,24 @@ done
     }
 
     #[tokio::test]
+    async fn edit_file_changes_several_lines_in_a_windows_file() {
+        let dir = scratch("crlf-edit");
+        std::fs::write(dir.join("a.txt"), "one\r\ntwo\r\nthree\r\n").unwrap();
+        let tools = toolbox(&dir);
+        let quiet = |_: Progress<'_>| {};
+        let yes = approver(Decision::Approve);
+        let mut turn = Turn::new(&tools, Access::Ask, false, Access::Ask, &yes, &quiet);
+        let out = turn.run(&call("edit_file", json!({"path": "a.txt", "old_string": "one\ntwo", "new_string": "1\n2\nmore"}))).await.text;
+        assert!(out.contains("Edited a.txt"), "{out}");
+        assert_eq!(std::fs::read_to_string(dir.join("a.txt")).unwrap(), "1\r\n2\r\nmore\r\nthree\r\n");
+        // Nothing to approve when only the endings differ.
+        let out = turn.run(&call("edit_file", json!({"path": "a.txt", "old_string": "1\n2", "new_string": "1\r\n2"}))).await.text;
+        assert!(out.contains("only in line endings"), "{out}");
+        assert_eq!(yes.asked.lock().unwrap().len(), 1);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
     async fn settings_that_start_programs_ask_even_when_edits_are_free() {
         let dir = scratch("protected");
         let tools = toolbox(&dir);
