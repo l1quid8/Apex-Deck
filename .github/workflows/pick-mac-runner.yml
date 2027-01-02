@@ -1,7 +1,8 @@
-# Picks where a macOS job runs: Wiseup2Riseup's Mac (self-hosted, label apex-mac) when its
-# runner is online and idle, a GitHub-hosted macOS runner when it is busy, off, asleep or
-# disconnected. Called by iphone-build.yml, daemon.yml and nightly-macos.yml; pass the
-# result to runs-on with fromJSON.
+# Picks where a macOS job runs: Wiseup2Riseup's Mac (self-hosted, label apex-mac) on
+# attempt 1 when its runner is online and idle, and a GitHub-hosted macOS runner when it is
+# busy, off, asleep, disconnected, or on any retry (run_attempt > 1). Called by
+# iphone-build.yml, daemon.yml and nightly-macos.yml; pass the result to runs-on with
+# fromJSON.
 #
 # GitHub only marks a runner offline after it misses heartbeats for a few minutes, so a Mac
 # that just dropped can still be picked once; the job then waits in its queue.
@@ -43,6 +44,7 @@ jobs:
           REPO: ${{ github.repository }}
           MODE: ${{ vars.MAC_RUNNER }}
           HOSTED: ${{ inputs.hosted }}
+          RUN_ATTEMPT: ${{ github.run_attempt }}
           FROM_FORK: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository }}
           ACTOR: ${{ github.actor }}
         run: |
@@ -56,6 +58,8 @@ jobs:
             pick "$hosted" "Dependabot update: GitHub's runner."
           elif [ "$MODE" != self-hosted ]; then
             pick "$hosted" "MAC_RUNNER is '${MODE:-unset}': GitHub's runner."
+          elif [ "${RUN_ATTEMPT:-1}" -gt 1 ]; then
+            pick "$hosted" "Retry attempt ${RUN_ATTEMPT}: falling back to GitHub's runner."
           elif [ -z "$GH_TOKEN" ]; then
             pick "$mac" "No RUNNER_STATUS_TOKEN, so the Mac's status is unknown: using the Mac."
           elif counts=$(gh api "repos/$REPO/actions/runners" --paginate \

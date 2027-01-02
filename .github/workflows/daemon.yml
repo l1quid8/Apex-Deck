@@ -128,8 +128,8 @@ jobs:
     # The check name keeps saying macos-latest wherever the job runs, so required checks still match.
     name: test (${{ matrix.os }}, ${{ matrix.suite }})
     # One M5 runner accepts one job at a time. Reserve it for the slowest PR
-    # suite and run the others in parallel on hosted Macs. Pushes keep local caches.
-    runs-on: ${{ matrix.os == 'macos-latest' && (github.event_name != 'pull_request' || matrix.suite == 'host') && fromJSON(needs.pick-runner.outputs.runner) || matrix.os }}
+    # suite on attempt 1 and run the others (plus any retry) on hosted Macs. Pushes keep local caches on attempt 1.
+    runs-on: ${{ matrix.os == 'macos-latest' && github.run_attempt == '1' && (github.event_name != 'pull_request' || matrix.suite == 'host') && fromJSON(needs.pick-runner.outputs.runner) || matrix.os }}
     steps:
       - uses: actions/checkout@v5
       # On the Mac, keep CI's Rust toolchains, cargo registry, and incremental
