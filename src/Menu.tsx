@@ -42,14 +42,24 @@ function placeAt(anchor: MenuAnchor): CSSProperties {
   return { ...at, top: anchor.y, left: anchor.x };
 }
 
-/** Keep a fixed element inside the window once its size is known. */
-function useInsideWindow(ref: React.RefObject<HTMLElement | null>, deps: unknown[]) {
+/**
+ * Keep a fixed element inside the window once its size is known. A submenu
+ * passes its parent item as `beside`: it goes to its right, or else its left.
+ */
+function useInsideWindow(ref: React.RefObject<HTMLElement | null>, deps: unknown[], beside?: DOMRect) {
   useLayoutEffect(() => {
     const el = ref.current;
     if (!el) return;
+    // Near the right edge the box is squeezed narrower than it will be once moved, so measure it with room.
+    if (beside) el.style.left = "8px";
     const box = el.getBoundingClientRect();
     if (box.bottom > window.innerHeight - 8) el.style.top = `${Math.max(8, window.innerHeight - 8 - box.height)}px`;
-    if (box.right > window.innerWidth - 8) el.style.left = `${Math.max(8, window.innerWidth - 8 - box.width)}px`;
+    const clamped = Math.max(8, window.innerWidth - 8 - box.width);
+    if (beside) {
+      const right = beside.right + 4;
+      const left = beside.left - box.width - 4;
+      el.style.left = `${right + box.width <= window.innerWidth - 8 ? right : left >= 8 ? left : clamped}px`;
+    } else if (box.right > window.innerWidth - 8) el.style.left = `${clamped}px`;
   }, deps); // eslint-disable-line react-hooks/exhaustive-deps
 }
 
@@ -97,7 +107,7 @@ export function MenuList({ id, entries, anchor, label, opener, onClose }: { id: 
     if (refocus && opener?.isConnected) opener.focus();
   };
   useInsideWindow(root, [anchor]);
-  useInsideWindow(sub, [open?.key]);
+  useInsideWindow(sub, [open], open?.rect);
   useEffect(() => { enabledItems(root.current)[0]?.focus(); }, []);
   useEffect(() => {
     const away = (event: MouseEvent) => {
@@ -139,7 +149,7 @@ export function MenuList({ id, entries, anchor, label, opener, onClose }: { id: 
     </span>
     {submenu && open && (
       <span ref={sub} className="pane-menu deck-menu pane-submenu" role="menu" data-menu={`${id}:${open.key}`}
-        style={{ position: "fixed", right: "auto", bottom: "auto", top: open.rect.top - 4, left: open.rect.right + 4 }}
+        style={{ position: "fixed", right: "auto", bottom: "auto", top: open.rect.top - 4, left: open.rect.right + 4, maxWidth: "calc(100vw - 16px)" }}
         onMouseDown={(event) => event.stopPropagation()} onClick={(event) => event.stopPropagation()}
         onKeyDown={(event) => {
           event.stopPropagation();
