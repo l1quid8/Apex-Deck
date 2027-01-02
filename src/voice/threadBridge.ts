@@ -12,6 +12,8 @@ export function createThreadVoiceBridge(deps: {
   remove: (requestId: string) => boolean;
 }): ThreadVoiceBridge & {
   dispose(): void;
+  /** Close a phone link whose connection was replaced. Unlike dispose, messages still waiting to send are kept. */
+  retire(): void;
   fail(requestId: string, error: unknown): void;
 } {
   const requests = new Map<
@@ -28,6 +30,7 @@ export function createThreadVoiceBridge(deps: {
   const listeners = new Set<(e: BridgeEvent) => void>();
   let unlisten: Unlisten | undefined;
   let disposed = false;
+  let retired = false;
   const emit = (
     requestId: string,
     type: BridgeEvent["type"],
@@ -68,12 +71,12 @@ export function createThreadVoiceBridge(deps: {
       }
     })
     .then((fn) => {
-      if (disposed) fn();
+      if (disposed || retired) fn();
       else unlisten = fn;
     });
   return {
     async submit(turn) {
-      if (disposed) throw Error("Voice thread closed");
+      if (disposed || retired) throw Error("Voice thread closed");
       if (
         turn.scope.hostId !== deps.scope.hostId ||
         turn.scope.roomId !== deps.scope.roomId ||
@@ -124,14 +127,25 @@ export function createThreadVoiceBridge(deps: {
         emit(id, "canceled");
         return;
       }
+      // A retired link can still take a waiting message back, but its closed
+      // connection can't stop one already sent. That reply stays in the thread.
+      if (retired) {
+        r.done = true;
+        return;
+      }
       if (!deps.backend.roomStopRequest)
         throw Error("Host cannot cancel a voice request safely");
-      const result = await deps.backend.roomStopRequest(
-        deps.scope.roomId,
-        deps.scope.participantId,
-        id,
-      );
-      if (result === "already-ended") {
+      let result;
+      try {
+        result = await deps.backend.roomStopRequest(
+          deps.scope.roomId,
+          deps.scope.participantId,
+          id,
+        );
+      } catch (error) {
+        if (!retired) throw error;
+      }
+      if (retired || result === "already-ended") {
         r.done = true;
         return;
       }
@@ -163,6 +177,14 @@ export function createThreadVoiceBridge(deps: {
         r.waiters.splice(0).forEach((fn) => fn());
         emit(id, "failed", String(error));
       }
+    },
+    retire: () => {
+      retired = true;
+      unlisten?.();
+      unlisten = undefined;
+      listeners.clear();
+      // No more events will arrive, so nothing may keep waiting for one.
+      for (const r of requests.values()) r.waiters.splice(0).forEach((fn) => fn());
     },
     dispose: () => {
       disposed = true;

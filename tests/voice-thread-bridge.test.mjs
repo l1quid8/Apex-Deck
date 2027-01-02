@@ -129,3 +129,53 @@ test("recipient identity ignores picker display metadata and property order", as
   });
   assert.equal(sent, 1);
 });
+test("retiring a link keeps a waiting message, which can still be taken back", async () => {
+  const scope = { hostId: "h", roomId: "r", participantId: "a" };
+  const waiting = new Map();
+  let listening = 0, stops = 0;
+  const bridge = createThreadVoiceBridge({
+    backend: {
+      voiceCapabilities: async () => ({ voice_turn_correlation_v1: true }),
+      onRoomEvent: async () => {
+        listening++;
+        return () => listening--;
+      },
+      roomStopRequest: async () => {
+        stops++;
+        throw Error("Not connected to the host.");
+      },
+    },
+    scope,
+    enqueue: async (turn, canceled) => waiting.set(turn.requestId, canceled),
+    remove: (id) => waiting.delete(id),
+  });
+  await bridge.submit({ scope, requestId: "kept", text: "one" });
+  await bridge.submit({ scope, requestId: "sent", text: "two" });
+  waiting.delete("sent");
+  bridge.retire();
+  assert.equal(listening, 0);
+  assert.equal(waiting.get("kept")(), false, "the waiting message is not canceled");
+  await assert.rejects(bridge.submit({ scope, requestId: "new", text: "three" }), /closed/);
+  await bridge.cancel("sent");
+  assert.equal(stops, 0, "a closed connection is not asked to stop");
+  await bridge.cancel("kept");
+  assert.equal(waiting.size, 0);
+});
+test("retiring a link releases a cancel still waiting for the agent to finish", async () => {
+  const scope = { hostId: "h", roomId: "r", participantId: "a" };
+  const bridge = createThreadVoiceBridge({
+    backend: {
+      voiceCapabilities: async () => ({ voice_turn_correlation_v1: true }),
+      onRoomEvent: async () => () => {},
+      roomStopRequest: async () => "stopped",
+    },
+    scope,
+    enqueue: async () => {},
+    remove: () => false,
+  });
+  await bridge.submit({ scope, requestId: "v", text: "one" });
+  const cancel = bridge.cancel("v");
+  await new Promise((r) => setImmediate(r));
+  bridge.retire();
+  await cancel;
+});
