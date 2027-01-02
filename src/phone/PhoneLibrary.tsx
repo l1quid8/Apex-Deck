@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
+import { Capacitor } from "@capacitor/core";
 import { useBackLayer } from "../backLayers";
 import type { Backend, LibraryItem } from "../backend";
 import { botsIn, filterLibrary, isAudioItem, isPictureItem, isVideoItem, itemKey, threadExists, workspaceForRoom, workspacesIn, type LibraryFilter, type LibraryThread, type MachineItem } from "../library";
@@ -8,6 +9,7 @@ import { Folder } from "./icons";
 import { fitsOnPhone, gridColumns, libraryCaption, notShownReason } from "./libraryRules";
 
 import { listPhoneLibrary, phoneLibraryNote, type PhoneLibraryMachine } from "./libraryMachines";
+import { shareLibraryFile } from "./threadShare";
 
 interface Props {
   machines: PhoneLibraryMachine[];
@@ -150,8 +152,9 @@ export function PhoneLibrary({ machines, threads, workspaces, onOpenThread }: Pr
 }
 
 /** Reads a picture only when its tile scrolls near the screen, and never one too big for the phone's link. A failed read can be retried. */
-function useImage(item: LibraryItem, backend: Backend, enabled: boolean): { url: string | null; failed: boolean; retry: () => void } {
+function useImage(item: LibraryItem, backend: Backend, enabled: boolean): { url: string | null; blob: Blob | null; failed: boolean; retry: () => void } {
   const [url, setUrl] = useState<string | null>(null);
+  const [blob, setBlob] = useState<Blob | null>(null);
   const [failed, setFailed] = useState(false);
   const [attempt, setAttempt] = useState(0);
   useEffect(() => {
@@ -160,14 +163,17 @@ function useImage(item: LibraryItem, backend: Backend, enabled: boolean): { url:
     let live = true;
     setFailed(false);
     setUrl(null);
+    setBlob(null);
     backend.readAttachment(item.path).then((bytes) => {
       if (!live) return;
-      made = URL.createObjectURL(new Blob([bytes], { type: isPictureItem(item) ? "" : mediaType(item.file) }));
+      const read = new Blob([bytes], { type: isPictureItem(item) ? "" : mediaType(item.file) });
+      made = URL.createObjectURL(read);
+      setBlob(read);
       setUrl(made);
     }).catch(() => { if (live) setFailed(true); });
     return () => { live = false; if (made) URL.revokeObjectURL(made); };
   }, [item.path, item.bytes, backend, enabled, attempt]);
-  return { url, failed, retry: () => setAttempt((n) => n + 1) };
+  return { url, blob, failed, retry: () => setAttempt((n) => n + 1) };
 }
 
 function LibraryTile({ item, backend, machine, onOpen }: { item: LibraryItem; backend: Backend; machine: string; onOpen: () => void }) {
@@ -198,7 +204,7 @@ function PhoneLibraryViewer({ item, backend, machine, threads, workspaceName, on
   item: LibraryItem; backend: Backend; machine: string; threads: LibraryThread[]; workspaceName: string;
   onClose: () => void; onOpen: () => void; onDeleted: () => void;
 }) {
-  const { url, failed, retry } = useImage(item, backend, true);
+  const { url, blob, failed, retry } = useImage(item, backend, true);
   const reason = notShownReason(item, machine);
   const [confirming, setConfirming] = useState(false);
   const [busy, setBusy] = useState(false);
@@ -210,9 +216,18 @@ function PhoneLibraryViewer({ item, backend, machine, threads, workspaceName, on
   const pointers = useRef(new Map<number, { x: number; y: number }>());
   const gesture = useRef<{ distance: number; zoom: number; panX: number; panY: number; x: number; y: number } | null>(null);
   const lastTap = useRef(0);
+  const noun = isPictureItem(item) ? "picture" : isVideoItem(item) ? "video" : "song";
+  const [shareFailed, setShareFailed] = useState(false);
+  const sharing = useRef(false);
   const save = () => {
-    if (!url) return;
-    const link = document.createElement("a"); link.href = url; link.download = item.file; link.click();
+    // A second press while the share sheet is opening would fail as "already sharing".
+    if (!url || !blob || sharing.current) return;
+    sharing.current = true;
+    setShareFailed(false);
+    // Nothing is awaited before sharing, so the share still counts as part of the tap.
+    shareLibraryFile(new File([blob], item.file, { type: mediaType(item.file) }), url, Capacitor.isNativePlatform())
+      .catch(() => setShareFailed(true))
+      .finally(() => { sharing.current = false; });
   };
   const changeZoom = (next: number) => { const value = Math.max(1, Math.min(4, next)); setZoom(value); if (value === 1) setPan({ x: 0, y: 0 }); };
   const touchStart = (event: React.PointerEvent<HTMLDivElement>) => {
@@ -256,14 +271,20 @@ function PhoneLibraryViewer({ item, backend, machine, threads, workspaceName, on
       {confirming ? <>
         <p className="ph-lib-viewer-ask">Delete this picture? It is removed from the Library. The thread it came from is not changed.</p>
         <span className="ph-lib-viewer-actions">
-          {isPictureItem(item) && <><button type="button" className="ph-lib-action" aria-label="Zoom out" onClick={() => changeZoom(zoom - 0.25)}>−</button><span className="ph-lib-zoom-label" aria-live="polite">{Math.round(zoom * 100)}%</span><button type="button" className="ph-lib-action" aria-label="Zoom in" onClick={() => changeZoom(zoom + 0.25)}>+</button><button type="button" className="ph-lib-action" onClick={() => changeZoom(1)}>Fit</button></>}
-          <button type="button" className="ph-lib-action" onClick={save} disabled={!url}>Save / Share</button>
           <button type="button" className="ph-lib-action ph-lib-danger" onClick={remove} disabled={busy}>Delete</button>
           <button type="button" className="ph-lib-action" onClick={() => setConfirming(false)} disabled={busy}>Cancel</button>
         </span>
       </> : <>
         <span className="ph-lib-caption">{libraryCaption(item, true)} · {machine}{workspaceName && ` · ${workspaceName}`}</span>
+        {shareFailed && <p className="ph-lib-viewer-error" role="alert">This phone can't share this {noun} from the app. Open it on {machine}.</p>}
+        {isPictureItem(item) && <span className="ph-lib-viewer-actions" role="group" aria-label="Zoom">
+          <button type="button" className="ph-lib-action" aria-label="Zoom out" onClick={() => changeZoom(zoom - 0.25)} disabled={!url}>−</button>
+          <span className="ph-lib-zoom-label" aria-live="polite">{Math.round(zoom * 100)}%</span>
+          <button type="button" className="ph-lib-action" aria-label="Zoom in" onClick={() => changeZoom(zoom + 0.25)} disabled={!url}>+</button>
+          <button type="button" className="ph-lib-action" onClick={() => changeZoom(1)} disabled={!url}>Fit</button>
+        </span>}
         <span className="ph-lib-viewer-actions">
+          <button type="button" className="ph-lib-action" onClick={save} disabled={!url}>Save / Share</button>
           {openable && <button type="button" className="ph-lib-action primary" onClick={onOpen}>Open thread</button>}
           <button type="button" className="ph-lib-action ph-lib-danger" onClick={() => setConfirming(true)}>Delete</button>
           <button type="button" className="ph-lib-action" onClick={onClose}>Close</button>

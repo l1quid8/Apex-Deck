@@ -1240,6 +1240,14 @@
 .ph-lib-action.primary { background: var(--brand-gradient); border-color: transparent; color: var(--accent-ink); }
 .ph-lib-action.ph-lib-danger { color: var(--red); }
 .ph-lib-action:disabled { opacity: 0.5; }
+/* Sideways, the picture needs the height: a tighter bar with a one-line caption. */
+@media (orientation: landscape) and (max-height: 500px) {
+  .ph-lib-viewer-image { padding-top: calc(4px + env(safe-area-inset-top)); padding-bottom: 4px; }
+  .ph-lib-viewer-bar { gap: 6px; padding-top: 6px; padding-bottom: calc(6px + env(safe-area-inset-bottom)); }
+  .ph-lib-viewer-bar .ph-lib-caption { white-space: nowrap; flex: none; }
+  .ph-lib-viewer-actions { gap: 6px; }
+  .ph-lib-viewer-bar .ph-lib-action { padding: 6px 10px; }
+}
 
 /* Archived: one quiet line at the bottom of Threads, and plain rows in its sheet (no boxes). */
 .ph-tl-archived.ph-tl-archived { display: flex; align-items: center; width: 100%; min-height: 44px; margin-top: 12px; padding: 0 14px 0 var(--tl-edge); border: 0; border-radius: 0; background: transparent; color: var(--muted); font-size: 14px; text-align: left; }
