@@ -26,6 +26,7 @@ const writes = new Set([
   "monitorAssign", "monitorMessage", "monitorPause", "monitorCheckNow", "monitorResolve", "monitorSourcesUpdate",
   "botCopiesSetCheck", "worktreeAdd", "worktreeRemove", "worktreeForget", "worktreePrune",
   "providerSave", "providerRemove", "providerKeySet", "providerKeyRemove",
+  "providerLoginStart", "providerLoginSubmit",
   "usagePlanReset", "autoResetsSet", "autoResetsSeen", "financeKeysSave", "financeKeysRemove", "financeLinkBegin", "financeLinkComplete", "financeLinkExchange", "financeSync", "financeItemUnlink",
 ]);
 const rawWrites = new Set([...writes].map(key => key.replace(/[A-Z]/g, letter => "_" + letter.toLowerCase())));

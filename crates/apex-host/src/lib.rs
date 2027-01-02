@@ -104,6 +104,7 @@ pub mod worktrees;
 pub mod bot_copies;
 pub mod chat_bots;
 pub mod provider_connections;
+pub mod provider_logins;
 pub mod project_check;
 pub mod phone;
 pub mod lock;

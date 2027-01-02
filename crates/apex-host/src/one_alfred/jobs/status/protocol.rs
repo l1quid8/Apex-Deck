@@ -1,11 +1,12 @@
-//! Native read-only status routing. One request and one response per proved
+//! Native signed work routing. One request and one response per proved
 //! stream. No network input selects a signer, an installation or a policy.
 pub use super::super::{Outcome, Ticket};
+pub use super::launch::ThreadTarget;
 #[cfg(any(test, feature = "test-support"))]
 pub use super::Offer;
 use super::*;
 pub use super::{
-    discovery::{Located, Resolution, Schedule, Search},
+    discovery::{Located, Pending, Resolution, Schedule, Search},
     queue::Home,
     Admission, Worker,
 };
@@ -110,6 +111,7 @@ pub enum ResultStep {
     #[cfg(any(test, feature = "test-support"))]
     Offered(Offer),
     Pending,
+    Running,
     Finished(Outcome),
 }
 
@@ -265,6 +267,16 @@ impl Dispatch {
                     accounts: BTreeSet::new(),
                 },
             })),
+            (Question::Work { status, action }, Answer::Status(Reply::Running))
+                if matches!(
+                    action,
+                    Action::Dispatch | Action::Stop | Action::Accept | Action::Resume(..)
+                ) && status
+                    .verify_request(home.admission)?
+                    .is_some_and(|note| note.start.is_some()) =>
+            {
+                Ok(ResultStep::Running)
+            }
             (Question::Work { status, action }, Answer::Status(reply)) => Ok(
                 match home.apply(channel.roster, &status, &action, reply, now())? {
                     None => ResultStep::Pending,
@@ -283,6 +295,7 @@ pub struct PreparedReply {
     thread: String,
     operation: Option<Key>,
     search: Option<Key>,
+    start: Option<ThreadTarget>,
     bytes: Vec<u8>,
 }
 
@@ -295,14 +308,17 @@ impl<'a> Worker<'a> {
     /// Keep one owner across streams. Reopening the ledger is a restart,
     /// which holds accepted work and fences out all earlier owners.
     pub fn open_linked(
-        host: &'a Host,
+        host: &'a std::sync::Arc<Host>,
         assistant: &'a str,
         service: &'a Ed25519KeyPair,
         channel: &mut Channel<'_, '_>,
         first: bool,
         admission: Admission,
     ) -> Result<Self, String> {
-        Self::open_local(host, assistant, service, channel, first, now(), admission)
+        let mut worker =
+            Self::open_local(host, assistant, service, channel, first, now(), admission)?;
+        worker.runner.host = Some(host);
+        Ok(worker)
     }
 
     pub fn respond(
@@ -317,6 +333,7 @@ impl<'a> Worker<'a> {
             return Err("Wrong Alfred status request stream".into());
         }
         let mut search = None;
+        let mut start = None;
         let (thread, operation, answer) = match (request.question, offer) {
             (Question::Locate { token }, None) => {
                 search = Some(token);
@@ -357,6 +374,7 @@ impl<'a> Worker<'a> {
                     && (1..=queue::MAX_THREAD).contains(&status.thread.len()) =>
             {
                 if let Some(note) = status.verify_request(self.admission)? {
+                    start = note.start.map(|(target, _)| target);
                     channel.roster.check_forwarded_sender(
                         channel.link,
                         channel.peer,
@@ -370,7 +388,24 @@ impl<'a> Worker<'a> {
                 // A receipt confirms a result the home already saved. Even
                 // if the thread is gone, confirm the receipt without
                 // exposing the result or reading the thread again.
-                let operation = (!matches!(action, Action::Ack(_))).then_some(status.job.operation);
+                // Stop remains available after a local grant change. A late
+                // Stop may instead find a saved work result. Revalidate that
+                // result exactly as we would for an ordinary poll.
+                let cancelling = start.is_some()
+                    && matches!(action, Action::Stop)
+                    && matches!(
+                        &reply,
+                        Reply::Running
+                            | Reply::Pending(Some(Report {
+                                result: Outcome::Stopped,
+                                ..
+                            }))
+                    );
+                let operation = if matches!(action, Action::Ack(_)) || cancelling {
+                    None
+                } else {
+                    Some(status.job.operation)
+                };
                 (status.thread, operation, Answer::Status(reply))
             }
             _ => return Err("Unexpected Alfred status request".into()),
@@ -386,6 +421,7 @@ impl<'a> Worker<'a> {
             thread,
             operation,
             search,
+            start,
             bytes,
         })
     }
@@ -411,6 +447,10 @@ impl PreparedReply {
                 let found = local.find(self.binding, wanted)?;
                 if found != self.operation.map(|op| (self.thread.clone(), op)) {
                     return Err("Changed Alfred thread match".into());
+                }
+            } else if let Some(target) = &self.start {
+                if self.operation.is_some() {
+                    target.resolve(local, now())?;
                 }
             } else if self.operation.is_some() && Some(local.operation(now())?) != self.operation {
                 return Err("Changed Alfred status operation".into());

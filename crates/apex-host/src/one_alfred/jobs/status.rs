@@ -1,6 +1,5 @@
-//! Closed, read-only trial. The two native endpoints retain their own live
-//! connection evidence and journal locks. No task string or model call crosses
-//! the boundary. The only report is a thread's working/idle state.
+//! Staged signed thread work. The two native endpoints retain their own live
+//! connection evidence and journal locks. Only the selected target gets the signed task.
 use super::*;
 use crate::{
     alfred::projects,
@@ -22,6 +21,8 @@ use apex_provenance::{
 use ring::signature::Ed25519KeyPair;
 
 mod discovery;
+mod launch;
+pub(crate) use launch::TurnOwner;
 pub mod protocol;
 mod queue;
 
@@ -110,6 +111,9 @@ impl Status {
             || self.job.authorization != note.digest[16..]
             || self.job.scope.alfred != note.origin.alfred
             || self.job.scope.home != note.origin.home
+            || note.start.as_ref().is_some_and(|(target, _)| {
+                target.scope != self.job.scope || target.selection != self.job.operation
+            })
         {
             return Err("Changed signed Alfred status request".into());
         }
@@ -277,6 +281,7 @@ pub struct Worker<'a> {
     assistant: &'a str,
     service: &'a Ed25519KeyPair,
     target: Target<Writer>,
+    runner: launch::Runner<'a>,
     admission: Admission,
 }
 
@@ -292,9 +297,16 @@ impl Report {
         json!({"domain":DOMAIN,"kind":"alfred.thread-status-result.v1","job":ticket,"result":result})
     }
 
-    fn verify(&self, ticket: Ticket) -> Result<(), String> {
+    fn verify(&self, status: &Status) -> Result<(), String> {
+        let ticket = status.job.ticket()?;
+        let start = match &status.request {
+            Some(intent) => intent.verify()?.start.is_some(),
+            None => false,
+        };
         match &self.result {
-            Outcome::Done(text) if matches!(text.as_str(), "working" | "idle") => {}
+            Outcome::Done(text) if !start && matches!(text.as_str(), "working" | "idle") => {}
+            Outcome::Done(text) if start && text == "finished" => {}
+            Outcome::Failed(text) if start && text == "unavailable" => {}
             Outcome::Unknown | Outcome::Stopped => {}
             _ => return Err("Unexpected Alfred status result".into()),
         }
@@ -329,6 +341,7 @@ enum Step<'a> {
 #[serde(deny_unknown_fields)]
 enum Reply {
     Saved,
+    Running,
     Held(Id),
     Pending(Option<Report>),
 }
@@ -380,6 +393,9 @@ impl<'a> Worker<'a> {
             let save: Writer = Box::new(move |bytes| {
                 authority_file::write(&path, bytes).map_err(|e| e.to_string())
             });
+            // Reopening can persist a new boot before returning. Interrupt
+            // any previous owner's turns first, even if it is still alive.
+            TurnOwner::retire(host.store().folder(), scope);
             let mut target = Target::load(scope, saved.as_deref(), save, first)?;
             if target.book.off {
                 return Err("Retired Alfred job agreement".into());
@@ -390,6 +406,7 @@ impl<'a> Worker<'a> {
                 assistant,
                 service,
                 target,
+                runner: host.alfred_turns.claim(host.store().folder(), scope),
                 admission,
             })
         })
@@ -414,6 +431,7 @@ impl<'a> Worker<'a> {
         let scope = computer
             .retired_work()
             .ok_or("Expected a retired local agreement")?;
+        TurnOwner::retire(host.store().folder(), scope);
         let path = host.store().root().join(RECEIPTS);
         let saved = match authority_file::read(&path) {
             Ok(bytes) => Some(bytes),
@@ -501,6 +519,11 @@ impl<'a> Worker<'a> {
         action: &Action,
         now: u64,
     ) -> Result<Reply, String> {
+        if let Some(note) = req.verify_request(self.admission)? {
+            if note.start.is_some() {
+                return self.thread_action(session, req, action, note, now);
+            }
+        }
         match action {
             Action::Stop => self.status(session, req, Step::Stop, now),
             Action::Ack(proof) => self.status(session, req, Step::Acknowledge(proof), now),

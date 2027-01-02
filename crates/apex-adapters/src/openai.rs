@@ -73,6 +73,11 @@ impl StuckRounds {
 const REASONING_KEPT: usize = 32;
 /// Most tool calls taken from one answer.
 const TOOL_CALLS_MAX: usize = 64;
+/// Most times one request to the model is trimmed and sent again.
+const AUTO_COMPACT_TRIES_MAX: usize = 4;
+/// Added to the instructions once anything has been trimmed. Not a message of
+/// its own: some servers refuse two user messages in a row.
+const TRIMMED_NOTE: &str = "[Auto-compact: earlier context was trimmed automatically to fit the model's context window.]";
 /// How long a model that turned tools down goes without them. Long enough not
 /// to re-ask on every reply, short enough that a proxy having a bad minute or
 /// a corrected settings do-over gets another chance without reopening the chat.
@@ -441,6 +446,8 @@ impl Participant for OpenAiCompatParticipant {
         apply_speed(&mut base, base_url, self.config.speed);
         let mut messages: Vec<Value> = base["messages"].as_array().cloned().unwrap_or_default();
         let system = request.system_with_notes().into_owned();
+        // Never trimmed: what this reply is answering.
+        let mut asked = messages_being_answered(&messages);
 
         // Tools in a chat turn, unless the model can't take them or this is
         // only the question about what the person will ask next.
@@ -496,7 +503,7 @@ impl Participant for OpenAiCompatParticipant {
         // Set once the server has said it takes no pictures: this reply goes
         // on without them, and is never asked a second time.
         let mut images_off = false;
-        let mut auto_compact_tries = 0usize;
+        let mut trimmed = false;
         let mut rounds: Vec<Usage> = Vec::new();
         let mut last_context_reported = false;
         let mut stopped_early = false;
@@ -525,6 +532,7 @@ impl Participant for OpenAiCompatParticipant {
                 stopped_early = true;
                 break;
             }
+            let mut auto_compact_tries = 0usize;
             let response = loop {
                 if let Some(turn) = &turn {
                     messages[0]["content"] = json!(tool_prompt(turn));
@@ -532,6 +540,10 @@ impl Participant for OpenAiCompatParticipant {
                 computer_content |= messages_have_computer_content(&messages);
                 let mut body = base.clone();
                 body["messages"] = json!(messages);
+                if trimmed {
+                    let instructions = body["messages"][0]["content"].as_str().unwrap_or_default();
+                    body["messages"][0]["content"] = json!(format!("{instructions}\n\n{TRIMMED_NOTE}"));
+                }
                 if let Some(turn) = &turn {
                     let defs = turn.definitions();
                     if !defs.is_empty() {
@@ -603,13 +615,13 @@ impl Participant for OpenAiCompatParticipant {
                     continue;
                 }
                 if request.auto_compact
-                    && auto_compact_tries < 2
+                    && auto_compact_tries < AUTO_COMPACT_TRIES_MAX
                     && matches!(status.as_u16(), 400 | 413 | 422)
                     && apex_core::auto_compact::is_context_overflow(&lower)
-                    && compact_messages_for_context(&mut messages)
+                    && compact_messages_for_context(&mut messages, &mut asked, &mut computer_images)
                 {
                     auto_compact_tries += 1;
-                    computer_images.clear();
+                    trimmed = true;
                     on_progress(Progress::Activity("Context limit reached — trimming older context and retrying…"));
                     continue;
                 }
@@ -1054,37 +1066,103 @@ fn strip_reasoning(messages: &mut [Value]) {
     }
 }
 
+/// The positions of the messages a reply is answering: every user message
+/// since the last reply, or the latest one when there are none.
+fn messages_being_answered(messages: &[Value]) -> Vec<usize> {
+    let since = messages.iter().rposition(|m| m["role"] == "assistant").map_or(0, |i| i + 1);
+    let mut asked: Vec<usize> = (since..messages.len()).filter(|&i| messages[i]["role"] == "user").collect();
+    if asked.is_empty() {
+        asked.extend(messages.iter().rposition(|m| m["role"] == "user"));
+    }
+    asked
+}
+
 /// Shrink `messages` in-place after a context-window overflow error so an
 /// OpenAI-compatible turn (including a mid-tool-loop round) can retry without
-/// repeating completed tool calls. Never splits an assistant tool_calls message
-/// from its tool responses.
-fn compact_messages_for_context(messages: &mut Vec<Value>) -> bool {
-    const MARKER: &str = "[Auto-compact: earlier context was trimmed automatically to fit the model's context window.]";
+/// repeating completed tool calls. The messages at `asked` are never removed or
+/// shortened. Each call does the first of these that changes anything:
+///
+/// 1. shorten the tool results of older tool steps;
+/// 2. remove the oldest half of the earlier chat and of the older tool steps;
+/// 3. shorten the tool results of the latest tool step.
+///
+/// Chat is removed as whole question-and-answer pairs, and a tool step as a
+/// whole: the calls, their results and their screenshots. `asked` and `images`
+/// (message and part of each tool screenshot) are moved to match.
+fn compact_messages_for_context(messages: &mut Vec<Value>, asked: &mut [usize], images: &mut VecDeque<(usize, usize)>) -> bool {
+    let latest_step = messages.iter().rposition(|m| m.get("tool_calls").is_some()).unwrap_or(messages.len());
+    if shorten_tool_results(&mut messages[..latest_step]) {
+        return true;
+    }
+
+    let mut chat = Vec::new();
+    let mut steps = Vec::new();
+    let mut at = usize::from(messages.first().is_some_and(|m| m["role"] == "system"));
+    while at < messages.len() {
+        if asked.contains(&at) {
+            at += 1;
+            continue;
+        }
+        let is = |i: usize, role: &str| !asked.contains(&i) && messages.get(i).is_some_and(|m| m["role"] == role);
+        let mut end = at;
+        if messages[at].get("tool_calls").is_some() {
+            end += 1;
+            while is(end, "tool") {
+                end += 1;
+            }
+            // The step's screenshots follow its results.
+            if is(end, "user") && messages[end]["content"].is_array() {
+                end += 1;
+            }
+            if at != latest_step {
+                steps.push(at..end);
+            }
+        } else {
+            while is(end, "user") {
+                end += 1;
+            }
+            while is(end, "assistant") && messages[end].get("tool_calls").is_none() {
+                end += 1;
+            }
+            end = end.max(at + 1);
+            chat.push(at..end);
+        }
+        at = end;
+    }
+
+    let oldest_half = |units: Vec<std::ops::Range<usize>>| {
+        let count = (units.len() / 2).max(1);
+        units.into_iter().take(count)
+    };
+    let dropped: Vec<_> = oldest_half(chat).chain(oldest_half(steps)).collect();
+    if dropped.is_empty() {
+        return shorten_tool_results(&mut messages[latest_step..]);
+    }
+    let gone = |i: usize| dropped.iter().any(|range| range.contains(&i));
+    let moved = |i: usize| i - (0..i).filter(|&before| gone(before)).count();
+    images.retain(|&(message, _)| !gone(message));
+    for (message, _) in images.iter_mut() {
+        *message = moved(*message);
+    }
+    for index in asked.iter_mut() {
+        *index = moved(*index);
+    }
+    let mut index = 0;
+    messages.retain(|_| {
+        index += 1;
+        !gone(index - 1)
+    });
+    true
+}
+
+/// Cut the middle out of each long tool result. False when none was long.
+fn shorten_tool_results(messages: &mut [Value]) -> bool {
     const TOOL_KEEP_HEAD: usize = 800;
     const TOOL_KEEP_TAIL: usize = 200;
     const TRUNCATED: &str = "\n...[truncated automatically to fit context window]...\n";
 
-    if messages.is_empty() {
-        return false;
-    }
-
-    // Find the start of the trailing tool exchange (or latest user turn) so we preserve it.
-    let mut keep_from = messages.len().saturating_sub(1);
-    while keep_from > 1 && messages[keep_from]["role"] == "tool" {
-        keep_from -= 1;
-    }
-    if keep_from > 1 && messages[keep_from]["role"] == "assistant" && messages[keep_from].get("tool_calls").is_some() {
-        // Preserve this assistant tool_calls message and all its following tool replies.
-    } else if keep_from > 1 {
-        keep_from = messages.len().saturating_sub(1);
-    }
-
-    // Pass 1: shorten oversized older tool outputs before dropping whole messages.
     let mut changed = false;
-    for msg in messages.iter_mut().take(keep_from) {
-        if msg["role"] != "tool" {
-            continue;
-        }
+    for msg in messages.iter_mut().filter(|m| m["role"] == "tool") {
         if let Some(text) = msg["content"].as_str() {
             let total = text.chars().count();
             if total > TOOL_KEEP_HEAD + TOOL_KEEP_TAIL + TRUNCATED.len() + 200 {
@@ -1095,52 +1173,7 @@ fn compact_messages_for_context(messages: &mut Vec<Value>) -> bool {
             }
         }
     }
-    if changed {
-        return true;
-    }
-
-    // Pass 2: drop the oldest chunk of messages between system (0) and `keep_from`,
-    // advancing the cut past any orphaned `tool` messages.
-    let start = if messages[0]["role"] == "system" { 1 } else { 0 };
-    if keep_from > start {
-        let already_marked = messages.get(start).and_then(|m| m["content"].as_str()) == Some(MARKER);
-        let effective_start = start + usize::from(already_marked);
-        if keep_from > effective_start {
-            let removable = keep_from - effective_start;
-            let mut drop_end = effective_start + (removable / 2).max(1);
-            drop_end = drop_end.min(keep_from);
-            while drop_end < keep_from && messages[drop_end]["role"] == "tool" {
-                drop_end += 1;
-            }
-            if drop_end > effective_start {
-                messages.drain(start..drop_end);
-                messages.insert(start, json!({ "role": "user", "content": MARKER }));
-                return true;
-            }
-        }
-    }
-
-    // Pass 3: shrink the middle of the largest remaining user text message if nothing else can drop.
-    let largest = messages
-        .iter()
-        .enumerate()
-        .skip(start)
-        .filter(|(_, m)| m["role"] == "user" || m["role"] == "tool")
-        .filter_map(|(i, m)| m["content"].as_str().map(|s| (i, s.chars().count())))
-        .max_by_key(|(_, len)| *len);
-    if let Some((index, total)) = largest {
-        if total > 4_000 {
-            let keep = total / 2;
-            let head_len = keep * 3 / 4;
-            let tail_len = keep - head_len;
-            let text = messages[index]["content"].as_str().unwrap_or("");
-            let head: String = text.chars().take(head_len).collect();
-            let tail: String = text.chars().skip(total - tail_len).collect();
-            messages[index]["content"] = json!(format!("{head}{TRUNCATED}{tail}"));
-            return true;
-        }
-    }
-    false
+    changed
 }
 
 impl OpenAiCompatParticipant {
@@ -1809,6 +1842,7 @@ done
         let content = if with_image { format!("What is in this picture?\nAttached image: {}", path.display()) } else { "What is in this picture?".into() };
         let request = TurnRequest { system: "test".into(), turns: vec![apex_core::ViewTurn { role: Role::User, content }], ..Default::default() };
         let mut request = request;
+        request.auto_compact = tag.starts_with("auto-compact");
         if deck.is_some() {
             request.delegation_turn = Some("turn-9".into());
             request.command_turn = Some("cmd-9".into());
@@ -2240,27 +2274,192 @@ done
             json!({"role": "assistant", "content": "", "tool_calls": [{"id": "c2", "type": "function", "function": {"name": "read", "arguments": "{}"}}]}),
             json!({"role": "tool", "tool_call_id": "c2", "content": "latest-result"}),
         ];
-        assert!(super::compact_messages_for_context(&mut messages));
+        let mut asked = super::messages_being_answered(&messages);
+        assert!(trim(&mut messages, &mut asked));
         assert!(messages[3]["content"].as_str().unwrap().contains("truncated automatically"));
         assert_eq!(messages[5]["content"], "latest-result");
-        // Second pass drops the oldest message; third pass drops the older assistant+tool pair together.
-        assert!(super::compact_messages_for_context(&mut messages));
-        assert!(super::compact_messages_for_context(&mut messages));
+        assert_eq!(messages[1]["content"], "do task");
+        // The second pass drops the older assistant+tool pair together.
+        assert!(trim(&mut messages, &mut asked));
+        assert_eq!(messages[1]["content"], "do task");
         assert!(messages.iter().any(|m| m["content"] == "latest-result"));
         assert!(messages.iter().all(|m| m["tool_call_id"] != "c1"));
         assert!(messages.iter().any(|m| m["role"] == "assistant" && m["tool_calls"][0]["id"] == "c2"));
+        // Nothing is left that may go.
+        assert!(!trim(&mut messages, &mut asked));
+        assert_eq!(messages[1]["content"], "do task");
+        assert_eq!(messages.len(), 4);
+    }
+
+    fn trim(messages: &mut Vec<Value>, asked: &mut [usize]) -> bool {
+        super::compact_messages_for_context(messages, asked, &mut VecDeque::new())
+    }
+
+    fn tool_step(id: &str, result: &str) -> [Value; 2] {
+        [
+            json!({"role": "assistant", "content": "", "tool_calls": [{"id": id, "type": "function", "function": {"name": "read", "arguments": "{}"}}]}),
+            json!({"role": "tool", "tool_call_id": id, "content": result}),
+        ]
     }
 
     #[test]
-    fn auto_compact_shrinks_oversized_single_user_message() {
+    fn auto_compact_never_cuts_the_request() {
         let mut messages = vec![
             json!({"role": "system", "content": "sys"}),
             json!({"role": "user", "content": "a".repeat(10_000)}),
         ];
-        assert!(super::compact_messages_for_context(&mut messages));
-        let shrunk = messages[1]["content"].as_str().unwrap();
-        assert!(shrunk.len() < 10_000);
-        assert!(shrunk.contains("truncated automatically"));
+        let before = messages.clone();
+        let mut asked = super::messages_being_answered(&messages);
+        assert!(!trim(&mut messages, &mut asked));
+        assert_eq!(messages, before);
+    }
+
+    #[test]
+    fn auto_compact_trims_around_the_request_in_an_older_chat() {
+        let long = "y".repeat(5_000);
+        let mut messages = vec![json!({"role": "system", "content": "sys"})];
+        for n in 1..=4 {
+            messages.push(json!({"role": "user", "content": format!("question {n}")}));
+            messages.push(json!({"role": "assistant", "content": format!("answer {n}")}));
+        }
+        let request = [json!({"role": "user", "content": long}), json!({"role": "user", "content": "and this"})];
+        messages.extend(request.clone());
+        let mut asked = super::messages_being_answered(&messages);
+        for id in ["s1", "s2", "s3"] {
+            messages.extend(tool_step(id, &long));
+        }
+
+        let check = |messages: &[Value], asked: &[usize]| {
+            assert_eq!([&messages[asked[0]], &messages[asked[1]]], [&request[0], &request[1]]);
+            for (index, message) in messages.iter().enumerate() {
+                if let Some(question) = message["content"].as_str().and_then(|c| c.strip_prefix("question ")) {
+                    assert_eq!(messages[index + 1]["content"], format!("answer {question}"));
+                }
+                if message.get("tool_calls").is_some() {
+                    assert_eq!(messages[index + 1]["tool_call_id"], message["tool_calls"][0]["id"]);
+                }
+            }
+        };
+        // Older tool results are shortened first, and nothing else.
+        assert!(trim(&mut messages, &mut asked));
+        assert_eq!(messages.len(), 17);
+        assert_eq!(messages.last().unwrap()["content"], long.as_str());
+        check(&messages, &asked);
+        // Then the oldest half of the chat and of the older steps, together.
+        assert!(trim(&mut messages, &mut asked));
+        let text = json!(messages).to_string();
+        assert!(!text.contains("question 2") && text.contains("question 3"), "{text}");
+        assert!(!text.contains(r#""s1""#) && text.contains(r#""s2""#), "{text}");
+        check(&messages, &asked);
+        // The newest result is only shortened once nothing else can go.
+        while messages.len() > 5 {
+            assert_eq!(messages.last().unwrap()["content"], long.as_str());
+            assert!(trim(&mut messages, &mut asked));
+            check(&messages, &asked);
+        }
+        assert!(trim(&mut messages, &mut asked));
+        assert!(messages.last().unwrap()["content"].as_str().unwrap().contains("truncated automatically"));
+        check(&messages, &asked);
+        assert!(!trim(&mut messages, &mut asked));
+    }
+
+    #[test]
+    fn auto_compact_removes_screenshots_with_their_step_and_keeps_track_of_the_rest() {
+        let mut messages = vec![
+            json!({"role": "system", "content": "sys"}),
+            json!({"role": "user", "content": "look"}),
+        ];
+        let mut asked = super::messages_being_answered(&messages);
+        let mut images = VecDeque::new();
+        for id in ["s1", "s2", "s3", "s4"] {
+            messages.extend(tool_step(id, "ok"));
+            images.push_back((messages.len(), 1));
+            messages.push(json!({"role": "user", "content": [
+                {"type": "text", "text": format!("Computer image from tool call {id}")},
+                {"type": "image_url", "image_url": {"url": id}},
+            ]}));
+        }
+        // As the reply loop leaves it: only the last two screenshots are held.
+        images.drain(..2);
+
+        assert!(super::compact_messages_for_context(&mut messages, &mut asked, &mut images));
+        assert_eq!(messages.len(), 11);
+        assert!(!json!(messages).to_string().contains("s1"));
+        let held = |messages: &[Value], images: &VecDeque<(usize, usize)>| -> Vec<String> {
+            images.iter().map(|&(m, p)| messages[m]["content"][p]["image_url"]["url"].as_str().unwrap().to_string()).collect()
+        };
+        assert_eq!(held(&messages, &images), ["s3", "s4"]);
+        assert!(super::compact_messages_for_context(&mut messages, &mut asked, &mut images));
+        assert!(super::compact_messages_for_context(&mut messages, &mut asked, &mut images));
+        assert_eq!(held(&messages, &images), ["s4"]);
+        assert_eq!(messages.len(), 5);
+        assert_eq!(messages[1]["content"], "look");
+    }
+
+    #[test]
+    fn auto_compact_keeps_a_request_with_a_picture() {
+        let request = json!({"role": "user", "content": [
+            {"type": "text", "text": "what is this"},
+            {"type": "image_url", "image_url": {"url": "data:image/png;base64,AQ=="}},
+        ]});
+        let mut messages = vec![
+            json!({"role": "system", "content": "sys"}),
+            json!({"role": "user", "content": "earlier"}),
+            json!({"role": "assistant", "content": "reply"}),
+            request.clone(),
+        ];
+        let mut asked = super::messages_being_answered(&messages);
+        messages.extend(tool_step("s1", "one"));
+        messages.extend(tool_step("s2", "two"));
+        assert!(trim(&mut messages, &mut asked));
+        assert_eq!(messages.len(), 4);
+        assert_eq!(messages[1], request);
+        assert!(!trim(&mut messages, &mut asked));
+        assert_eq!(messages[1], request);
+    }
+
+    #[tokio::test]
+    async fn auto_compact_keeps_the_request_through_repeated_overflows() {
+        // The file read is outside the project, so each read is asked about.
+        struct Allow;
+        #[async_trait]
+        impl Approver for Allow {
+            async fn decide(&self, _: apex_core::ProposedAction) -> apex_core::Decision { apex_core::Decision::Approve }
+        }
+        let path = std::env::temp_dir().join(format!("apex-auto-compact-{}.txt", std::process::id()));
+        std::fs::write(&path, "line of the file\n".repeat(400)).unwrap();
+        let step = |id: &str| {
+            let call = json!({"choices":[{"delta":{"tool_calls":[{"index":0,"id":id,"type":"function",
+                "function":{"name":"read_file","arguments":json!({"path":path}).to_string()}}]}}]});
+            (200, format!("data: {call}\n\ndata: [DONE]\n\n"))
+        };
+        let full = || (400, "this model's maximum context length is 8192 tokens".to_string());
+        let script = vec![step("s1"), step("s2"), full(), full(), step("s3"), full(), answer("done")];
+        let (bodies, result) = scripted_turn_with_tools("auto-compact", false, script, Some((&Allow, None))).await;
+        std::fs::remove_file(&path).unwrap();
+        assert_eq!(result.unwrap().text, "done");
+        assert_eq!(bodies.len(), 7);
+
+        let results = |body: &Value| -> Vec<(String, bool)> {
+            body["messages"].as_array().unwrap().iter().filter(|m| m["role"] == "tool").map(|m| {
+                let text = m["content"].as_str().unwrap();
+                assert!(text.contains("line of the file"), "{text}");
+                (m["tool_call_id"].as_str().unwrap().to_string(), text.contains("truncated automatically"))
+            }).collect()
+        };
+        for (index, body) in bodies.iter().enumerate() {
+            let messages = body["messages"].as_array().unwrap();
+            assert_eq!(messages[1], json!({"role":"user","content":"What is in this picture?"}), "request {index}");
+            assert_eq!(messages.iter().filter(|m| m["role"] == "user").count(), 1, "request {index}");
+            let instructions = messages[0]["content"].as_str().unwrap();
+            assert_eq!(instructions.matches(TRIMMED_NOTE).count(), usize::from(index >= 3), "request {index}");
+        }
+        let expected = |list: &[(&str, bool)]| list.iter().map(|(id, cut)| (id.to_string(), *cut)).collect::<Vec<_>>();
+        assert_eq!(results(&bodies[2]), expected(&[("s1", false), ("s2", false)]));
+        assert_eq!(results(&bodies[3]), expected(&[("s1", true), ("s2", false)]));
+        assert_eq!(results(&bodies[4]), expected(&[("s2", false)]));
+        assert_eq!(results(&bodies[5]), expected(&[("s2", false), ("s3", false)]));
+        assert_eq!(results(&bodies[6]), expected(&[("s2", true), ("s3", false)]));
     }
 }
 

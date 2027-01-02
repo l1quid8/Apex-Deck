@@ -236,7 +236,10 @@ test('Deck patterns fit ten rows and columns, while custom photos stay intact in
         await frame();
         assert.equal(await run('document.querySelector("#meter").getAnimations({subtree:true}).length'), 0);
         assert.equal(await run('document.querySelectorAll(".refill").length'), 0);
-        assert.deepEqual(await run('checkCalls()'), {grids:0, otherHost:false});
+        // Nothing moves, so a working picture is the still drawing, not 100 cells.
+        assert.equal(await run('document.querySelectorAll("#meter i").length'), 0);
+        assert.equal(await run('document.querySelectorAll("#meter .identicon-still").length'), 1);
+        assert.deepEqual(await run('checkCalls()'),{grids:0, otherHost:false});
         app.exit(0);
       }).catch(error => { console.error(error); app.exit(1); });
     `);

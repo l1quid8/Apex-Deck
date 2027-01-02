@@ -224,6 +224,7 @@ pub(crate) mod participant_holds;
 
 mod command_wake_runtime;
 mod merged_task_folders_runtime;
+mod pending_approvals;
 mod pr_watch_runtime;
 mod thread_pulls_runtime;
 
@@ -282,6 +283,7 @@ pub struct Host {
     pub(crate) thread_titles: crate::thread_titles::ThreadTitles,
     pub(crate) ship_relay: crate::ship_relay::ShipRelay,
     pub(crate) alfred_projects: crate::alfred::projects::State,
+    pub(crate) alfred_turns: crate::one_alfred::TurnOwner,
     pub(crate) search: crate::search::Search,
     pub(crate) deck_viewer: crate::deck_viewer::DeckViewer,
     snapshots: Arc<checkpoints::Snapshots>,
@@ -289,6 +291,10 @@ pub struct Host {
     pub(crate) tool_inventory: crate::tool_inventory::ToolInventoryStore,
     ptys: PtyManager,
     pub(crate) rooms: Mutex<HashMap<String, RoomHandle>>,
+    /// Each thread's event counter, kept in memory across a close. Opened
+    /// again, it must not count from zero: a client would take its new events
+    /// for ones it already has.
+    room_recovery: Mutex<HashMap<String, Arc<Mutex<u64>>>>,
     /// Turn chains running now, counted until they have saved.
     chains: AtomicUsize,
     /// Set by a shell whose command line isn't a list of folders (the daemon).
@@ -353,6 +359,7 @@ pub struct Host {
     pub(crate) finance: Arc<crate::finance::Finance>,
     pub(crate) auto_resets: crate::auto_resets::AutoResets,
     pub(crate) providers: crate::provider_connections::ProviderConnections,
+    pub(crate) logins: crate::provider_logins::ProviderLogins,
     /// When the worker loop next looks for Sendblue texts.
     pub(crate) sendblue: crate::personal_sendblue::Schedule,
     /// One lock per assistant around its Sendblue polling state, so a poll, a
@@ -609,6 +616,7 @@ impl Host {
             thread_titles: crate::thread_titles::ThreadTitles::new(),
             ship_relay: Default::default(),
             alfred_projects: Default::default(),
+            alfred_turns: Default::default(),
             search: Default::default(),
             deck_viewer: Default::default(),
             #[cfg(all(
@@ -647,6 +655,7 @@ impl Host {
             tool_inventory,
             ptys: PtyManager::default(),
             rooms: Mutex::default(),
+            room_recovery: Mutex::default(),
             chains: AtomicUsize::new(0),
             startup: Mutex::new(None),
             assistant_tasks,
@@ -683,6 +692,7 @@ impl Host {
             finance,
             auto_resets,
             providers,
+            logins: Default::default(),
             sendblue: Default::default(),
             sendblue_locks: Mutex::default(),
             sendblue_stream: Default::default(),
@@ -3025,11 +3035,12 @@ impl Host {
             }
         }
         self.tool_inventory.clear_room(&id);
+        let recovery = Arc::clone(self.room_recovery.lock().unwrap().entry(id.clone()).or_default());
         self.rooms.lock().unwrap().insert(
             id.clone(),
             RoomHandle {
                 checkout_action: Arc::default(),
-                recovery: Arc::default(),
+                recovery,
                 live: Arc::default(),
                 observation_revision: Arc::default(),
                 room: runtime.room(),
@@ -9880,12 +9891,14 @@ impl Host {
 
     /// End every terminal. Called on the way out.
     pub fn shutdown(&self) {
+        self.alfred_turns.shutdown();
         for handle in self.rooms.lock().unwrap().values() {
             handle.context.retire_sessions(None);
         }
         if let Some(clock) = self.monitor_clock.lock().unwrap().take() {
             clock.abort();
         }
+        self.logins.cancel_all();
         self.ptys.kill_all();
     }
 
@@ -9917,7 +9930,7 @@ impl Host {
                 tokio::time::sleep(std::time::Duration::from_millis(20)).await;
             }
         };
-        tokio::join!(chains, self.phone.close(limit));
+        tokio::join!(chains, self.phone.close(limit), self.logins.end_all());
         eprintln!(
             "DIAGNOSTIC winding down: closing the assistant browser chains={}",
             self.chains.load(Ordering::SeqCst)

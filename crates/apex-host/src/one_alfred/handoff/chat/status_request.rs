@@ -1,4 +1,4 @@
-//! A separate, native, read-only action. Ordinary Send text, a thread
+//! Distinct, signed native actions. Ordinary Send text, a thread
 //! reference, archived quotes and model output never become work.
 use super::*;
 
@@ -6,14 +6,62 @@ const KIND: &str = "alfred.chat.thread-status.v1";
 const BUTTON: &str = "Check status";
 const QUESTION: &str = "Is this thread working?";
 
+const START: &str = "alfred.chat.start-thread.v1";
+
+/// Signed by the source. The target derives the commitment from its own
+/// folder and saved worker profiles. No remote paths or profiles are accepted.
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ThreadTarget {
+    pub(in crate::one_alfred) scope: Scope,
+    pub(in crate::one_alfred) workspace: String,
+    pub(in crate::one_alfred) workers: Vec<String>,
+    pub(in crate::one_alfred) selection: Key,
+}
+
 impl Message {
+    pub(super) fn is_work(&self) -> bool {
+        match &self.start {
+            None => self.is_status(),
+            Some(target) => {
+                self.kind == START
+                    && self.button == "Start thread"
+                    && self.thread.is_none()
+                    && target.scope.home == self.route.home
+                    && target.scope.alfred == self.route.alfred
+                    && (1..=160).contains(&target.workspace.len())
+                    && (1..=10).contains(&target.workers.len())
+                    && target.workers.iter().collect::<BTreeSet<_>>().len() == target.workers.len()
+                    && target.workers.iter().all(|id| {
+                        (1..=160).contains(&id.len()) && !id.chars().any(char::is_control)
+                    })
+            }
+        }
+    }
+
     pub(super) fn is_status(&self) -> bool {
         self.kind == KIND && self.button == BUTTON && self.text == QUESTION && self.thread.is_some()
     }
 }
 
-#[cfg(any(test, feature = "test-support"))]
 impl Handoff {
+    /// Prepare the exact unsigned document for native review. This does
+    /// not sign, enqueue or authorize work. The installed signer stays off.
+    pub fn start_thread_document(
+        &self,
+        source: &Host,
+        head: Head,
+        target: ThreadTarget,
+        text: &str,
+    ) -> Result<Value, String> {
+        let mut note = self.unsigned_message(source, head, text)?;
+        note["kind"] = START.into();
+        note["button"] = "Start thread".into();
+        note["start"] = serde_json::to_value(target).map_err(|e| e.to_string())?;
+        Ok(note)
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
     pub fn fixture_status(&self, source: &Host, head: Head, thread: &str) -> Result<Value, String> {
         let mut note = self.fixture_message(source, head, QUESTION)?;
         note["kind"] = KIND.into();
@@ -47,20 +95,25 @@ pub(in crate::one_alfred) struct Verified {
     pub issued: u64,
     pub thread: String,
     pub home_id: String,
+    pub start: Option<(ThreadTarget, String)>,
 }
 
 impl Intent {
     pub(in crate::one_alfred) fn verify(&self) -> Result<Verified, String> {
         let note = Message::open(&self.sender, &self.note)?;
-        if !note.is_status() {
-            return Err("Expected a signed thread status request".into());
+        if !note.is_work() {
+            return Err("Expected a signed Alfred work request".into());
         }
         Ok(Verified {
             digest: digest(&self.note),
             origin: note.scope(),
             head: note.head,
             issued: note.issued,
-            thread: note.thread.ok_or("Missing Alfred thread")?,
+            thread: match note.thread {
+                Some(id) => id,
+                None => format!("alfred-{:x}", Sha256::digest(self.note.payload.as_bytes())),
+            },
+            start: note.start.map(|target| (target, note.text)),
             home_id: note.route.home_id,
         })
     }
@@ -73,6 +126,7 @@ impl Verified {
         &self,
         host: &Host,
         ticket: Option<Key>,
+        settling: bool,
     ) -> Result<(), String> {
         let doc = host.store().personal()?.ok_or("Missing Alfred")?;
         let a = doc
@@ -85,7 +139,7 @@ impl Verified {
         let row = rows
             .iter()
             .find(|row| {
-                row.in_context
+                (row.in_context || (settling && self.start.is_some() && ticket.is_some()))
                     && row.ticket == ticket
                     && matches!(row.reply, Reply::Waiting)
                     && row.sender == self.origin.machine
@@ -100,6 +154,7 @@ impl Verified {
 
 pub(in crate::one_alfred) enum Resolution {
     Answer(&'static str),
+    Thread(String),
     Unknown,
 }
 
@@ -135,7 +190,7 @@ pub(in crate::one_alfred) fn reconcile(
             continue;
         }
         let note = Message::open(&row.sender, &row.note)?;
-        if !note.is_status() {
+        if !note.is_work() {
             continue;
         }
         if note.route.home_id != a.id {
@@ -156,6 +211,11 @@ pub(in crate::one_alfred) fn reconcile(
                 at: now(),
                 text: message.into(),
                 // A point-in-time read must never become model context.
+                memory: None,
+            },
+            Some(Resolution::Thread(text)) => Reply::Answer {
+                at: now(),
+                text,
                 memory: None,
             },
             Some(Resolution::Unknown) => Reply::Unknown { at: now() },

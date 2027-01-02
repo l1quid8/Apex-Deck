@@ -60,7 +60,7 @@ fn canonical_dir(path: &str) -> Result<PathBuf, String> {
     Ok(canon)
 }
 
-fn random_id(prefix: &str) -> String {
+pub(crate) fn random_id(prefix: &str) -> String {
     let mut bytes = [0u8; 16];
     let _ = SystemRandom::new().fill(&mut bytes);
     let mut out = String::with_capacity(prefix.len() + 33);

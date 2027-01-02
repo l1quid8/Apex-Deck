@@ -130,10 +130,21 @@ test('a still picture is a few paths that look like its 100 cells at every size 
                 }
               }
               assert.ok(total > 0);
+              // The drawing stays in its box: a few pixels around it match too.
+              let outside = 0;
+              const [left, top] = [box.x, box.y].map(n => Math.floor(n * scale));
+              const [right, bottom] = [box.x + box.width, box.y + box.height].map(n => Math.ceil(n * scale));
+              for (let y = top - 4 * scale; y < bottom + 4 * scale; y++) {
+                for (let x = left - 4 * scale; x < right + 4 * scale; x++) {
+                  if (x >= left && x < right && y >= top && y < bottom) continue;
+                  const at = (y * after.width + x) * 4;
+                  if ([0, 1, 2].some(c => Math.abs(after.pixels[at + c] - before.pixels[at + c]) > 48)) outside++;
+                }
+              }
               const result = {place: i, scale, theme, battery: !!levels, whole, off: +(off / total).toFixed(4),
                 mean: +(sum / total).toFixed(2), ink: +(Math.max(...ink.map(Math.abs)) / total).toFixed(2)};
               if (process.env.AVATAR_DIFF) console.log(JSON.stringify(result));
-              if (whole ? result.off > 0 || result.mean > 3 : !(result.ink <= 10)) failures.push(result);
+              if (outside || (whole ? result.off > 0 || result.mean > 3 : !(result.ink <= 10))) failures.push({...result, outside});
             }
           }
         }
