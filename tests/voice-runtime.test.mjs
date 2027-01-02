@@ -309,3 +309,207 @@ test("the Windows helper launch passes the CPU engine and a hidden console", asy
     await fs.rm(root, { recursive: true, force: true });
   }
 });
+
+// Helpers that only exit or report ready when the test says so.
+async function controlledRuntime(run) {
+  const root = await temporary();
+  await fs.mkdir(path.join(root, "1"), { recursive: true });
+  await fs.writeFile(path.join(root, "1", "complete.json"), "{}");
+  await fs.writeFile(path.join(root, "runtime-manifest.json"), JSON.stringify({ version: "1" }));
+  const children = [];
+  const m = new VoiceRuntimeManager({
+    root,
+    source: root,
+    platform: "darwin",
+    arch: "arm64",
+    spawn: () => {
+      const child = fakeChild(children.length + 1);
+      child.kill = () => void child.kills++;
+      child.stdin = { end: () => {} };
+      child.stdout = new EventEmitter();
+      child.stderr = new EventEmitter();
+      child.ready = (port) =>
+        child.stdout.emit("data", JSON.stringify({ type: "ready", protocolVersion: 1, port }) + "\n");
+      child.exit = () => {
+        child.exitCode = 0;
+        child.emit("exit", 0, null);
+      };
+      children.push(child);
+      return child;
+    },
+  });
+  const spawned = async (count) => {
+    const deadline = Date.now() + 5000;
+    while (children.length < count) {
+      assert.ok(Date.now() < deadline, `helper ${count} never launched`);
+      await new Promise((resolve) => setImmediate(resolve));
+    }
+    return children[count - 1];
+  };
+  try {
+    await run({ m, children, spawned });
+  } finally {
+    const done = m.shutdown();
+    for (const child of children) child.exit();
+    await done;
+    await fs.rm(root, { recursive: true, force: true });
+  }
+}
+/** Lets file reads and promise chains that should not launch anything finish. */
+const settle = () => new Promise((resolve) => setTimeout(resolve, 50));
+
+test("an old helper's late ready and exit leave the new helper alone", (t) =>
+  controlledRuntime(async ({ m, spawned }) => {
+    const first = assert.rejects(m.start(1), /canceled/);
+    const old = await spawned(1);
+    // The old helper refuses to close, so shutdown stops waiting for it.
+    t.mock.timers.enable({ apis: ["setTimeout"] });
+    const gaveUp = m.shutdown();
+    t.mock.timers.tick(5000);
+    await gaveUp;
+    t.mock.timers.reset();
+    await first;
+    const second = m.start(2);
+    const fresh = await spawned(2);
+    old.ready(1001);
+    assert.equal(m.connection, null);
+    fresh.ready(2002);
+    const connection = await second;
+    assert.equal(connection.port, 2002);
+    old.exit();
+    assert.equal(m.child, fresh);
+    assert.equal(m.connection, connection);
+    assert.equal(m.owner, 2);
+    const done = m.shutdown();
+    assert.equal(fresh.kills, 1);
+    fresh.exit();
+    await done;
+  }));
+
+test("a call during shutdown waits for the old helper and keeps its window", () =>
+  controlledRuntime(async ({ m, children, spawned }) => {
+    const first = m.start(1);
+    const old = await spawned(1);
+    old.ready(1001);
+    await first;
+    const done = m.shutdown();
+    const second = m.start(2);
+    await settle();
+    assert.equal(children.length, 1);
+    await assert.rejects(m.start(3), /another window/);
+    old.exit();
+    await done;
+    const fresh = await spawned(2);
+    fresh.ready(2002);
+    assert.equal((await second).port, 2002);
+    assert.equal(m.child, fresh);
+    assert.equal(m.owner, 2);
+  }));
+
+for (const [stage, reach] of [
+  ["before the status check", async () => {}],
+  [
+    "between the status check and the launch",
+    async (m) => {
+      const manifest = m.manifest.bind(m);
+      let reads = 0;
+      await new Promise((reached) => {
+        m.manifest = async () => {
+          const value = await manifest();
+          if (++reads === 2) reached();
+          return value;
+        };
+      });
+      m.manifest = manifest;
+    },
+  ],
+  ["while waiting for ready", async (m, spawned) => void (await spawned(1))],
+])
+  for (const method of ["start", "warm"])
+    test(`shutdown ${stage} cancels ${method}, and a fresh start works`, () =>
+      controlledRuntime(async ({ m, children, spawned }) => {
+        const reached = reach(m, spawned);
+        const attempt = method === "start" ? m.start(1) : m.warm();
+        const outcome = attempt.then(
+          (value) => assert.equal(value, false),
+          (error) => assert.match(error.message, /canceled/),
+        );
+        await reached;
+        const launched = children.length;
+        const done = m.shutdown();
+        // Canceled right away, before any old helper has closed.
+        await outcome;
+        await settle();
+        assert.equal(children.length, launched);
+        assert.equal(m.owner, null);
+        for (const child of children) child.exit();
+        await done;
+        const next = m.start(2);
+        const fresh = await spawned(launched + 1);
+        fresh.ready(2002);
+        assert.equal((await next).port, 2002);
+        assert.equal(m.owner, 2);
+      }));
+
+test("overlapping shutdowns both wait, and the later one cancels a pending start", () =>
+  controlledRuntime(async ({ m, children, spawned }) => {
+    const first = m.start(1);
+    const old = await spawned(1);
+    old.ready(1001);
+    await first;
+    let finished = 0;
+    const one = m.shutdown().then(() => finished++);
+    const pending = assert.rejects(m.start(2), /canceled/);
+    const two = m.shutdown().then(() => finished++);
+    await pending;
+    const next = m.start(3);
+    await settle();
+    assert.equal(finished, 0);
+    assert.equal(children.length, 1);
+    old.exit();
+    await Promise.all([one, two]);
+    const fresh = await spawned(2);
+    fresh.ready(3003);
+    assert.equal((await next).port, 3003);
+    assert.equal(m.owner, 3);
+  }));
+
+test("preloading and a call share one launch, and failure releases the window", () =>
+  controlledRuntime(async ({ m, children, spawned }) => {
+    const warm = assert.rejects(m.warm(), /spawn failed/);
+    const child = await spawned(1);
+    const call = assert.rejects(m.start(1), /spawn failed/);
+    await assert.rejects(m.start(2), /another window/);
+    // A helper that errors never reports exit, so only start() can release the hold.
+    child.emit("error", Error("spawn failed"));
+    await Promise.all([warm, call]);
+    assert.equal(children.length, 1);
+    assert.equal(m.owner, null);
+    const next = m.start(2);
+    (await spawned(2)).ready(2002);
+    assert.equal((await next).port, 2002);
+  }));
+
+test("two starts at once launch one helper", () =>
+  controlledRuntime(async ({ m, children, spawned }) => {
+    const one = m.start(1);
+    const two = m.start(1);
+    await assert.rejects(m.start(2), /another window/);
+    (await spawned(1)).ready(1001);
+    assert.equal(await one, await two);
+    assert.equal(children.length, 1);
+    assert.equal(m.owner, 1);
+  }));
+
+test("nothing starts after quitting, even after a later sleep", () =>
+  controlledRuntime(async ({ m, children }) => {
+    const pending = assert.rejects(m.start(1), /canceled/);
+    await m.shutdown({ permanent: true });
+    await pending;
+    await m.shutdown();
+    await assert.rejects(m.start(1), /canceled/);
+    assert.equal(await m.warm(), false);
+    await settle();
+    assert.equal(children.length, 0);
+    assert.equal(m.owner, null);
+  }));
