@@ -77,7 +77,7 @@ test('desktop Add host connects in one action after trust, cancels stale work an
         await run(()=>{window.fixture.scenario='known'});await click('Connect');await wait(()=>window.fixture.saved.length===2);
         assert.ok(await run(()=>window.fixture.calls.some(c=>c[0]==='finish'&&c[1]==='t2')));
         await run(()=>window.fixture.mount(true));await wait(()=>document.querySelector('[data-field="ssh"]'));
-        assert.match(await text(),/Edit connection/);assert.equal(await run(()=>document.querySelector('input[type="number"]').value),'2222');
+        assert.match(await text(),/Edit connection/);assert.equal(await run(()=>document.querySelector('[data-field="port"]').value),'2222');
         await click('Test connection');await wait(()=>document.body.innerText.includes('apex-daemon 0.9.20'));
         assert.equal(await run(()=>window.fixture.calls.find(c=>c[0]==='editCheck')[1].sshOs),'Windows');
         await click('Save');await wait(()=>window.fixture.saved.length===3);

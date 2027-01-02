@@ -40,7 +40,8 @@ export function ConnectionDialog({ mode: start, hosts: known, api, uses = "", on
   const [command, setCommand] = useState(editing?.command ?? fill.command ?? DEFAULT_COMMAND);
   const [port, setPort] = useState(editing?.port?.toString() ?? "");
   const portNumber = port === "" ? undefined : Number(port);
-  const invalidPort = portNumber !== undefined && (!Number.isInteger(portNumber) || portNumber < 1 || portNumber > 65535);
+  const invalidPort = portNumber !== undefined && (!/^\d+$/.test(port) || portNumber < 1 || portNumber > 65535);
+  const portFlag = portNumber === undefined || invalidPort ? "" : `-p ${portNumber} `;
   const [test, setTest] = useState<Test | null>(null);
   const [saving, setSaving] = useState(false);
   const [problem, setProblem] = useState("");
@@ -89,7 +90,7 @@ export function ConnectionDialog({ mode: start, hosts: known, api, uses = "", on
   };
 
   const save = async () => {
-    if (saving || taken) return;
+    if (saving || taken || invalidPort) return;
     setSaving(true);
     setProblem("");
     try {
@@ -137,18 +138,19 @@ export function ConnectionDialog({ mode: start, hosts: known, api, uses = "", on
   );
   return createPortal(
     <div className="confirm-backdrop" onMouseDown={(event) => { if (event.target === event.currentTarget) onClose(); }}>
-      <form className="confirm connection-dialog" role="dialog" aria-modal="true" aria-labelledby="connection-title" onSubmit={(event) => { event.preventDefault(); void save(); }}>
+      <form className="confirm connection-dialog edit-connection" role="dialog" aria-modal="true" aria-labelledby="connection-title" onSubmit={(event) => { event.preventDefault(); void save(); }}>
         <strong id="connection-title">{title}</strong>
         <p className="muted">{add
-          ? <>The machine needs apex-daemon running (see docs/daemon-ubuntu.md) and an SSH key {LOCAL_HOST_REFERENCE} already uses for it. Run <code>ssh {ssh.trim() || "vps"}</code> once in Terminal first so its host key is known; Deck never asks for a password.</>
+          ? <>The machine needs apex-daemon running (see docs/daemon-ubuntu.md) and an SSH key {LOCAL_HOST_REFERENCE} already uses for it. Run <code>ssh {portFlag}{ssh.trim() || "vps"}</code> once in Terminal first so its host key is known; Deck never asks for a password.</>
           : <>Deck reaches {label} over SSH with a key {LOCAL_HOST_REFERENCE} already uses. It never asks for a password.</>}</p>
         <label>Name<input ref={first} data-field="name" readOnly={saving} value={name} onChange={(event) => edit(setName)(event.target.value)} placeholder="vps" maxLength={40} autoComplete="off" /></label>
         {taken && <small className="conn-taken" role="alert">Another server is already called {name.trim()}.</small>}
         <label>SSH destination<input className="mono" data-field="ssh" readOnly={saving} value={ssh} onChange={(event) => edit(setSsh)(event.target.value)} placeholder="me@vps.example.com or a ~/.ssh/config Host" spellCheck={false} autoCapitalize="off" autoComplete="off" /></label>
-        <label>Port (optional)<input type="number" min="1" max="65535" readOnly={saving} value={port} onChange={(event) => edit(setPort)(event.target.value)} placeholder="SSH configuration or 22" /></label>
+        <label>Port (optional)<input data-field="port" inputMode="numeric" readOnly={saving} value={port} onChange={(event) => edit(setPort)(event.target.value)} placeholder="SSH configuration or 22" autoComplete="off" aria-invalid={invalidPort || undefined} aria-describedby={invalidPort ? "connection-port-error" : undefined} /></label>
+        {invalidPort && <small id="connection-port-error" className="conn-taken" role="alert">Enter a whole number from 1 to 65535, or leave it blank to use SSH configuration.</small>}
         <label>Daemon command<input className="mono" data-field="command" readOnly={saving} value={command} onChange={(event) => edit(setCommand)(event.target.value)} spellCheck={false} autoCapitalize="off" autoComplete="off" /></label>
-        <small className="conn-cmd mono">ssh {ssh.trim() || "…"} {cmd} --stdio --attach</small>
-        {moved && !test && <p className="conn-retarget"><svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true"><rect x="5" y="11" width="14" height="9" rx="2" /><path d="M8 11V8a4 4 0 0 1 8 0v3" /></svg>
+        <small className="conn-cmd mono">ssh {portFlag}{ssh.trim() || "…"} {cmd} --stdio --attach</small>
+        {moved && !test && !invalidPort && <p className="conn-retarget"><svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true"><rect x="5" y="11" width="14" height="9" rx="2" /><path d="M8 11V8a4 4 0 0 1 8 0v3" /></svg>
           <span>{uses ? `${label} has ${uses}. ` : ""}Save checks that this still reaches the same machine. A different machine can be added as a new server instead, so no thread moves.</span></p>}
         {test && <div className={`conn-test ${test.state}`} role="status">{testing ? <><span className="conn-spin" aria-hidden="true" />{saving ? `Checking that ${ssh.trim()} is still ${label}…` : `Connecting to ${ssh.trim()}…`}</> : test.text}</div>}
         {problem && <div className="conn-test bad" role="alert">{problem}</div>}
