@@ -11,6 +11,7 @@ import {
   hostChannelConfig,
   INSTALL_BWRAP,
   install,
+  oldSystemService,
   pairCommand,
   probeBin,
   probeScript,
@@ -395,21 +396,38 @@ export function runSetup(request: SshRequest, deps: SetupDeps, emit: (event: Set
       step("start", `${labelName} is running, set to start on boot`);
     } else {
       const bin = (await ssh.exec(probeBin(channel))).stdout.trim();
-      if (probe.systemd && root.ok) {
+      if (!bin) throw new StepFailure("start", `Couldn't start ${labelName}`, `${labelName} wasn't found on this server after setup, so there was nothing to start. Try again.`);
+      if (probe.systemd && root.ok && bin === cfg.systemBin) {
         const started = await asRoot(startSystem(request.user, channel));
         if (!report(started.stdout).service) throw new StepFailure("start", `Couldn't start ${labelName}`, tail(started));
-      } else if (probe.systemd) {
-        const started = await ssh.exec(startUser(bin, channel));
-        const found = report(started.stdout);
-        if (!found.service) throw new StepFailure("start", `Couldn't start ${labelName}`, tail(started));
-        if (found.linger !== "yes") {
-          await ssh.exec(stopUserService(channel));
-          const plain = report((await ssh.exec(startPlain(bin, channel))).stdout);
-          if (!plain.boot) notes += ` ${labelName} won't start by itself after a reboot until an admin runs: loginctl enable-linger ${request.user}.`;
-        }
       } else {
-        const found = report((await ssh.exec(startPlain(bin, channel))).stdout);
-        if (!found.boot) notes += ` This server has no way to start ${labelName} on boot.`;
+        let started = false;
+        let lingerOff = false;
+        if (probe.systemd) {
+          const script = oldSystemService(request.user, bin, channel);
+          const checked = root.ok ? await asRoot(script) : await ssh.exec(script);
+          if (checked.code !== 0) throw new StepFailure("start", `Couldn't start ${labelName}`, tail(checked) || "The service already on this server couldn't be checked.");
+          const old = report(checked.stdout);
+          const unit = `${cfg.daemon}@${request.user}.service`;
+          if (old.blocked === "other") throw new StepFailure("start", `Couldn't start ${labelName}`, `This server has a ${unit} service, changed by an administrator, that doesn't start the copy of ${labelName} found here (${bin}). Setup left it unchanged. Ask the administrator to point it at that copy or remove it, then try again.`);
+          if (old.blocked) throw new StepFailure("start", `Couldn't start ${labelName}`, `This server has a ${unit} service, changed by an administrator, that setup couldn't start. Setup left it unchanged. Ask the administrator to run: sudo systemctl start ${unit}, then try again.`);
+          if (old.left) notes += ` ${unit} is still set to start on boot too. An admin can turn it off with: sudo systemctl disable ${unit}.`;
+          if (old.service) {
+            started = true;
+            if (old.boot === "no") notes += ` ${unit} isn't set to start on boot.`;
+          } else {
+            const found = report((await ssh.exec(startUser(bin, channel))).stdout);
+            started = Boolean(found.service) && found.linger === "yes";
+            lingerOff = Boolean(found.service) && !started;
+            if (!started) await ssh.exec(stopUserService(channel));
+          }
+        }
+        if (!started) {
+          const plain = report((await ssh.exec(startPlain(bin, channel))).stdout);
+          if (!plain.boot) notes += lingerOff
+            ? ` ${labelName} won't start by itself after a reboot until an admin runs: loginctl enable-linger ${request.user}.`
+            : ` This server has no way to start ${labelName} on boot.`;
+        }
       }
       step("start", `Started ${labelName}, set to start on boot`);
     }
