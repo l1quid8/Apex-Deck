@@ -67,8 +67,6 @@ app.whenReady().then(async()=>{try{
     await pick('Import file','SKILL.md','---\nname: calm\ndescription: Calm things\n---\n# Calm\n\nBreathe.');
     await has('Imported. Read it before you save');
     await click('Discard');await has('Discard this draft?');await click('Discard');await has('Library');
-    await js('document.querySelector("input[role=switch]").click()');
-    await wait('window.fixture.calls.some(c=>c[0]==="settings_skills_set")&&!document.querySelector("input[role=switch]").checked');
   }
   app.exit(0);
 }catch(error){console.error(error);app.exit(1);}});

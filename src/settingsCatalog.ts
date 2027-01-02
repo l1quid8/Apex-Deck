@@ -66,9 +66,9 @@ const SCOPE_LABEL: Record<SettingsScope, string> = {
 
 // Full control coverage — every existing feature mapped to location + keywords
 export const CATALOG_ENTRIES: CatalogEntry[] = [
-  { id: 'apex-code-mode', section: 'agents', label: 'Apex Code Mode', keywords: ['batch','tools','context','auto','off','claude','codex'], scope: 'host', scopeLabel: LOCAL_HOST_NAME, anchorId: 'apex-code-mode' },
-  { id: 'agent-copies', section: 'agents', label: 'Copies of one agent', keywords: ['copy','copies','subagent','parallel','instances','delegate'], scope: 'host', scopeLabel: LOCAL_HOST_NAME, anchorId: 'agent-copies' },
-  { id: 'auto-compact', section: 'agents', label: 'Compact long chats', keywords: ['auto-compact','compact','context','full','summarize','memory'], scope: 'host', scopeLabel: LOCAL_HOST_NAME, anchorId: 'auto-compact' },
+  { id: 'apex-code-mode', section: 'agents', label: 'Apex Code Mode', keywords: ['batch','tools','context','auto','off','claude','codex'], scope: 'all', scopeLabel: 'All machines', anchorId: 'apex-code-mode' },
+  { id: 'agent-copies', section: 'agents', label: 'Copies of one agent', keywords: ['copy','copies','subagent','parallel','instances','delegate'], scope: 'all', scopeLabel: 'All machines', anchorId: 'agent-copies' },
+  { id: 'auto-compact', section: 'agents', label: 'Compact long chats', keywords: ['auto-compact','compact','context','full','summarize','memory'], scope: 'all', scopeLabel: 'All machines', anchorId: 'auto-compact' },
   // Appearance - full coverage from mockup README
   { id: 'mode', section: 'appearance', label: 'Appearance mode - Light, Dark, System', keywords: ['dark','light','theme','mode','system','appearance'], scope: 'all', scopeLabel: SCOPE_LABEL.all, anchorId: 'mode' },
   { id: 'skin', section: 'appearance', label: 'Current preset', keywords: ['skin','preset','theme','classic','gallery'], scope: 'all', scopeLabel: SCOPE_LABEL.all, anchorId: 'skin' },
@@ -105,10 +105,11 @@ export const CATALOG_ENTRIES: CatalogEntry[] = [
   { id: 'user-name', section: 'general', label: 'Name', keywords: ['name','profile','you','me'], scope: 'all', scopeLabel: SCOPE_LABEL.all, anchorId: 'user-name' },
   { id: 'user-nickname', section: 'general', label: 'Nickname', keywords: ['nickname','name','profile','call','address','agents','you'], scope: 'all', scopeLabel: SCOPE_LABEL.all, anchorId: 'user-nickname' },
   { id: 'artifacts', section: 'general', label: 'Open new files beside the chat', keywords: ['artifacts','files','pane','open','notify','new'], scope: 'all', scopeLabel: SCOPE_LABEL.all, anchorId: 'artifacts' },
-  { id: 'reply-suggestions', section: 'general', label: 'Suggested next steps', keywords: ['suggestions','reply','decision','card','next','steps','off','merge'], scope: 'host', scopeLabel: SCOPE_LABEL.host, anchorId: 'reply-suggestions' },
-  { id: 'telemetry-layer', section: 'general', label: 'Emoji', keywords: ['emoji','telemetry','simplification','concise','persona','minimal','full','off','status'], scope: 'host', scopeLabel: SCOPE_LABEL.host, anchorId: 'telemetry-layer' },
+  { id: 'reply-suggestions', section: 'general', label: 'Suggested next steps', keywords: ['suggestions','reply','decision','card','next','steps','off','merge'], scope: 'all', scopeLabel: 'All machines', anchorId: 'reply-suggestions' },
+  { id: 'telemetry-layer', section: 'general', label: 'Emoji', keywords: ['emoji','telemetry','simplification','concise','persona','minimal','full','off','status'], scope: 'all', scopeLabel: 'All machines', anchorId: 'telemetry-layer' },
   { id: 'worktree-creation', section: 'code', page: 'worktrees', label: 'Worktrees', keywords: ['worktree','root','fetch','cleanup','delete','keep','environments','git'], scope: 'host', scopeLabel: SCOPE_LABEL.host, anchorId: 'worktree-creation' },
-  { id: 'agents-open-pull-requests', section: 'agents', label: 'Open pull requests with Full access', keywords: ['git','pr','pull','request','merge','branch','push','agents','full-access'], scope: 'host', scopeLabel: SCOPE_LABEL.host, anchorId: 'agents-open-pull-requests' },
+  { id: 'agents-load-skills', section: 'agents', label: 'Load skills on their own', keywords: ['skills','guides','load','automatic','agents'], scope: 'all', scopeLabel: 'All machines', anchorId: 'agents-load-skills' },
+  { id: 'agents-open-pull-requests', section: 'agents', label: 'Open pull requests with Full access', keywords: ['git','pr','pull','request','merge','branch','push','agents','full-access'], scope: 'all', scopeLabel: 'All machines', anchorId: 'agents-open-pull-requests' },
   { id: 'run-buttons', section: 'general', label: 'Run buttons on code', keywords: ['run','code','blocks','shell'], scope: 'all', scopeLabel: SCOPE_LABEL.all, anchorId: 'run-buttons' },
   { id: 'reply-names', section: 'general', label: 'Name above replies', keywords: ['reply','name','model','agent','subtitle','heading','conversation'], scope: 'all', scopeLabel: SCOPE_LABEL.all, anchorId: 'reply-names' },
   { id: 'thread-pulls', section: 'general', label: 'Pull requests under thread titles', keywords: ['pr','pull','request','github','number','icon','sidebar','thread','title','hide'], scope: 'all', scopeLabel: SCOPE_LABEL.all, anchorId: 'thread-pulls' },

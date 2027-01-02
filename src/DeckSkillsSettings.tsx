@@ -1,4 +1,3 @@
-import { SettingsSwitch } from "./SettingsSwitch";
 import { useEffect, useId, useState, useSyncExternalStore, type ChangeEvent, type ReactNode } from "react";
 import type { Backend } from "./backend";
 import { deckSkillCategory, searchDeckSkills, type DeckSkillCategory } from "./deckSkills";
@@ -125,13 +124,6 @@ function Library({ studio, state, messages, available, machine, phone }: { studi
       <summary>{state.skipped.length === 1 ? "1 folder isn't a skill Deck can use" : `${state.skipped.length} folders aren't skills Deck can use`}</summary>
       <ul>{state.skipped.map((item) => <li key={item.folder}><code>{item.folder}</code> {item.why}</li>)}</ul>
     </details>}
-    {available && <div className="dsk-panel">
-      <div className="dsk-panel-head"><h3>Preferences</h3></div>
-      <label className="dsk-row">
-        <span className="dsk-row-copy"><strong>Let agents load skills themselves</strong></span>
-        <SettingsSwitch label="Let agents load skills themselves" on={state.agentsLoad ?? false} disabled={state.agentsLoad === null || busy} onChange={(on) => void studio.setAgentsLoad(on)} />
-      </label>
-    </div>}
   </>;
 }
 

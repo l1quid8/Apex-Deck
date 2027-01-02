@@ -1,4 +1,5 @@
 import {commandBackend} from '../src/commandBackend.ts';
+import { SharedSettings } from '../src/sharedSettings.ts';
 import {assistantVoiceKeeperOwner} from '../src/voice/assistantVoiceOwner.ts';
 import {statusWords} from '../src/connection.ts';
 import {shortcutList} from '../src/shortcuts.ts';
@@ -222,6 +223,7 @@ function appHarness(options = {}) {
     layoutKey: () => '',
     pickerRows: () => [], workInRows: () => [],
     skillStudio: () => ({ available: () => false, show() {} }),
+    SharedSettings,
   };
   const componentNames = new Set(['HostPane','HostAgents','HostMonitors','SettingsPage','ThreadName','ChatPane','ModOverlays','ModStatuses','SectionNavigation','AgentsSection','ApexAgentSources','ApexAgentAll','ApexAgentTasks','ApexAgentWidget','AssistantWorkspace','AssistantVoiceKeeper','AssistantEditor','LibraryView','DeckIcon','NewMenu','TerminalPane','PreviewPane','ProjectSidebar','ThreadTrash','ConnectionDialog','MenuList','Glyph','ProjectFolder','Dividers','ConfirmDialog','PathPrompt','SidebarHandle','RightPanel','ChatRail','ChatView','NewChatDialog']);
   const globalValues = {

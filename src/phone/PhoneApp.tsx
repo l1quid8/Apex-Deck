@@ -214,10 +214,8 @@ import type { AssistantTaskOwner, AssistantTaskSnapshot } from "../assistantTask
 import type { ProjectMonitor } from "../apexAgentModel";
 import { folderCopyText } from "../threadCopy";
 import { ReplyDecisionCard, useReplyOffer } from "../ReplyDecisionCard";
-import { ReplySuggestionsSetting } from "../ReplySuggestionsSetting";
-import { TelemetryLayerSetting } from "../TelemetryLayerSetting";
-import { AutoCompactSetting } from "../AutoCompactSetting";
-import { AgentsOpenPullRequestsSetting } from "../AgentsOpenPullRequestsSetting";
+import { SharedSetting } from "../SharedSetting";
+import { SharedSettings } from "../sharedSettings.ts";
 import { decisionPlace, visibleReply } from "../replyDecision";
 import { PhoneThreadGit } from "./PhoneThreadGit";
 import { WorktreeSheet, WorktreesPane, copyNeedsYou, useWorktrees, type WorktreesState } from "./WorktreesPane";
@@ -1198,6 +1196,14 @@ export function PhoneApp() {
       ...(mismatch ? { mismatch } : {}),
     };
   });
+  // One control for every machine; a machine that is away catches up when it is back.
+  const [sharedSettings] = useState(() => new SharedSettings(localStorage));
+  const sharedKey = links.map((link) => `${link.id} ${link.name} ${link.status === "online"}`).join("\n");
+  useEffect(() => {
+    sharedSettings.setMachines(hosts.map((host) => ({ id: host.machine.id, name: host.machine.name, online: links.find((link) => link.id === host.machine.id)?.status === "online", backend: host.backend })));
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [sharedSettings, hosts, sharedKey]);
+  useEffect(() => () => sharedSettings.close(), [sharedSettings]);
   const mac = links.find((link) => link.kind === "mac");
   const macHost = hosts.find((host) => host.machine.kind === "mac") ?? null;
   const rosters = useRef(new Map<PhoneHost, LiveAgents>());
@@ -5152,27 +5158,13 @@ export function PhoneApp() {
             <div className="ph-list">
               <button type="button" className="ph-srow ph-preference" onClick={() => setTab("appearance")}><span className="ph-grow"><strong>Appearance</strong><small>{appearance.current.name} · Themes, glass and colors</small></span><ChevronRight size={15} /></button>
               <button type="button" className="ph-srow ph-preference" onClick={() => { machinesReturn.current = "settings"; setTab("machines"); }}><span className="ph-grow"><strong>Machines</strong><small>Connections, paired devices and machine settings</small></span><ChevronRight size={15} /></button>
-              {links.map(link => {
-                const host = phoneHost(link.id);
-                return link.status === "online" && host?.supports("reply_suggestions_v1") &&
-                  <div className="ph-srow ph-preference ph-suggestion-setting" key={link.id}>
-                    <ReplySuggestionsSetting backend={host.backend} hostName={link.name} />
-                  </div>;
-              })}
-              {links.map(link => {
-                const host = phoneHost(link.id);
-                return link.status === "online" && host?.supports("telemetry_layer_v1") &&
-                  <div className="ph-srow ph-preference ph-suggestion-setting ph-telemetry-setting" key={`telemetry-${link.id}`}>
-                    <TelemetryLayerSetting backend={host.backend} hostName={link.name} />
-                  </div>;
-              })}
-              {links.map(link => {
-                const host = phoneHost(link.id);
-                return link.status === "online" && host?.supports("auto_compact_v1") &&
-                  <div className="ph-srow ph-preference ph-suggestion-setting ph-auto-compact-setting" key={`auto-compact-${link.id}`}>
-                    <AutoCompactSetting backend={host.backend} hostName={link.name} />
-                  </div>;
-              })}
+              <SharedSetting shared={sharedSettings} setting="suggestions" className="ph-srow ph-preference" />
+              <SharedSetting shared={sharedSettings} setting="emoji" className="ph-srow ph-preference" />
+              <SharedSetting shared={sharedSettings} setting="compact" className="ph-srow ph-preference" />
+              <SharedSetting shared={sharedSettings} setting="codeMode" className="ph-srow ph-preference" />
+              <SharedSetting shared={sharedSettings} setting="copies" className="ph-srow ph-preference" />
+              <SharedSetting shared={sharedSettings} setting="skills" className="ph-srow ph-preference" />
+              <SharedSetting shared={sharedSettings} setting="pullRequests" className="ph-srow ph-preference" />
               <div className="ph-srow ph-preference ph-lock-row">
                 <span className="ph-grow">
                   <strong>Pull requests under thread titles</strong>
@@ -5187,28 +5179,6 @@ export function PhoneApp() {
               <LockRow />
               <button type="button" className="ph-srow ph-preference" onClick={() => setTab("log")}><span className="ph-grow"><strong>Connection log</strong><small>Leaving and coming back, and thread load times</small></span><ChevronRight size={15} /></button>
             </div>
-            {(() => {
-              const gitLinks = links.filter((link) => {
-                const host = phoneHost(link.id);
-                return link.status === "online" && Boolean(host?.supports("git_settings_v1"));
-              });
-              if (gitLinks.length === 0) return null;
-              return (
-                <section aria-labelledby="ph-settings-git">
-                  <div className="ph-section" id="ph-settings-git">Git</div>
-                  <div className="ph-list">
-                    {gitLinks.map((link) => {
-                      const host = phoneHost(link.id)!;
-                      return (
-                        <div className="ph-srow ph-preference ph-suggestion-setting ph-git-setting" key={`git-${link.id}`}>
-                          <AgentsOpenPullRequestsSetting backend={host.backend} hostName={link.name} />
-                        </div>
-                      );
-                    })}
-                  </div>
-                </section>
-              );
-            })()}
             {(() => {
               const devLine = formatDevServerLine(import.meta.env.DEV, typeof window !== "undefined" ? window.location.href : undefined);
               return (

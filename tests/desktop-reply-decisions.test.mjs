@@ -13,7 +13,8 @@ const fixture = {
     return `import React from 'react';
 import {ChatPane} from './ChatPane';
 import {getBackend} from './backend';
-import {ReplySuggestionsSetting} from './ReplySuggestionsSetting';
+import {SharedSetting} from './SharedSetting';
+import {SharedSettings} from './sharedSettings';
 import {recordQuestion} from './questions';
 import {ShipOfferCard} from './ShipOfferCard';
 let mode = 'decision_card', kind = 'merge', generation = 1;
@@ -74,8 +75,10 @@ function Alfred(){
   React.useEffect(()=>{window.alfred=()=>setOn(true);},[]);
   return on ? <div id="alfred" style={{maxWidth:520,padding:12}}>{offers.map(o=><ShipOfferCard key={o.state} offer={o} lane={lane} refresh={()=>{}}/>)}</div> : null;
 }
+const shared=new SharedSettings({getItem:()=>null,setItem:()=>{}});
+shared.setMachines([{id:'local',name:'This Mac',online:true,backend}]);
 export function App(){return <main className="rail" style={{display:'block',width:'100%'}}>
-  <ReplySuggestionsSetting backend={backend}/>
+  <SharedSetting shared={shared} setting="suggestions"/>
   <Alfred/>
   <ChatPane pane={{id:'r',workspaceId:'w',kind:'chat',title:'Thread'}} backend={backend} agents={[]} focused onActivity={()=>{}} profiles={[]} onProfilesChange={()=>{}} disabledProviders={[]}/>
 </main>;}`;

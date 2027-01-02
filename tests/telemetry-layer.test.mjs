@@ -2,6 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
+import { SHARED } from '../src/sharedSettings.ts';
 import { fileURLToPath } from 'node:url';
 import { telemetryLayerMode } from '../src/telemetryLayer.ts';
 
@@ -31,10 +32,10 @@ test('every client can send the setting and the phone only shows it to a Host th
   const protocol = fs.readFileSync(path.join(root, 'src', 'generated', 'protocol.ts'), 'utf8');
   assert.match(protocol, /export type TelemetryLayerMode = "off" \| "minimal" \| "full";/);
   assert.match(protocol, /"telemetry_layer_v1"/);
-  const setting = fs.readFileSync(path.join(root, 'src', 'TelemetryLayerSetting.tsx'), 'utf8');
-  assert.ok(setting.includes('{ value: "off", text: "Off" }') && setting.includes('{ value: "minimal", text: "Minimal" }') && setting.includes('{ value: "full", text: "Full" }'));
+  assert.equal(SHARED.emoji.capability, 'telemetry_layer_v1');
+  assert.deepEqual(['off', 'minimal', 'full'].map(SHARED.emoji.words), ['Off', 'Minimal', 'Full']);
   const phone = fs.readFileSync(path.join(root, 'src', 'phone', 'PhoneApp.tsx'), 'utf8');
-  assert.match(phone, /supports\("telemetry_layer_v1"\)[\s\S]{0,200}<TelemetryLayerSetting/);
+  assert.match(phone, /<SharedSetting shared=\{sharedSettings\} setting="emoji"/);
   const desktop = fs.readFileSync(path.join(root, 'src', 'SettingsPage.tsx'), 'utf8');
-  assert.match(desktop, /id="telemetry-layer"[\s\S]{0,80}<TelemetryLayerSetting/);
+  assert.match(desktop, /<SharedSetting shared=\{shared\} setting="emoji" id="telemetry-layer"/);
 });
