@@ -169,11 +169,159 @@ pub(crate) fn fixture_host_pid(project: &Path, pid: i32) -> Option<i32> {
     { let _ = project; Some(pid) }
 }
 
+// The person's own Git configuration files, which tests stand in for: they
+// never read this computer's.
+#[cfg(any(test, feature = "test-support"))]
+thread_local!(static TEST_GIT_CONFIG: std::cell::RefCell<(Option<PathBuf>, Option<PathBuf>)> = Default::default());
+
+/// Stand in for the system and personal Git configuration on this thread.
+#[cfg(test)]
+pub(crate) struct TestGitConfig;
+
+#[cfg(test)]
+impl TestGitConfig {
+    pub(crate) fn new(system: Option<&Path>, personal: Option<&Path>) -> Self {
+        TEST_GIT_CONFIG.with(|c| *c.borrow_mut() = (system.map(Path::to_path_buf), personal.map(Path::to_path_buf)));
+        Self
+    }
+}
+
+#[cfg(test)]
+impl Drop for TestGitConfig {
+    fn drop(&mut self) { TEST_GIT_CONFIG.with(|c| *c.borrow_mut() = Default::default()); }
+}
+
+/// The two settings that decide how files are written on this computer. Git
+/// for Windows keeps `core.autocrlf` in its system configuration, which
+/// `harden_git` blocks along with everything else the person set.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+struct LineEndings {
+    autocrlf: Option<&'static str>,
+    eol: Option<&'static str>,
+}
+
+/// Read `git config --show-scope -z` output, keeping known values from the
+/// system and personal files only. A project's own stay in the project, where
+/// Git reads them over these.
+fn parse_line_endings(listing: &[u8]) -> LineEndings {
+    let mut found = LineEndings::default();
+    let mut fields = listing.split(|b| *b == 0);
+    while let (Some(scope), Some(entry)) = (fields.next(), fields.next()) {
+        if scope != b"system" && scope != b"global" { continue; }
+        let entry = String::from_utf8_lossy(entry).to_ascii_lowercase();
+        // A key with no `=` is listed without a value, and means true.
+        let (key, value) = entry.split_once('\n').unwrap_or((entry.as_str(), "true"));
+        match key {
+            "core.autocrlf" => found.autocrlf = match value {
+                "true" | "yes" | "on" | "1" => Some("true"),
+                "false" | "no" | "off" | "0" => Some("false"),
+                "input" => Some("input"),
+                _ => None,
+            },
+            "core.eol" => found.eol = match value {
+                "lf" => Some("lf"),
+                "crlf" => Some("crlf"),
+                "native" => Some("native"),
+                _ => None,
+            },
+            _ => {}
+        }
+    }
+    found
+}
+
+/// Ask Git for the person's line endings as it would see them in `folder`,
+/// including rules their configuration has for particular folders. Reading
+/// configuration runs nothing. Windows only.
+fn read_line_endings(folder: &Path) -> LineEndings {
+    if !cfg!(windows) { return LineEndings::default(); }
+    let mut cmd = Command::new("git");
+    for key in inherited_git_envs() {
+        // These say where the person's configuration is.
+        if !matches!(key.as_str(), "GIT_CONFIG_SYSTEM" | "GIT_CONFIG_GLOBAL" | "GIT_CONFIG_NOSYSTEM") { cmd.env_remove(key); }
+    }
+    // A test that stands in no file has nothing to read.
+    #[cfg(any(test, feature = "test-support"))]
+    if TEST_GIT_CONFIG.with(|c| *c.borrow() == Default::default()) { return LineEndings::default(); }
+    #[cfg(any(test, feature = "test-support"))]
+    TEST_GIT_CONFIG.with(|c| {
+        let (system, personal) = &*c.borrow();
+        let none = Path::new("NUL");
+        cmd.env_remove("GIT_CONFIG_NOSYSTEM")
+            .env("GIT_CONFIG_SYSTEM", system.as_deref().unwrap_or(none))
+            .env("GIT_CONFIG_GLOBAL", personal.as_deref().unwrap_or(none));
+    });
+    cmd.current_dir(crate::assistant_git::external_path(folder))
+        .args(["config", "--show-scope", "--includes", "-z", "--get-regexp", r"^core\.(autocrlf|eol)$"]);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(windows_sys::Win32::System::Threading::CREATE_NO_WINDOW);
+    }
+    match cmd.output() {
+        Ok(out) if out.status.success() => parse_line_endings(&out.stdout),
+        _ => LineEndings::default(),
+    }
+}
+
+/// `read_line_endings`, remembered briefly: one operation runs Git many times.
+fn line_endings(folder: &Path) -> LineEndings {
+    if !cfg!(windows) { return LineEndings::default(); }
+    type Seen = std::collections::HashMap<(PathBuf, String), (std::time::Instant, LineEndings)>;
+    static SEEN: std::sync::LazyLock<std::sync::Mutex<Seen>> = std::sync::LazyLock::new(Default::default);
+    let fresh = std::time::Duration::from_secs(5);
+    // Each test's stand-in files are their own answers.
+    #[cfg(any(test, feature = "test-support"))]
+    let standing_in = TEST_GIT_CONFIG.with(|c| format!("{:?}", c.borrow()));
+    #[cfg(not(any(test, feature = "test-support")))]
+    let standing_in = String::new();
+    let key = (folder.to_path_buf(), standing_in);
+    if let Some((_, found)) = SEEN.lock().unwrap().get(&key).filter(|(at, _)| at.elapsed() < fresh) {
+        return found.clone();
+    }
+    let found = read_line_endings(folder);
+    let mut seen = SEEN.lock().unwrap();
+    seen.retain(|_, (at, _)| at.elapsed() < fresh);
+    seen.insert(key, (std::time::Instant::now(), found.clone()));
+    found
+}
+
+/// A configuration file of Deck's holding only these settings, to stand where
+/// the person's would. Unlike `-c`, a project's own settings still win over it.
+/// None when there is nothing to carry over, or it can't be written.
+fn line_endings_file(data: &Path, endings: &LineEndings) -> Option<PathBuf> {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    if *endings == LineEndings::default() { return None; }
+    let mut text = String::from("[core]\n");
+    for (key, value) in [("autocrlf", endings.autocrlf), ("eol", endings.eol)] {
+        if let Some(value) = value { text.push_str(&format!("\t{key} = {value}\n")); }
+    }
+    let folder = data.join("git-line-endings");
+    std::fs::create_dir_all(&folder).ok()?;
+    // Named by its contents, so no two settings ever share a file.
+    let path = folder.canonicalize().ok()?.join(format!(
+        "{}-{}.gitconfig", endings.autocrlf.unwrap_or("unset"), endings.eol.unwrap_or("unset")));
+    let written = || std::fs::read_to_string(&path).is_ok_and(|now| now == text);
+    if !written() {
+        let staged = path.with_extension(format!("{}-{}", std::process::id(),
+            NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)));
+        std::fs::write(&staged, &text).ok()?;
+        if std::fs::rename(&staged, &path).is_err() {
+            let _ = std::fs::remove_file(&staged);
+            if !written() { return None; }
+        }
+    }
+    Some(crate::assistant_git::external_path(&path).into())
+}
+
 /// Construct Git only after checking the host's protected data-folder taint.
 pub fn git_command(data: &Path, folder: &Path) -> Result<ProjectCommand, String> {
     check_project(data, folder)?;
     let mut cmd = isolated_git_command();
     cmd.current_dir(folder);
+    if let Some(file) = line_endings_file(data, &line_endings(folder)) {
+        cmd.env("GIT_CONFIG_GLOBAL", file);
+    }
     Ok(ProjectCommand::new(cmd, data, folder))
 }
 
@@ -287,6 +435,47 @@ mod tests {
             .err().expect("runner must consult folder trust before spawning");
         assert_eq!(error, expected);
         assert!(!process_dir.exists());
+    }
+
+    #[test]
+    fn only_known_line_ending_values_from_the_persons_own_files_are_kept() {
+        let listing = b"system\0core.autocrlf\ntrue\0global\0core.autocrlf\nInput\0global\0core.eol\nCRLF\0local\0core.autocrlf\nfalse\0command\0core.eol\nlf\0";
+        assert_eq!(parse_line_endings(listing), LineEndings { autocrlf: Some("input"), eol: Some("crlf") });
+        assert_eq!(parse_line_endings(b"global\0core.autocrlf\0"), LineEndings { autocrlf: Some("true"), eol: None });
+        assert_eq!(parse_line_endings(b"system\0core.autocrlf\ntrue\0global\0core.autocrlf\n!sh\0global\0core.eol\nlf\"]\0"), LineEndings::default());
+        let t = tmp();
+        assert_eq!(line_endings_file(&t.0, &LineEndings::default()), None);
+        let file = line_endings_file(&t.0, &LineEndings { autocrlf: Some("true"), eol: None }).unwrap();
+        assert_eq!(std::fs::read_to_string(file).unwrap(), "[core]\n\tautocrlf = true\n");
+    }
+
+    /// Only these two settings reach project Git, folder-specific rules
+    /// included; a project's own still win.
+    #[cfg(windows)]
+    #[test]
+    fn project_git_gets_the_persons_line_endings_and_nothing_else() {
+        let t = tmp();
+        let (data, repo) = (t.0.join("data"), t.0.join("repo"));
+        std::fs::create_dir_all(&repo).unwrap();
+        assert!(fixture_git_command().current_dir(&repo).arg("init").output().unwrap().status.success());
+        let extra = t.0.join("for-this-folder.cfg");
+        std::fs::write(&extra, "[core]\n\teol = crlf\n").unwrap();
+        let personal = t.0.join("personal.cfg");
+        std::fs::write(&personal, format!(
+            "[core]\n\tautocrlf = true\n\thooksPath = planted\n[alias]\n\tplanted = status\n[includeIf \"gitdir/i:**/repo/.git\"]\n\tpath = {}\n",
+            extra.to_string_lossy().replace('\\', "/"))).unwrap();
+        let _config = TestGitConfig::new(None, Some(&personal));
+        let get = |key: &str| {
+            let mut cmd = git_command(&data, &repo).unwrap();
+            let out = cmd.args(["config", "--get", key]).output().unwrap();
+            String::from_utf8_lossy(&out.stdout).trim().to_owned()
+        };
+        assert_eq!(get("core.autocrlf"), "true");
+        assert_eq!(get("core.eol"), "crlf");
+        assert_eq!(get("alias.planted"), "");
+        assert_eq!(get("core.hooksPath"), "/dev/null");
+        assert!(fixture_git_command().current_dir(&repo).args(["config", "core.autocrlf", "false"]).output().unwrap().status.success());
+        assert_eq!(get("core.autocrlf"), "false");
     }
 
     #[test]

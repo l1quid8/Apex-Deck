@@ -5,7 +5,7 @@ use futures::future::BoxFuture;
 use futures::lock::Mutex as AsyncMutex;
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::{HashMap, HashSet, VecDeque},
+    collections::{BTreeMap, HashMap, HashSet, VecDeque},
     path::{Path, PathBuf},
     sync::atomic::{AtomicU64, Ordering},
     sync::{Arc, Mutex},
@@ -709,6 +709,145 @@ fn get_blob(project_data: &Path, repo: &Path, sha: &str) -> Result<Vec<u8>, Stri
     }
 }
 
+fn is_attributes(path: &str) -> bool {
+    path.rsplit('/').next().is_some_and(|name| name.eq_ignore_ascii_case(".gitattributes"))
+}
+
+/// The `.gitattributes` files of `tree`, by path. Git ignores linked ones.
+fn attribute_files(project_data: &Path, repo: &Path, tree: &str) -> Result<BTreeMap<String, String>, String> {
+    let mut cmd = crate::project_process::git_command(project_data, repo)?;
+    cmd.args(["ls-tree", "-r", "-z", "--full-tree", tree]);
+    let out = bounded_git(&mut cmd, "ls-tree", 64 << 20)?;
+    if !out.status.success() {
+        return Err(format!("git ls-tree failed: {}", String::from_utf8_lossy(&out.stderr)));
+    }
+    Ok(String::from_utf8_lossy(&out.stdout).split('\0').filter_map(|entry| {
+        let (head, path) = entry.split_once('\t')?;
+        let mut head = head.split(' ');
+        let (mode, sha) = (head.next()?, head.nth(1)?);
+        (mode.starts_with("100") && is_attributes(path)).then(|| (path.to_string(), sha.to_string()))
+    }).collect())
+}
+
+/// The paths among `paths` that `.gitattributes` hands to a filter program,
+/// such as Git LFS, as `check-attr`, already set up to run somewhere, sees it.
+fn with_filter(mut check_attr: crate::project_process::ProjectCommand, paths: &[&str]) -> Result<HashSet<String>, String> {
+    let input: Vec<u8> = paths.iter().flat_map(|path| path.bytes().chain([0])).collect();
+    check_attr.args(["check-attr", "-z", "--stdin", "filter"]).input(&input);
+    let out = bounded_git(&mut check_attr, "check-attr", 32 << 20)?;
+    if !out.status.success() {
+        return Err(format!("git check-attr failed: {}", String::from_utf8_lossy(&out.stderr)));
+    }
+    let fields: Vec<&[u8]> = out.stdout.split(|b| *b == 0).collect();
+    Ok(fields.chunks_exact(3)
+        .filter(|row| !matches!(row[2], b"unspecified" | b"unset" | b"set"))
+        .map(|row| String::from_utf8_lossy(row[0]).into_owned())
+        .collect())
+}
+
+/// Keep `bytes` as a blob, so that `Checkout::contents` can write them out.
+fn store_blob(project_data: &Path, repo: &Path, bytes: &[u8]) -> Result<String, String> {
+    let mut cmd = crate::project_process::git_command(project_data, repo)?;
+    cmd.args(["hash-object", "-w", "--no-filters", "--stdin"]).input(bytes);
+    let out = bounded_git(&mut cmd, "hash-object", 64 << 10)?;
+    if !out.status.success() {
+        return Err(format!("git hash-object failed: {}", String::from_utf8_lossy(&out.stderr)));
+    }
+    Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
+}
+
+/// Writes Git files the way a checkout would: with this computer's line endings
+/// and the `.gitattributes` that will apply once the changes are in place. Those
+/// files alone are laid out in a scratch folder Git runs in, so neither the
+/// attributes still on disk nor an index can answer differently. Both questions,
+/// "is this filtered?" and "what are its bytes?", are asked there, so a
+/// project's filter program is never run.
+struct Checkout<'a> {
+    project_data: &'a Path,
+    root: &'a Path,
+    git_dir: PathBuf,
+    scratch: PathBuf,
+}
+
+impl Drop for Checkout<'_> {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.scratch);
+    }
+}
+
+impl<'a> Checkout<'a> {
+    fn new(project_data: &'a Path, root: &'a Path, attributes: &BTreeMap<String, String>) -> Result<Self, String> {
+        let git_dir = PathBuf::from(run_git(project_data, root, &[], &["rev-parse", "--absolute-git-dir"])?);
+        let scratch = git_dir.join(format!("apex-attributes-{}-{}", std::process::id(), SNAPSHOT_INDEX_SEQ.fetch_add(1, Ordering::Relaxed)));
+        let failed = |e: std::io::Error| format!("Could not prepare the project's .gitattributes: {e}");
+        std::fs::create_dir(&scratch).map_err(failed)?;
+        let checkout = Self { project_data, root, git_dir, scratch };
+        for (path, sha) in attributes {
+            if path.split('/').any(|part| part == ".." || part.eq_ignore_ascii_case(".git")) {
+                continue;
+            }
+            let file = checkout.scratch.join(path);
+            let bytes = get_blob(project_data, root, sha)?;
+            file.parent().map_or(Ok(()), std::fs::create_dir_all)
+                .and_then(|()| std::fs::write(&file, bytes))
+                .map_err(failed)?;
+        }
+        Ok(checkout)
+    }
+
+    fn git(&self) -> Result<crate::project_process::ProjectCommand, String> {
+        let spelled = |path: &Path| crate::assistant_git::external_path(path).as_os_str().to_owned();
+        let mut git_dir = std::ffi::OsString::from("--git-dir=");
+        git_dir.push(spelled(&self.git_dir));
+        let mut no_index = self.scratch.clone().into_os_string();
+        no_index.push("-no-index");
+        let mut cmd = crate::project_process::git_command(self.project_data, self.root)?;
+        cmd.env("GIT_INDEX_FILE", spelled(Path::new(&no_index)))
+            .arg("-C").arg(spelled(&self.scratch)).arg(git_dir).arg("--work-tree=.");
+        Ok(cmd)
+    }
+
+    fn filtered(&self, paths: &[&str]) -> Result<HashSet<String>, String> {
+        with_filter(self.git()?, paths)
+    }
+
+    /// The bytes of blob `sha` as the file at `path`. A filtered file stays as
+    /// Git stores it.
+    fn contents(&self, path: &str, sha: &str) -> Result<Vec<u8>, String> {
+        if !self.filtered(&[path])?.is_empty() {
+            return get_blob(self.project_data, self.root, sha);
+        }
+        let mut cmd = self.git()?;
+        cmd.args(["cat-file", "--filters", &format!("--path={path}"), sha]);
+        // Added carriage returns can at most double a file.
+        let out = bounded_git(&mut cmd, "cat-file", 2 * MAX_COPY_FILE)?;
+        if !out.status.success() {
+            return Err(format!("git cat-file failed: {}", String::from_utf8_lossy(&out.stderr)));
+        }
+        Ok(out.stdout)
+    }
+
+    /// Stop before writing anything when the agent changed a filtered file: Deck
+    /// runs no filters, so it would put the wrong bytes there. `self` is the
+    /// project as the agent leaves it; the main folder is it as it is now.
+    fn refuse_filtered<'b>(&self, changed: impl IntoIterator<Item = (&'b String, &'b DiffEntry)>) -> Result<(), String> {
+        let paths: Vec<&str> = changed.into_iter()
+            .filter(|(path, entry)| entry.status != 'D' && entry.new_mode.starts_with("100")
+                && !SHARED_SHORTCUT_PATHS.contains(&path.as_str()) && !path.starts_with("node_modules/"))
+            .map(|(path, _)| path.as_str())
+            .collect();
+        if paths.is_empty() {
+            return Ok(());
+        }
+        let mut filtered = self.filtered(&paths)?;
+        filtered.extend(with_filter(crate::project_process::git_command(self.project_data, self.root)?, &paths)?);
+        match filtered.into_iter().min() {
+            Some(path) => Err(format!("{path} goes through this project's own Git filter (such as Git LFS), so copy it by hand")),
+            None => Ok(()),
+        }
+    }
+}
+
 fn is_binary(bytes: &[u8]) -> bool {
     let check_len = bytes.len().min(8000);
     bytes[..check_len].contains(&0)
@@ -1081,12 +1220,17 @@ impl<'a> Swap<'a> {
     }
 
     /// Take `entry`'s new side for `path`, or its removal.
-    fn put_entry(&mut self, path: &str, entry: &DiffEntry) -> Result<(), String> {
+    fn put_entry(&mut self, path: &str, entry: &DiffEntry, checkout: &Checkout) -> Result<(), String> {
         if entry.status == 'D' {
             self.add(path, None, false, &entry.old_mode);
             return Ok(());
         }
-        let bytes = get_blob(self.project_data, self.root, &entry.new_sha)?;
+        // A link's target has no line endings to change.
+        let bytes = if entry.new_mode == "120000" {
+            get_blob(self.project_data, self.root, &entry.new_sha)?
+        } else {
+            checkout.contents(path, &entry.new_sha)?
+        };
         let staged = self.prepared()?;
         let failed = |e: std::io::Error| format!("Could not prepare {path}: {e}");
         if entry.new_mode == "120000" {
@@ -1374,13 +1518,14 @@ fn end_check(project_data: &Path, copy: &BotCopy) -> Result<(), String> {
     let changed = diff_trees(project_data, &copy.root, &now, &snapshot)?;
     #[cfg(windows)]
     check_windows_materialization(&changed)?;
+    let checkout = Checkout::new(project_data, &copy.root, &attribute_files(project_data, &copy.root, &snapshot)?)?;
     let mut swap = Swap::new(project_data, &copy.root, &copy.work);
     for (path, entry) in &changed {
         if SHARED_SHORTCUT_PATHS.contains(&path.as_str()) || path.starts_with("node_modules/")
             || entry.old_mode == "160000" || entry.new_mode == "160000" {
             continue;
         }
-        swap.put_entry(path, entry)?;
+        swap.put_entry(path, entry, &checkout)?;
     }
     swap.run(|| Ok(true))?;
     run_git(project_data, &copy.root, &[], &["update-ref", "-d", &checking]).map(|_| ())
@@ -1441,6 +1586,13 @@ fn merge_and_record(project_data: &Path, copy: &mut BotCopy) -> Result<FoldOutco
         }
     }
 
+    // The copy as the agent left it, whose attributes main's changes go on top of.
+    let mut attributes = attribute_files(project_data, &root, &c_commit)?;
+    // What main already has the same way is not written anywhere.
+    Checkout::new(project_data, &root, &attributes)?.refuse_filtered(diff_c.iter().filter(|(path, c)| {
+        !diff_m.get(*path).is_some_and(|m| m.new_sha == c.new_sha && m.new_mode == c.new_mode)
+    }))?;
+
     if diff_m.is_empty() {
         let diff_after = diff_trees(project_data, &root, &m_commit, &c_commit)?;
         let mut files: Vec<String> = diff_after
@@ -1475,6 +1627,16 @@ fn merge_and_record(project_data: &Path, copy: &mut BotCopy) -> Result<FoldOutco
 
     let mut conflicts = Vec::new();
     let mut swap = Swap::new(project_data, &root, work);
+    // Nothing is written until every `.gitattributes` change is known.
+    let mut taken = Vec::new();
+    let mut merged = Vec::new();
+    for (path, m) in diff_m.iter().filter(|(path, _)| is_attributes(path) && !diff_c.contains_key(*path)) {
+        if m.status != 'D' && m.new_mode.starts_with("100") {
+            attributes.insert(path.clone(), m.new_sha.clone());
+        } else {
+            attributes.remove(path);
+        }
+    }
 
     for path in &all_paths {
         if SHARED_SHORTCUT_PATHS.contains(&path.as_str()) || path.starts_with("node_modules/") {
@@ -1487,7 +1649,7 @@ fn merge_and_record(project_data: &Path, copy: &mut BotCopy) -> Result<FoldOutco
             if m.old_mode == "160000" || m.new_mode == "160000" {
                 continue;
             }
-            swap.put_entry(path, m)?;
+            taken.push((path, m));
         } else if let (None, Some(_c)) = (m_opt, c_opt) {
             continue;
         } else if let (Some(m), Some(c)) = (m_opt, c_opt) {
@@ -1562,13 +1724,24 @@ fn merge_and_record(project_data: &Path, copy: &mut BotCopy) -> Result<FoldOutco
                 conflicts.push(path.clone());
                 continue;
             }
-            swap.rewrite(path, &res.stdout)?;
-
             if res.status.code() != Some(0) {
                 conflicts.push(path.clone());
+            } else if is_attributes(path) {
+                attributes.insert(path.clone(), store_blob(project_data, &root, &res.stdout)?);
             }
+            merged.push((path, res.stdout));
         }
     }
+
+    let checkout = Checkout::new(project_data, &root, &attributes)?;
+    for (path, entry) in taken {
+        swap.put_entry(path, entry, &checkout)?;
+    }
+    for (path, bytes) in merged {
+        let sha = store_blob(project_data, &root, &bytes)?;
+        swap.rewrite(path, &checkout.contents(path, &sha)?)?;
+    }
+    drop(checkout);
 
     swap.run(|| Ok(true))?;
 
@@ -1628,6 +1801,9 @@ pub fn apply_copy_to_main(project_data: &Path, copy: &BotCopy, snapshot: &str) -
     #[cfg(windows)]
     check_windows_materialization(&diff)?;
 
+    let checkout = Checkout::new(project_data, &root, &attribute_files(project_data, &root, snapshot)?)?;
+    checkout.refuse_filtered(&diff)?;
+
     let mut files = Vec::new();
     let mut swap = Swap::new(project_data, &root, &root);
 
@@ -1638,9 +1814,10 @@ pub fn apply_copy_to_main(project_data: &Path, copy: &BotCopy, snapshot: &str) -
         if entry.old_mode == "160000" || entry.new_mode == "160000" {
             continue;
         }
-        swap.put_entry(path, entry)?;
+        swap.put_entry(path, entry, &checkout)?;
         files.push(path.clone());
     }
+    drop(checkout);
 
     if !swap.run(|| Ok(snapshot_tree_id(project_data, &root)? == expected_tree))? {
         return Ok(FoldOutcome::MainMoved);
@@ -5138,6 +5315,152 @@ mod tests {
         let err = merged_then_apply(&data, &copy).unwrap_err();
         assert!(err.contains("linked: a folder link is in the way"), "{err}");
         assert!(names(&outside).is_empty());
+    }
+
+    /// The person's own Git configuration asking for Windows line endings.
+    #[cfg(windows)]
+    fn autocrlf(temp: &Temp) -> crate::project_process::TestGitConfig {
+        let config = temp.path().join("theirs.cfg");
+        fs::write(&config, "[core]\n\tautocrlf = true\n").unwrap();
+        crate::project_process::TestGitConfig::new(Some(&config), None)
+    }
+
+    /// Check `path` out again as Git for Windows would: CRLF on disk, with the
+    /// index recording that file, so Git has no reason to read it again.
+    #[cfg(windows)]
+    fn windows_checkout(data: &Path, root: &Path, path: &str) {
+        fs::remove_file(root.join(path)).unwrap();
+        run_git(data, root, &[], &["-c", "core.autocrlf=true", "checkout", "--", path]).unwrap();
+        // Older than the index, or Git would not trust what it recorded.
+        let earlier = std::time::SystemTime::now() - std::time::Duration::from_secs(60);
+        fs::OpenOptions::new().write(true).open(root.join(path)).unwrap().set_modified(earlier).unwrap();
+        run_git(data, root, &[], &["-c", "core.autocrlf=true", "update-index", "--refresh"]).unwrap();
+        assert!(fs::read_to_string(root.join(path)).unwrap().contains("\r\n"));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_one_line_agent_edit_keeps_windows_line_endings() {
+        let (tmp, root, data) = init_repo("crlf-edit");
+        put(&root, "a.txt", "1\n2\n3\n");
+        commit_all(&data, &root);
+        let _config = autocrlf(&tmp);
+        windows_checkout(&data, &root, "a.txt");
+        let copy = create_copy(&root, &data, "t", "b").unwrap();
+        assert_eq!(read(&copy.work, "a.txt").as_deref(), Some("1\r\n2\r\n3\r\n"));
+        // An agent's tool may well write LF.
+        put(&copy.work, "a.txt", "1\nagent\n3\n");
+        put(&copy.work, "new.txt", "new\n");
+        assert!(matches!(merged_then_apply(&data, &copy).unwrap(), FoldOutcome::Clean { .. }));
+        assert_eq!(read(&root, "a.txt").as_deref(), Some("1\r\nagent\r\n3\r\n"));
+        assert_eq!(read(&root, "new.txt").as_deref(), Some("new\r\n"));
+        let leftovers = names(&root.join(".git")).into_iter().filter(|n| n.starts_with("apex-")).collect::<Vec<_>>();
+        assert!(leftovers.is_empty(), "{leftovers:?}");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn you_and_an_agent_can_edit_different_lines_of_a_windows_file() {
+        let (tmp, root, data) = init_repo("crlf-both");
+        put(&root, "a.txt", "1\n2\n3\n4\n5\n6\n7\n");
+        commit_all(&data, &root);
+        let _config = autocrlf(&tmp);
+        windows_checkout(&data, &root, "a.txt");
+        let copy = create_copy(&root, &data, "t", "b").unwrap();
+        put(&copy.work, "a.txt", "agent\r\n2\r\n3\r\n4\r\n5\r\n6\r\n7\r\n");
+        put(&root, "a.txt", "1\r\n2\r\n3\r\n4\r\n5\r\n6\r\nmine\r\n");
+        assert!(matches!(merge_main_into_copy(&data, &copy).unwrap(), FoldOutcome::Clean { .. }));
+        let both = "agent\r\n2\r\n3\r\n4\r\n5\r\n6\r\nmine\r\n";
+        assert_eq!(read(&copy.work, "a.txt").as_deref(), Some(both));
+        assert!(matches!(merged_then_apply(&data, &copy).unwrap(), FoldOutcome::Clean { .. }));
+        assert_eq!(read(&root, "a.txt").as_deref(), Some(both));
+    }
+
+    /// The project's `.gitattributes` wins, including a change to it that
+    /// lands along with the files it covers. A link's text is left alone.
+    #[cfg(windows)]
+    #[test]
+    fn project_attributes_win_and_links_are_left_alone() {
+        let (tmp, root, data) = init_repo("crlf-attributes");
+        put(&root, "a.txt", "a\n");
+        commit_all(&data, &root);
+        fs::write(tmp.path().join("target"), "a.txt").unwrap();
+        let blob = run_git(&data, &root, &[], &["hash-object", "-w", "../target"]).unwrap();
+        run_git(&data, &root, &[], &["update-index", "--add", "--cacheinfo", &format!("120000,{blob},link")]).unwrap();
+        run_git(&data, &root, &[], &["commit", "-qm", "link"]).unwrap();
+        put(&root, "link", "a.txt");
+        let _config = autocrlf(&tmp);
+        let copy = create_copy(&root, &data, "t", "b").unwrap();
+        put(&copy.work, ".gitattributes", "*.sh text eol=lf\n");
+        put(&copy.work, "run.sh", "echo\n");
+        put(&copy.work, "b.txt", "b\n");
+        assert!(matches!(merged_then_apply(&data, &copy).unwrap(), FoldOutcome::Clean { .. }));
+        assert_eq!(read(&root, "run.sh").as_deref(), Some("echo\n"));
+        assert_eq!(read(&root, "b.txt").as_deref(), Some("b\r\n"));
+        assert_eq!(read(&root, "link").as_deref(), Some("a.txt"));
+    }
+
+    /// A filter that leaves `ran` behind whenever Git writes a file through it.
+    fn planted_filter(temp: &Temp, root: &Path, data: &Path) -> PathBuf {
+        let ran = temp.path().join("ran");
+        let smudge = format!("echo ran >> '{}'; cat", ran.to_string_lossy().replace('\\', "/"));
+        run_git(data, root, &[], &["config", "filter.planted.smudge", &smudge]).unwrap();
+        ran
+    }
+
+    #[test]
+    fn a_filtered_file_the_agent_changed_is_not_overwritten() {
+        let (tmp, root, data) = init_repo("filtered-edit");
+        put(&root, ".gitattributes", "*.bin filter=planted\n");
+        put(&root, "file.bin", "stored\n");
+        put(&root, "plain.txt", "plain\n");
+        commit_all(&data, &root);
+        let ran = planted_filter(&tmp, &root, &data);
+        let copy = create_copy(&root, &data, "t", "b").unwrap();
+        put(&copy.work, "file.bin", "agent\n");
+        put(&copy.work, "plain.txt", "agent\n");
+        let _ = fs::remove_file(&ran);
+        let err = merged_then_apply(&data, &copy).unwrap_err();
+        assert!(err.starts_with("file.bin goes through"), "{err}");
+        assert_eq!(read(&root, "file.bin").as_deref(), Some("stored\n"));
+        assert_eq!(read(&root, "plain.txt").as_deref(), Some("plain\n"));
+        assert_eq!(read(&copy.work, "file.bin").as_deref(), Some("agent\n"));
+        assert!(!ran.exists(), "the project's filter ran");
+    }
+
+    /// A nested `.gitattributes` turns the filter off until it is deleted.
+    fn unfiltered_below(name: &str) -> (Temp, PathBuf, PathBuf, BotCopy, PathBuf) {
+        let (tmp, root, data) = init_repo(name);
+        put(&root, ".gitattributes", "*.bin filter=planted\n");
+        put(&root, "sub/.gitattributes", "*.bin -filter\n");
+        put(&root, "sub/file.bin", "stored\n");
+        commit_all(&data, &root);
+        let ran = planted_filter(&tmp, &root, &data);
+        let copy = create_copy(&root, &data, "t", "b").unwrap();
+        let _ = fs::remove_file(&ran);
+        (tmp, root, data, copy, ran)
+    }
+
+    #[test]
+    fn an_agent_that_brings_a_file_under_a_filter_is_stopped_before_writing() {
+        let (_tmp, root, data, copy, ran) = unfiltered_below("filtered-unset-agent");
+        fs::remove_file(copy.work.join("sub/.gitattributes")).unwrap();
+        put(&copy.work, "sub/file.bin", "agent\n");
+        let err = merged_then_apply(&data, &copy).unwrap_err();
+        assert!(err.starts_with("sub/file.bin goes through"), "{err}");
+        assert!(root.join("sub/.gitattributes").exists());
+        assert_eq!(read(&root, "sub/file.bin").as_deref(), Some("stored\n"));
+        assert!(!ran.exists(), "the project's filter ran");
+    }
+
+    #[test]
+    fn a_merge_that_brings_a_file_under_a_filter_runs_no_filter() {
+        let (_tmp, root, data, copy, ran) = unfiltered_below("filtered-unset-main");
+        fs::remove_file(root.join("sub/.gitattributes")).unwrap();
+        put(&root, "sub/file.bin", "main\n");
+        assert!(matches!(merge_main_into_copy(&data, &copy).unwrap(), FoldOutcome::Clean { .. }));
+        assert_eq!(read(&copy.work, "sub/file.bin").as_deref(), Some("main\n"));
+        assert!(!ran.exists(), "the project's filter ran");
     }
 
     /// Two edited files; `b.txt` is changed once `a.txt` is in place.
