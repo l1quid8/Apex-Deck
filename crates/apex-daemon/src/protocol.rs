@@ -2374,7 +2374,8 @@ mod tests {
         let (daemon, _data) = daemon();
         let ask = json!({"id":1,"cmd":"room_approvals_list"});
         let (mut stranger, session) = connect_device(&daemon, &id(9), 1 << 16);
-        stranger.send(ask.clone()).await;
+        // The refusal doesn't wait for a frame, so the connection may already be closed.
+        let _ = stranger.write.send(ask.to_string()).await;
         assert!(stranger.next().await.unwrap()["err"].as_str().unwrap().contains("isn't paired"));
         assert_eq!(stranger.next().await, None);
         assert_eq!(session.await.unwrap(), Ended::Refused);
