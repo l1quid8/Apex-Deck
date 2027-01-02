@@ -125,6 +125,9 @@ const COMMANDS = [
   ['ptyWrite', ['p1', 'ls\n'], 'pty_write', { id: 'p1', data: 'ls\n' }],
   ['ptyResize', ['p1', 100, 30], 'pty_resize', { id: 'p1', cols: 100, rows: 30 }],
   ['ptyKill', ['p1'], 'pty_kill', { id: 'p1' }],
+  ['codeRunStart', [{ id: 'run:1', command: 'echo hi' }], 'code_run_start', { id: 'run:1', command: 'echo hi', cwd: null }],
+  ['codeRunStart', [{ id: 'run:1', command: 'echo hi', cwd: '/w' }], 'code_run_start', { id: 'run:1', command: 'echo hi', cwd: '/w' }],
+  ['codeRunStop', ['run:1'], 'code_run_stop', { id: 'run:1' }],
   ['roomCreate', ['t', [participant], options, ''], 'room_create', { id: 't', participants: [participant], options, cwd: null }],
   ['roomCreate', ['t', [], options, '/w'], 'room_create', { id: 't', participants: [], options, cwd: '/w' }],
   ['agentModels', ['codex'], 'agent_models', { tool: 'codex' }],
@@ -370,7 +373,7 @@ test('settings changes reach subscribers without altering their payload', async 
 
 test('every method is accounted for in this file', () => {
   const backend = commandBackend(recording(), stubShell());
-  const known = new Set([...COMMANDS.map(c => c[0]), ...SHELL_KEYS, 'onPtyData', 'onPtyExit', 'onRoomEvent', 'onRoomRunnerChanged', 'onRoomBackgroundCommandsChanged', 'onSessionChanged', 'onSettingsChanged', 'onThreadCatalogChanged', 'onAssistantTasksChanged',
+  const known = new Set([...COMMANDS.map(c => c[0]), ...SHELL_KEYS, 'onPtyData', 'onPtyExit', 'onCodeRunOutput', 'onCodeRunExit', 'onRoomEvent', 'onRoomRunnerChanged', 'onRoomBackgroundCommandsChanged', 'onSessionChanged', 'onSettingsChanged', 'onThreadCatalogChanged', 'onAssistantTasksChanged',
     'onAssistantNavigate', 'onAssistantStream', 'onAssistantChanged', 'onFinanceChanged', 'onSkillsChanged', 'onAutoResetsChanged', 'onProvidersChanged',
     'saveAttachment', 'readAttachment', 'call', 'demo', 'supports', 'quitStopsWork', 'apiModels', 'apiBalance', 'apiQuote', 'modelMetrics', 'roomBotModels', 'agentBotModels', 'roomBotBalance', 'roomPlanReset', 'ptyList', 'ptyAttach', 'ptyRename', 'onPtyRenamed', 'phone', 'roomRunnersList', 'roomBackgroundCommandsList']);
   assert.deepEqual(Object.keys(backend).filter(k => !known.has(k)), []);

@@ -25,7 +25,7 @@ export function leaveRunning(paneId: string): void {
 }
 
 /** End a program now, or once its machine is connected again. */
-export function endProgram(backend: Backend, ptyId: string): void {
+export function endProgram(backend: Backend, ptyId: string, kill: () => Promise<unknown> = () => backend.ptyKill(ptyId)): void {
   const key = keyOf(backend, ptyId);
   waiting.get(key)?.();
   starting.get(key)?.();
@@ -36,7 +36,7 @@ export function endProgram(backend: Backend, ptyId: string): void {
   };
   waiting.set(key, done);
   const order = () => {
-    const sent = Promise.all([sending.get(key), backend.ptyKill(ptyId).then(done, () => {})]).then(() => {
+    const sent = Promise.all([sending.get(key), kill().then(done, () => {})]).then(() => {
       if (sending.get(key) === sent) sending.delete(key);
     });
     sending.set(key, sent);

@@ -135,6 +135,8 @@ pub fn command_needs(command: &Command) -> Need {
         GenerateImage { .. } => Need::Paired,
 
         PtySpawn { .. } | PtyList { .. } | PtyRename { .. } | PtyAttach { .. } | PtyWrite { .. } | PtyResize { .. } | PtyKill { .. } => Need::Paired,
+        // A command on this machine, as a terminal is: the same rule.
+        CodeRunStart { .. } | CodeRunStop { .. } => Need::Paired,
         FolderList { .. } | FolderCreate { .. } | FileRead { .. } | FileFind { .. } | FileSearch { .. } | FileCreate { .. } | FileWrite { .. } | DesignRead { .. } | DesignSave { .. } | FileRename { .. } | FileDuplicate { .. } | FileTrash { .. } | BotCopiesSetCheck { .. } | WorktreeManaged {} | WorktreeList { .. } | WorktreeAdd { .. } | WorktreeRemove { .. } | WorktreeForget { .. } | WorktreePrune { .. } => Need::Paired,
         WorkspaceRead { .. } => Need::Paired,
         PathsExist { .. } => Need::Paired,
@@ -213,6 +215,7 @@ pub fn event_needs(event: &HostEvent) -> Need {
         HostEvent::RoomBackgroundCommandsChanged { .. } => Need::Paired,
         HostEvent::Room { .. } => Need::Paired,
         HostEvent::PtyData { .. } | HostEvent::PtyExit { .. } | HostEvent::PtyRenamed { .. } => Need::Paired,
+        HostEvent::CodeRunOutput { .. } | HostEvent::CodeRunExit { .. } => Need::Paired,
         HostEvent::SessionChanged(_) => Need::Paired,
         HostEvent::SettingsChanged(_) => Need::Paired,
         HostEvent::FinanceChanged {} | HostEvent::AutoResetsChanged {} | HostEvent::ProvidersChanged {} => Need::Paired,
@@ -481,6 +484,7 @@ pub fn access_effect(command: &Command) -> AccessEffect {
         PtyWrite { .. } => None,
         PtyResize { .. } => None,
         PtyKill { .. } => None,
+        CodeRunStart { .. } | CodeRunStop { .. } => None,
         RoomDiff { .. } => None,
         RoomGitStatus { .. } => None,
         // Which suggestion follows a reply, and putting one off: neither touches access.
@@ -853,6 +857,8 @@ pub(crate) mod tests {
             ("pty_write", true, json!({ "id": "p", "data": "x" })),
             ("pty_resize", true, json!({ "id": "p", "cols": 80, "rows": 24 })),
             ("pty_kill", true, json!({ "id": "p" })),
+            ("code_run_start", true, json!({ "id": "r", "command": "echo hi" })),
+            ("code_run_stop", true, json!({ "id": "r" })),
             ("folder_list", true, json!({})),
             ("folder_create", true, json!({ "parent": "/project", "name": "new-app" })),
             ("file_read", true, json!({ "root": "/project", "path": "/project/README.md" })),
@@ -1020,6 +1026,8 @@ pub(crate) mod tests {
             (HostEvent::PtyData { id: "p".into(), data: "x".into(), cursor: 1 }, true),
             (HostEvent::PtyExit { id: "p".into(), code: None }, true),
             (HostEvent::PtyRenamed { id: "p".into(), name: "dev server".into() }, true),
+            (HostEvent::CodeRunOutput { id: "r".into(), data: "x".into() }, true),
+            (HostEvent::CodeRunExit { id: "r".into(), code: Some(0) }, true),
             (HostEvent::SessionChanged(json!({})), true),
             (HostEvent::SettingsChanged(json!({})), true),
             (HostEvent::FinanceChanged {}, true),

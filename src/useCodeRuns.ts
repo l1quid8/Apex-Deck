@@ -1,7 +1,7 @@
 // Running a code block from a bot's reply, for the life of a chat pane.
 //
-// Each click starts one short-lived shell: its own PTY, its own id, its own
-// box. The id carries the thread, the block and a counter, so a late chunk
+// Each click starts one short-lived run: its own process, its own id, its own
+// box. A host without the code runner gets a hidden PTY instead. The id carries the thread, the block and a counter, so a late chunk
 // from a run you replaced can never land in the box that replaced it. The
 // rules live in a plain reducer so they can be tested without React; the hook
 // only adds the PTY calls and the one event subscription.
@@ -37,7 +37,7 @@ export function runPtyId(scope: string, key: string, n: number): string {
 }
 
 export type CodeRunsAction =
-  | { type: "start"; key: string; ptyId: string; command: string }
+  | { type: "start"; key: string; ptyId: string; command: string; direct?: boolean }
   | { type: "output"; ptyId: string; chunk: string }
   | { type: "exit"; ptyId: string; code: number | null }
   | { type: "fail"; ptyId: string; message: string }
@@ -59,7 +59,8 @@ export function codeRunsReducer(runs: CodeRuns, action: CodeRunsAction): CodeRun
         [action.key]: {
           ptyId: action.ptyId,
           command: action.command,
-          out: EMPTY_OUTPUT,
+          // The runner sends only the command's output: there is no marker to wait for.
+          out: action.direct ? { ...EMPTY_OUTPUT, started: true } : EMPTY_OUTPUT,
           state: "running",
           code: null,
         },
@@ -138,6 +139,18 @@ export function useCodeRuns(backend: Backend, scope: string): CodeRunControls {
   const counter = useRef(0);
   const scopeNow = useRef(scope);
   scopeNow.current = scope;
+  /** Runs of the code runner, and of those the ones still being started. */
+  const direct = useRef(new Set<string>());
+  const starting = useRef(new Set<string>());
+  /** Ended while still starting: the order may have arrived first, so it is sent again. */
+  const unwanted = useRef(new Set<string>());
+
+  /** End a run for good, or once its machine is connected again. */
+  const end = useCallback((id: string) => {
+    if (!direct.current.has(id)) { endProgram(backend, id); return; }
+    if (starting.current.has(id)) unwanted.current.add(id);
+    endProgram(backend, id, () => backend.codeRunStop!(id));
+  }, [backend]);
 
   // One subscription per backend, not one per run. Events for ids we never
   // started are ignored by the reducer, so the terminal panes' own PTYs and
@@ -151,6 +164,10 @@ export function useCodeRuns(backend: Backend, scope: string): CodeRunControls {
       catch { /* no event stream: the box still gets the exit code, just no output */ }
       try { keep(await backend.onPtyExit((id, code) => dispatch({ type: "exit", ptyId: id, code }))); }
       catch { /* same */ }
+      try { if (backend.onCodeRunOutput) keep(await backend.onCodeRunOutput((id, data) => dispatch({ type: "output", ptyId: id, chunk: data }))); }
+      catch { /* same */ }
+      try { if (backend.onCodeRunExit) keep(await backend.onCodeRunExit((id, code) => dispatch({ type: "exit", ptyId: id, code }))); }
+      catch { /* same */ }
     })();
     return () => { live = false; for (const off of offs) off(); offs.length = 0; };
   }, [backend]);
@@ -158,19 +175,23 @@ export function useCodeRuns(backend: Backend, scope: string): CodeRunControls {
   // A thread switch or a pane going away kills what is still running.
   useEffect(() => () => {
     for (const current of Object.values(latest.current)) {
-      if (current.state === "running") endProgram(backend, current.ptyId);
+      if (current.state === "running") end(current.ptyId);
     }
     dispatch({ type: "clear" });
-  }, [backend, scope]);
+  }, [backend, scope, end]);
 
   const run = useCallback((key: string, command: string, cwd: string) => {
     const previous = latest.current[key];
     // Running the block again while it is still going starts over, and the
     // shell it replaces is killed rather than left behind.
-    if (previous?.state === "running") endProgram(backend, previous.ptyId);
+    if (previous?.state === "running") end(previous.ptyId);
     counter.current += 1;
     const ptyId = runPtyId(scopeNow.current, key, counter.current);
-    dispatch({ type: "start", key, ptyId, command });
+    const runner = !backend.demo && backend.supports?.("code_run_v1") === true;
+    if (runner) direct.current.add(ptyId);
+    else direct.current.delete(ptyId);
+    unwanted.current.delete(ptyId);
+    dispatch({ type: "start", key, ptyId, command, direct: runner });
     // The browser preview has no shell behind it; say so instead of pretending.
     if (backend.demo) {
       dispatch({ type: "fail", ptyId, message: "Running a code block needs the desktop app." });
@@ -182,6 +203,16 @@ export function useCodeRuns(backend: Backend, scope: string): CodeRunControls {
         // daemon picks the default, the same as TerminalPane does.
         const older = programStarting(backend, ptyId);
         if (older && !await older) return;
+        if (runner) {
+          starting.current.add(ptyId);
+          try {
+            await backend.codeRunStart!({ id: ptyId, command, cwd: cwd || undefined });
+          } finally {
+            starting.current.delete(ptyId);
+          }
+          if (unwanted.current.delete(ptyId)) end(ptyId);
+          return;
+        }
         await backend.ptySpawn({ id: ptyId, cwd: cwd || undefined, cols: RUN_PTY_COLS, rows: RUN_PTY_ROWS });
         // One line: print a hidden marker, run the command from base64, exit
         // with its code. Everything before the marker is rc noise.
@@ -189,14 +220,22 @@ export function useCodeRuns(backend: Backend, scope: string): CodeRunControls {
       } catch (error) {
         dispatch({ type: "fail", ptyId, message: messageOf(error) });
         // Its shell may have started before the connection dropped.
-        endProgram(backend, ptyId);
+        end(ptyId);
       }
     })();
-  }, [backend]);
+  }, [backend, end]);
 
   const stop = useCallback((key: string) => {
     const current = latest.current[key];
     if (!current || current.state !== "running") return;
+    if (direct.current.has(current.ptyId)) {
+      // Not there yet: it is stopped as soon as it has started.
+      if (starting.current.has(current.ptyId)) { unwanted.current.add(current.ptyId); return; }
+      backend.codeRunStop!(current.ptyId).then((running) => {
+        if (!running) dispatch({ type: "exit", ptyId: current.ptyId, code: null });
+      }, () => { /* still running as far as we know; Stop can be pressed again */ });
+      return;
+    }
     // The shell exits on its own and reports the code; killing it is the request.
     backend.ptyKill(current.ptyId).catch((error) => {
       if (alreadyGone(error)) dispatch({ type: "exit", ptyId: current.ptyId, code: null });
@@ -205,9 +244,9 @@ export function useCodeRuns(backend: Backend, scope: string): CodeRunControls {
 
   const dismiss = useCallback((key: string) => {
     const current = latest.current[key];
-    if (current?.state === "running") endProgram(backend, current.ptyId);
+    if (current?.state === "running") end(current.ptyId);
     dispatch({ type: "dismiss", key });
-  }, [backend]);
+  }, [end]);
 
   return useMemo(() => ({ runs, run, stop, dismiss }), [runs, run, stop, dismiss]);
 }

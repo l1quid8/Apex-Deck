@@ -41,6 +41,7 @@ pub mod preview;
 pub mod print_mode;
 pub mod print_grants;
 pub mod pty;
+pub mod code_run;
 pub mod reply_images;
 pub mod storage;
 pub mod sub_threads;
