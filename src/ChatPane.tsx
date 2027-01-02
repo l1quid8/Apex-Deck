@@ -3364,6 +3364,8 @@ export function ChatPane({ onRunner, onRunnerStarted, tagThreads, onTagThread, m
   };
   /** A key in the composer that the form takes. True when it was handled. */
   const formKeys = (key: string) => {
+    // A question folded to one line takes no keys until it is opened again.
+    if (form.kind === "question" && formFolded) return false;
     const act = formKey(key, text === "", form, highlighted);
     if (act.act === "none") return false;
     if (act.act === "move") setHighlighted(act.index);

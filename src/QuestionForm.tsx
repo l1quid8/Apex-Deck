@@ -88,7 +88,7 @@ function Asking(props: QuestionFormProps & { view: Extract<FormView, { kind: "qu
         <button type="button" className="qform-skip" title="The agent hears you skipped it" onClick={() => props.onAnswer(ask.request, null)}>Skip</button>
       </div>
       <p className="qform-q">{q.question}</p>
-      <QuestionAnswers key={step} question={q.question} options={q.options} multi={q.multi_select} chosen={chosen} numbered={!props.phone}
+      <QuestionAnswers key={step} question={q.question} options={q.options} multi={q.multi_select} chosen={chosen} numbered={!props.phone && !multi}
         highlighted={props.highlighted} onHighlight={props.onHighlight} onPick={pick} onType={typed} />
       {(step > 0 || q.multi_select || earlier.length > 0) && (
         <div className="qform-foot">

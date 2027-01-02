@@ -42,6 +42,8 @@ window.actions=[];window.expected=[];
 window.askForm=()=>recordQuestion('r',{type:'question_requested',id:'bot',request:'q-1',questions:[
   {header:'Latency',question:'What latency should we aim for?',multi_select:false,options:[{label:'50 ms (Recommended)',description:'Matches desktop today.'},{label:'80 ms',description:'Easier over busy Wi-Fi.'}]},
   {header:'Devices',question:'Which devices must pass?',multi_select:true,options:[{label:'iPhone'},{label:'iPad'}]}]});
+window.askOne=()=>recordQuestion('r',{type:'question_requested',id:'bot',request:'q-2',questions:[
+  {header:'Latency',question:'What latency should we aim for?',multi_select:false,options:[{label:'50 ms'},{label:'80 ms'}]}]});
 window.steps=()=>recordQuestion('r',{type:'next_steps',id:'bot',steps:[{label:'Measure',prompt:'Measure again'},{label:'Blue',prompt:'I prefer blue'},{label:'Red',prompt:'I prefer red'}],pending:false});
 const backend = {...await getBackend(),demo:false,
   roomState:async()=>({snapshot,active:[],approvals:[],questions:[],mounts:[]}),roomClose:async()=>{},
@@ -305,7 +307,7 @@ test('the mid-turn question form takes a pick, several picks and typed answers, 
     const click = selector => run('document.querySelector('+JSON.stringify(selector)+').click()');
     await run('window.scene("none");window.askForm()');
     await until('!!document.querySelector(".composer .qform-ask, .composer-input .qform-ask")');
-    assert.deepEqual(await run('[...document.querySelectorAll(".qform-ask .qform-mark")].map(e=>e.textContent)'),['1','2'],'single answers show their number key');
+    assert.deepEqual(await run('[...document.querySelectorAll(".qform-ask .qform-mark")].map(e=>e.textContent)'),['',''],'number keys cannot answer several questions, so none are shown');
     await shot('desktop-question-form');
     await click('.qform-ask .qform-option');
     await until('document.querySelector(".qform-ask .qform-q").textContent==="Which devices must pass?"');
@@ -321,6 +323,18 @@ test('the mid-turn question form takes a pick, several picks and typed answers, 
     await run('window.askForm()');await until('!!document.querySelector(".qform-ask")');
     await click('.qform-ask .qform-skip');await until('!document.querySelector(".qform-ask")');
     assert.deepEqual(await run('window.actions.at(-1)'),{request:'q-1',answers:null});
+    // Folded by Esc, the question leaves the keys to the message box.
+    const press = key => run('document.querySelector(\'textarea[aria-label="Message the room"]\').dispatchEvent(new KeyboardEvent("keydown",{key:'+JSON.stringify(key)+',bubbles:true,cancelable:true}))');
+    await run('window.askOne()');await until('!!document.querySelector(".qform-ask")');
+    assert.deepEqual(await run('[...document.querySelectorAll(".qform-ask .qform-mark")].map(e=>e.textContent)'),['1','2'],'single answers show their number key');
+    const sent = await run('window.actions.length');
+    await press('Escape');await until('!!document.querySelector(".qform-collapsed")');
+    assert.equal(await press('Escape'),true,'a second Esc is not taken by the folded question');
+    assert.equal(await press('1'),true,'a digit is typed, not sent as an answer');
+    await press('ArrowDown');
+    assert.equal(await run('window.actions.length'),sent);
+    await click('.qform-collapsed');await until('!!document.querySelector(".qform-ask")');
+    assert.equal(await run('document.querySelectorAll(".qform-option.on").length'),0,'arrows did not move the hidden highlight');
   `, { plugins: [fixture] });
 });
 
