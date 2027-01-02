@@ -5,6 +5,7 @@
 // beside them in settings.appearanceDraft until Apply copies it over. Every
 // function here is pure and leaves its input alone.
 
+import { DEFAULT_REASONING_ICON, readReasoningIcon, reasoningIconLabel, type ReasoningIconStyle } from "./reasoningIcons.ts";
 import { CHIP_STYLES, type ChipParts } from "./botChip.ts";
 import {
   BUILTIN_SKINS, builtinFor, defaultAppearanceSettings, deriveSource, isColorMode, parseSkin, sameLook, themeFamily,
@@ -21,11 +22,12 @@ export interface AppearanceDraft {
   botChips: ChipParts;
   landingTexture: LandingTextureSettings;
   thinkingIndicator: ThinkingIndicator;
+  reasoningIcon: ReasoningIconStyle;
   /** Last preset and Material edits per theme, so switching theme and back loses nothing. */
   lastPreset: Partial<Record<ThemeId, PresetRef>>;
   materialEdits: Partial<Record<ThemeId, Partial<AppearanceValues>>>;
 }
-export type PendingLabel = "Mode" | "Theme and preset" | "Agent chips" | "Empty thread" | "Thinking indicator";
+export type PendingLabel = "Mode" | "Theme and preset" | "Agent chips" | "Empty thread" | "Thinking indicator" | "Reasoning icon";
 export interface PendingChange { label: PendingLabel; from: string; to: string }
 
 type Key = keyof AppearanceValues;
@@ -110,6 +112,7 @@ export function workingDraft(settings: AppSettings): AppearanceDraft {
     source: deriveSource(applied),
     values: applied.current.appearance,
     botChips: settings.botChips,
+    reasoningIcon: settings.reasoningIcon ?? DEFAULT_REASONING_ICON,
     landingTexture: settings.landingTexture ?? DEFAULT_LANDING_TEXTURE,
     thinkingIndicator: settings.thinkingIndicator ?? DEFAULT_THINKING_INDICATOR,
     lastPreset: {},
@@ -127,6 +130,8 @@ export function pendingChanges(settings: AppSettings, draft: AppearanceDraft, sy
     rows.push({ label: "Theme and preset", from: appliedName(settings), to: `${displayName(draft.source)}${edited ? " with edits" : ""}` });
   }
   if (!sameChips(settings.botChips, draft.botChips)) rows.push({ label: "Agent chips", from: chipName(settings.botChips), to: chipName(draft.botChips) });
+  const icon = settings.reasoningIcon ?? DEFAULT_REASONING_ICON;
+  if (icon !== draft.reasoningIcon) rows.push({ label: "Reasoning icon", from: reasoningIconLabel(icon), to: reasoningIconLabel(draft.reasoningIcon) });
   const field = settings.landingTexture ?? DEFAULT_LANDING_TEXTURE;
   if (!same(field, draft.landingTexture)) rows.push({ label: "Empty thread", from: fieldName(field), to: fieldName(draft.landingTexture) });
   const indicator = settings.thinkingIndicator ?? DEFAULT_THINKING_INDICATOR;
@@ -138,6 +143,7 @@ export function revertPending(settings: AppSettings, draft: AppearanceDraft, lab
   const applied = workingDraft({ ...settings, appearanceDraft: undefined });
   if (label === "Mode") return { ...draft, colorMode: applied.colorMode };
   if (label === "Agent chips") return { ...draft, botChips: applied.botChips };
+  if (label === "Reasoning icon") return { ...draft, reasoningIcon: applied.reasoningIcon };
   if (label === "Empty thread") return { ...draft, landingTexture: applied.landingTexture };
   if (label === "Thinking indicator") return { ...draft, thinkingIndicator: applied.thinkingIndicator };
   return { ...draft, source: applied.source, values: applied.values, lastPreset: {}, materialEdits: {} };
@@ -218,12 +224,13 @@ export function applyDraft(settings: AppSettings): AppSettings {
       source: draft.source,
     },
     botChips: draft.botChips,
+    reasoningIcon: draft.reasoningIcon,
     thinkingIndicator: draft.thinkingIndicator,
     ...(keepField ? { landingTexture: draft.landingTexture } : {}),
   };
 }
 
-const APPEARANCE_KEYS = ["appearance", "appearanceDraft", "botChips", "landingTexture", "thinkingIndicator"] as const;
+const APPEARANCE_KEYS = ["appearance", "appearanceDraft", "botChips", "landingTexture", "thinkingIndicator", "reasoningIcon"] as const;
 
 /** Put the appearance keys of an earlier moment back, leaving everything else as
  *  it is now. Saved presets stay as they are now too, apart from `returning`, the
@@ -362,7 +369,7 @@ function readMaterial(raw: unknown, values: AppearanceValues): AppearanceDraft["
 }
 
 /** Read a stored draft. Anything wrong drops the draft alone: applied settings and presets are untouched. */
-export function readAppearanceDraft(raw: unknown, saved: SkinFile[]): AppearanceDraft | undefined {
+export function readAppearanceDraft(raw: unknown, saved: SkinFile[], appliedIcon = DEFAULT_REASONING_ICON): AppearanceDraft | undefined {
   if (!isRecord(raw) || raw.version !== 1 || !isColorMode(raw.colorMode) || !isRecord(raw.botChips) || !isRecord(raw.values)) return undefined;
   let values: AppearanceValues;
   try { values = canonical(raw.values as unknown as AppearanceValues); } catch { return undefined; }
@@ -379,6 +386,7 @@ export function readAppearanceDraft(raw: unknown, saved: SkinFile[]): Appearance
     source: asRef(raw.source, saved) ?? { kind: "builtin", id: builtinFor(values).id },
     values,
     botChips: readBotChips(raw.botChips),
+    reasoningIcon: readReasoningIcon(raw.reasoningIcon, appliedIcon),
     landingTexture: readLandingTexture(raw.landingTexture),
     thinkingIndicator: readThinkingIndicator(raw.thinkingIndicator),
     lastPreset,

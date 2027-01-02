@@ -6,7 +6,9 @@ import type { Access, ApiModel, MediaSettings, ModelChoice, ParticipantConfig, S
 import { accessOptions as accessOptionsFor } from './accessChange';
 import { SPEED_OPTIONS, supportsSpeed, speedHint } from './speed';
 import { AGENT_EFFORTS, API_EFFORTS, apiModelGroups, contextSize, defaultEffortFor, effortLabel, effortsFor, findModel, modelGroups } from './models';
-import { AccessIcon, CycleButton, ReasoningBars, SpeedGauge } from './QuickControls';
+import { ReasoningIcon } from './ReasoningIcon';
+import { ReasoningSlider } from './ReasoningSlider';
+import { AccessIcon, CycleButton, SpeedGauge } from './QuickControls';
 import { latestSaveQueue } from './settingsSave';
 import { applyTurnChange } from './participantSettings';
 import { mediaKind, priceLabel, resolveMedia, type ResolvedMedia } from './media';
@@ -94,7 +96,7 @@ export function BotSettings({ config, roomId, anchor = null, inline = false, bac
       setPosition({ top: popoverTop(rect, height, window.innerHeight), left: Math.max(8, Math.min(rect.left, window.innerWidth - 328)) });
     };
     place();
-    root.current?.querySelector<HTMLElement>('[aria-checked="true"], input, select')?.focus();
+    root.current?.querySelector<HTMLElement>('[aria-checked="true"], input:not([type="range"]), select')?.focus();
     if (!root.current || typeof ResizeObserver === 'undefined') return;
     const watch = new ResizeObserver(place);
     watch.observe(root.current);
@@ -155,6 +157,11 @@ export function BotSettings({ config, roomId, anchor = null, inline = false, bac
   const effortsOf = (id: string) => tool ? effortsFor(AGENT_EFFORTS[tool], groups, id) : effortsFor(API_EFFORTS, groups, id);
   const efforts = effortsOf(model);
   const supportedEffort = efforts.includes(effort) ? effort : '';
+  const effortKey = JSON.stringify([model, efforts]);
+  const flushEffort = useRef<(() => void) | null>(null);
+  const [previewEffort, setPreviewEffort] = useState<string | null>(null);
+  useEffect(() => setPreviewEffort(null), [effortKey, disabledReason]);
+  const shownEffort = previewEffort ?? supportedEffort;
   const note = findModel(groups, model)?.note;
   const all = groups.flatMap(g => g.models);
   const current = all.find(m => m.id === model) ?? (model ? { id: model } : undefined);
@@ -275,6 +282,8 @@ export function BotSettings({ config, roomId, anchor = null, inline = false, bac
   const access = touched.current.access ?? config.access;
   const accessOptions = accessOptionsFor(tool);
   const commitEffort = (value: string) => {
+    setPreviewEffort(null);
+    if (disabledReason || (value && !efforts.includes(value))) return;
     setEffort(value);
     if (value !== requested.current.effort || model !== requested.current.model) void apply({ effort: value });
   };
@@ -335,8 +344,8 @@ export function BotSettings({ config, roomId, anchor = null, inline = false, bac
     {disabledReason && <p role="status" className="muted">{disabledReason}</p>}
     <fieldset aria-busy={saving} disabled={!!disabledReason}>
       <div className="quick-strip">
-        {!mediaType && <CycleButton label="Reasoning" className="bot-effort" options={effortOptions} value={supportedEffort} disabled={!efforts.length}
-          onChange={commitEffort} icon={value => <ReasoningBars steps={effortSteps.length} index={Math.max(0, effortSteps.indexOf(value))} />} />}
+        {!mediaType && <CycleButton label="Reasoning" className="bot-effort" options={effortOptions} value={shownEffort} disabled={!efforts.length}
+          flushRef={flushEffort} onPreview={setPreviewEffort} onChange={commitEffort} icon={value => <ReasoningIcon effort={value} />} />}
         {supportsSpeed(config.backend) && <CycleButton label="Speed" className="bot-speed" options={SPEED_OPTIONS} value={speed} hint={speedHint(tool ?? undefined)}
           onChange={speed => { void apply({ speed: speed || null }); }} icon={value => <SpeedGauge value={value} />} />}
         {talkOnly
@@ -345,6 +354,10 @@ export function BotSettings({ config, roomId, anchor = null, inline = false, bac
             onChange={access => { void apply({ access }); }} icon={value => <AccessIcon value={value} />} />}
         {resets}
       </div>
+      {!mediaType && efforts.length > 0 && <ReasoningSlider key={effortKey} compact efforts={efforts} value={shownEffort}
+        defaultLabel={apiModel?.default_effort ?? undefined}
+        onPreview={value => { flushEffort.current?.(); setPreviewEffort(value); }}
+        onCommit={value => { flushEffort.current?.(); commitEffort(value); }} />}
       {!talkOnly && (tool || api) && <>
         {accessPending && <p className="muted bot-access-note" role="status">Applies after this reply.</p>}
       </>}

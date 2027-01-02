@@ -135,7 +135,7 @@
 .studio-line { display: grid; grid-template-columns: 104px minmax(0, 1fr) 44px; align-items: center; column-gap: 8px; }
 .studio-line > output { text-align: right; color: var(--muted); font-size: 12.5px; font-variant-numeric: tabular-nums; }
 .studio-line .studio-full { grid-column: 1 / -1; }
-input[type="range"] { width: 100%; accent-color: var(--accent); height: 22px; margin: 0; cursor: pointer; }
+input[type="range"]:not(.effort-control input) { width: 100%; accent-color: var(--accent); height: 22px; margin: 0; cursor: pointer; }
 input[type="checkbox"] { accent-color: var(--accent); }
 input[role="switch"] { appearance: none; -webkit-appearance: none; flex: none; width: 36px; height: 20px; margin: 0; border-radius: 99px; background: var(--studio-code); border: 1px solid var(--muted); position: relative; cursor: pointer; }
 input[role="switch"]::after { content: ""; position: absolute; top: 2px; left: 2px; width: 14px; height: 14px; border-radius: 50%; background: var(--muted); transition: transform .12s; }
@@ -262,7 +262,7 @@ dialog.studio-dialog label { display: block; margin-top: 10px; font-weight: 500;
   .studio-swatches { height: 42px; gap: 2px; justify-content: space-between; }
   .studio-accent-slot { height: 84px; }
   .studio-accent { height: 150px; }
-  input[type="range"] { height: 36px; }
+  input[type="range"]:not(.effort-control input) { height: 36px; }
 }
 @media (max-width: 480px) {
   .studio-line-seg .studio-seg { flex-basis: 158px; }

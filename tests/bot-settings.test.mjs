@@ -40,6 +40,22 @@ test('Model switching and supported speed selections persist when the quick sele
         await win.loadURL(${JSON.stringify(url)});
         await wait(()=>window.ready);
         const enter=async (selector,value)=>win.webContents.executeJavaScript('(()=>{const e=document.querySelector('+JSON.stringify(selector)+');Object.getOwnPropertyDescriptor(HTMLInputElement.prototype,"value").set.call(e,'+JSON.stringify(value)+');e.dispatchEvent(new Event("input",{bubbles:true}));})()');
+        await run(()=>window.fixture.mount('codex'));
+        await wait(()=>document.querySelector('.effort-control input')?.max==='6');
+        assert.equal(await run(()=>document.querySelector('.bot-effort svg').dataset.piece),'pawn');
+        await run(()=>{ const button=document.querySelector('.bot-effort'); button.click(); button.click(); });
+        await wait(()=>document.querySelector('.effort-thumb svg')?.dataset.piece==='knight');
+        assert.equal(await run(()=>window.fixture.saves),0,'cycling previews without saving each step');
+        await run(()=>{
+          const slider=document.querySelector('.effort-control input');
+          slider.focus();
+          slider.dispatchEvent(new KeyboardEvent('keydown',{key:'End',bubbles:true}));
+        });
+        await wait(()=>window.fixture.config.effort==='ultra');
+        await new Promise(r=>setTimeout(r,550));
+        assert.equal(await run(()=>window.fixture.config.effort),'ultra','a pending cycle cannot overwrite a slider change');
+        assert.equal(await run(()=>document.querySelector('.bot-effort svg').getAttribute('fill')),'currentColor');
+        assert.equal(await run(()=>document.querySelector('.bot-effort').dataset.value),'ultra');
         for(const tool of ['claude_code','codex','gemini','grok','muse','api']){
           await win.webContents.executeJavaScript('window.fixture.mount('+JSON.stringify(tool)+')');
           await wait(()=>document.querySelector('.model-select-trigger'));

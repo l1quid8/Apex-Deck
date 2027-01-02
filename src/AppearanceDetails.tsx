@@ -5,6 +5,7 @@ import { useRef, useState, type ChangeEvent } from "react";
 
 import { editedKeys, displayName, importPreset, presetLimitError } from "./appearanceDraft";
 import { LandingTextureControls } from "./AppearanceSettings";
+import { ReasoningIconPicker } from "./ReasoningIconPicker";
 import { ChipStylePicker } from "./ChipStylePicker";
 import { ThinkingIndicatorControls } from "./ThinkingIndicatorControls";
 import type { AppSettings } from "./settings";
@@ -31,6 +32,10 @@ function ChipsAndEffects({ studio }: { studio: AppearanceStudioState }) {
       <div className="studio-check-row" role="group" aria-label="Show on chips">
         {toggles.map(([part, label]) => <label key={part} data-ctl={part}><input id={`studio-chip-${part}`} type="checkbox" checked={chips[part]} onChange={(event) => studio.edit({ ...draft, botChips: { ...chips, [part]: event.currentTarget.checked } })} /> {label}</label>)}
       </div>
+    </section>
+    <section className="studio-block" data-ctl="reasoning-icon" aria-labelledby="studio-h-reasoning">
+      <div className="studio-block-head"><h3 id="studio-h-reasoning">Reasoning icon</h3></div>
+      <ReasoningIconPicker value={draft.reasoningIcon} onChange={(reasoningIcon) => studio.edit({ ...draft, reasoningIcon })} />
     </section>
     <section className="studio-block" data-ctl="field">
       <LandingTextureControls value={draft.landingTexture} onChange={(landingTexture) => studio.edit({ ...draft, landingTexture })} switchId="studio-field-on" />

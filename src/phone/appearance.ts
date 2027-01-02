@@ -1,7 +1,20 @@
+import { DEFAULT_REASONING_ICON, readReasoningIcon, type ReasoningIconStyle } from '../reasoningIcons.ts';
 import { applyAppearance, defaultAppearanceSettings, readAppearance, type AppearanceSettings, type AppearanceValues } from '../themes.ts';
 import { isChipStyle, type ChipStyle } from '../botChip.ts';
 import { DEFAULT_REPLY_NAMES, readReplyNames, type ReplyNames } from '../replyNames.ts';
 import { DEFAULT_THINKING_INDICATOR, readThinkingIndicator, type ThinkingIndicator } from '../thinkingMotion.ts';
+
+export const PHONE_REASONING_ICON_KEY = 'apex-deck.phone.reasoning-icon.v1';
+
+export function loadPhoneReasoningIcon(storage: Pick<Storage, 'getItem'>): ReasoningIconStyle {
+  try { return readReasoningIcon(storage.getItem(PHONE_REASONING_ICON_KEY)); }
+  catch { return DEFAULT_REASONING_ICON; }
+}
+
+export function savePhoneReasoningIcon(storage: Pick<Storage, 'setItem'>, value: ReasoningIconStyle): boolean {
+  try { storage.setItem(PHONE_REASONING_ICON_KEY, value); return true; }
+  catch { return false; }
+}
 
 export const PHONE_CHIP_STYLE_KEY = 'apex-deck.phone.chip-style.v1';
 

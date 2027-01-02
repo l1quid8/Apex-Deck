@@ -42,6 +42,19 @@ test('phone Settings previews chip styles and restores the selected style after 
           assert.equal(await run('document.documentElement.scrollWidth <= innerWidth'),true,'no page overflow');
         }
         await run('[...document.querySelectorAll(".ph-chip-preview [role=radio]")].find(b=>b.textContent.includes("Ticket")).click()');
+        const preview="document.querySelector('.reasoning-picker .effort-thumb svg').dataset.icon";
+        assert.equal(await run(preview),'chess');
+        const icons=['chess','brain','dot','linked-dots','branches','pulse'];
+        assert.deepEqual(await run("[...document.querySelectorAll('.reasoning-choices svg')].map(s=>s.dataset.icon)"),icons);
+        for (const icon of icons) {
+          await run("document.querySelector('.reasoning-choices [data-icon="+icon+"]').closest('button').click()");
+          await wait(preview+"==='"+icon+"'");
+          if (['linked-dots','branches','pulse'].includes(icon)) {
+            assert.equal(await run("getComputedStyle(document.querySelector('.reasoning-picker .effort-thumb')).backgroundImage"),'none','no opaque patch on glass');
+            assert.notEqual(await run("getComputedStyle(document.querySelector('.reasoning-picker .effort-fill')).clipPath"),'none','the rail stops at the line icon');
+          }
+          assert.equal(await run("document.querySelector('.reasoning-choices [aria-pressed=true] svg').dataset.icon"),icon);
+        }
         const names='[aria-label="Name on replies"] [role=radio]';
         assert.equal(await run("document.querySelector('"+names+"[aria-checked=true]').textContent"),'Agent name','replies start with agent names');
         await run("[...document.querySelectorAll('"+names+"')].find(b=>b.textContent==='Both').click()");
@@ -54,6 +67,7 @@ test('phone Settings previews chip styles and restores the selected style after 
         await run('[...document.querySelectorAll(".ph-preference")].find(b=>b.textContent.includes("Appearance")).click()');
         await wait('!!document.querySelector(".ph-chip-preview [role=radio][aria-checked=true]")');
         assert.equal(await run('document.querySelector(".ph-chip-preview [role=radio][aria-checked=true]").textContent.replace("✓", "").trim()'),'Ticket');
+        assert.equal(await run(preview),'pulse','reasoning icon survives a phone reload');
         assert.equal(await run("document.querySelector('"+names+"[aria-checked=true]').textContent"),'Both','the name choice survives a reload');
         win.destroy();app.exit(0);
       }catch(error){console.error(error.stack);app.exit(1);}});

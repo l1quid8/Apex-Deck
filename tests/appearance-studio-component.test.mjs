@@ -48,11 +48,16 @@ test('Chips & effects and Share follow the draft rules', { timeout: 200000 }, as
     assert.ok(ends.length>=5,'the field and thinking rows are there');
     assert.deepEqual(ends.filter(gap=>gap!==0),[],'every control ends on the same edge');
     assert.equal(await run("document.querySelectorAll('.studio-panel small').length"),0,'no notes beside the controls');
+    await run("document.querySelector('.reasoning-choices [data-icon=branches]').closest('button').click()"); await frame();
+    assert.equal(await run("document.querySelector('.reasoning-picker .effort-thumb svg').dataset.icon"),'branches');
+    assert.equal(await run("document.querySelector('.reasoning-picker input').getBoundingClientRect().height"),44);
     await run("document.querySelector('#studio-chip-effort').click()"); await frame();
     await run("[...document.querySelectorAll('.chip-style-name')].find(b=>b.textContent.includes('Stamp')).click()"); await frame();
     await run("document.querySelector('#studio-field-on').click()"); await frame();
     await sleep(120);
     let s=await stored();
+    assert.equal(s.appearanceDraft.reasoningIcon,'branches','reasoning edits go to the draft');
+    assert.equal(s.reasoningIcon,'chess','the applied icon stays unchanged');
     assert.equal(s.appearanceDraft.botChips.effort,false,'chip edits go to the draft');
     assert.equal(s.appearanceDraft.botChips.style,'stamp');
     assert.equal(s.appearanceDraft.landingTexture.enabled,false,'field edits go to the draft');

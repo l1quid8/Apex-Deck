@@ -94,6 +94,7 @@ export const CATALOG_ENTRIES: CatalogEntry[] = [
   { id: 'rainbow-speed', section: 'appearance', label: 'Rainbow speed', keywords: ['rainbow','speed','hues','cycle'], scope: 'all', scopeLabel: SCOPE_LABEL.all, anchorId: 'rainbow-speed', advanced: true },
   { id: 'ripple-shape', section: 'appearance', label: 'Third-click ripple shape', keywords: ['ripple','diamond','circle','logo','shape','click'], scope: 'all', scopeLabel: SCOPE_LABEL.all, anchorId: 'ripple-shape', advanced: true },
   { id: 'chips', section: 'appearance', label: 'Agent chip style', keywords: ['chips','bot','agent','style','effort','usage','classic','dashed','tinted','stamp','stack','mono','ticket','keycap','tab','ledger','terminal','tiles'], scope: 'all', scopeLabel: SCOPE_LABEL.all, anchorId: 'chips' },
+  { id: 'reasoning-icon', section: 'appearance', label: 'Reasoning icon', keywords: ['effort','slider','chess','brain','dot','linked dots','branches','pulse'], scope: 'all', scopeLabel: SCOPE_LABEL.all, anchorId: 'reasoning-icon' },
   { id: 'effort', section: 'appearance', label: 'Show effort', keywords: ['effort','thinking'], scope: 'all', scopeLabel: SCOPE_LABEL.all, anchorId: 'effort' },
   { id: 'usage', section: 'appearance', label: 'Show usage', keywords: ['usage','context','plan'], scope: 'all', scopeLabel: SCOPE_LABEL.all, anchorId: 'usage' },
   { id: 'saved-skins', section: 'appearance', label: 'Save named preset', keywords: ['save','skin','preset','name','gallery'], scope: 'all', scopeLabel: SCOPE_LABEL.all, anchorId: 'saved-skins', advanced: true },
@@ -256,6 +257,6 @@ export const STUDIO_ANCHORS: Record<string, { tab: StudioTab; control?: string }
   edges: { tab: "material" }, glow: { tab: "material" }, frost: { tab: "material" }, surface: { tab: "material" }, backdrop: { tab: "material" }, flat: { tab: "material" },
   effects: { tab: "material", control: "pattern" }, "match-accent": { tab: "material", control: "glow-colors" }, "glow-count": { tab: "material" }, "glow-colors": { tab: "material" }, "glow-size": { tab: "material" },
   "field-enable": { tab: "details", control: "field" }, "field-color": { tab: "details", control: "field" }, "rainbow-speed": { tab: "details", control: "field" }, "ripple-shape": { tab: "details", control: "field" },
-  chips: { tab: "details" }, effort: { tab: "details" }, usage: { tab: "details" },
+  "reasoning-icon": { tab: "details" }, chips: { tab: "details" }, effort: { tab: "details" }, usage: { tab: "details" },
   "saved-skins": { tab: "customize", control: "preset" }, "skin-transfer": { tab: "share", control: "transfer" }, "ai-prompt": { tab: "share" },
 };

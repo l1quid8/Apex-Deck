@@ -7,6 +7,7 @@ import type { DashboardDestination, DashRow } from "./dashboardModel";
 import type { ServerChoice } from "./PreviewPane";
 import type { LandingTextureSettings } from "./settings";
 import type { ReplyNames } from "./replyNames";
+import type { ReasoningIconStyle } from "./reasoningIcons";
 import type { ThinkingIndicator } from "./thinkingMotion";
 import type { AppearanceValues, AppearanceSettings } from "./themes";
 import type { Access, AgentInfo, Pane, ParticipantConfig, RoomOptions } from "./types";
@@ -46,6 +47,7 @@ export interface ChatBundle {
   chipParts: ChipParts;
   landingTexture: LandingTextureSettings;
   thinkingIndicator: ThinkingIndicator;
+  reasoningIcon: ReasoningIconStyle;
   workingPhrases?: readonly string[];
   /** Settings → General "Run buttons on code". */
   codeRunButtons: boolean;
