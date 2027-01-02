@@ -1657,6 +1657,9 @@
 .ph-term-sheet h4 { margin: 14px 2px 5px; color: var(--muted); font-size: 11px; font-weight: 600; }
 .ph-term-action { display: block; width: 100%; min-height: 48px; padding: 12px 3px; border: 0; border-bottom: 1px solid var(--line); background: transparent; color: var(--text); text-align: left; font: inherit; }
 .ph-term-action.danger { color: #ef6363; }
+.ph-term-action:disabled { opacity: .5; }
+.ph-term-ask, .ph-term-problem { margin: 10px 3px; font-size: 14px; line-height: 1.5; overflow-wrap: anywhere; }
+.ph-term-problem { color: var(--amber); }
 .ph-term-notice { flex: none; min-height: 44px; max-height: 20dvh; overflow: auto; overflow-wrap: anywhere; padding: 8px; border: 0; border-radius: 8px; background: var(--panel-2); color: var(--text); }
 .ph-term-root .ph-term-row { cursor: pointer; }
 .ph-term-root .ph-term-row.disabled { cursor: default; }

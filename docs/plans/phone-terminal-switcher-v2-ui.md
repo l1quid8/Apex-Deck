@@ -204,7 +204,12 @@ Code tab state: `codeView: { kind: "home" } | { kind: "terminal", machineId, id 
    - Rename → inline text field in the sheet (no `prompt()`), Save calls `ptyRename`.
    - Copy last output → the last 200 lines of the xterm buffer if it's the attached terminal,
      else the stripped `tail`; via the existing `writeClipboard` helper; notice "Copied".
-   - End terminal (red) → `ptyKill`, notice "Ended <name>".
+   - End terminal (red) → for a running terminal the menu first asks "End <name> on <machine>?
+     Whatever is running in it will stop." with End terminal and, at the bottom, Keep it running.
+     A finished terminal gets no question. Confirm → `ptyKill` (one request per machine and
+     terminal, "Ending…" while it waits), notice "Ended <name>". Failures show in the menu, or as
+     the notice if the menu has closed. If the connection drops midway, say it may have ended and
+     refresh the list before allowing another try.
 6. **Code tab**: hold (500 ms, existing `bind` helper) opens the sheet from any tab. Tap: when
    already on Code home and `lastTerminal` exists, open it; otherwise go to Code (home or the
    last terminal view, whichever it was showing). Amber dot on the tab when any eligible
