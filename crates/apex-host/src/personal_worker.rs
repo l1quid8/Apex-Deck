@@ -3715,12 +3715,17 @@ fn human_grounded_memory(asked: &str, fact: &ProposedFact, identity_tokens: &[St
 fn apply_memory(assistant: &mut PersonalAssistant, remember: &[ProposedFact], forget: &[String], event_id: &str, at: u64) {
     let mut said = Vec::new();
     for id in forget.iter().take(20) {
-        if let Some(fact) = assistant.facts.iter_mut().find(|f| &f.id == id && f.deleted_at.is_none()) {
-            fact.deleted_at = Some(at);
+        // Forgetting any version forgets every linked one.
+        let chain = crate::memory_lifecycle::correction_chain(id,
+            assistant.facts.iter().map(|f| (f.id.as_str(), f.superseded_by.as_deref())));
+        let mut changed = false;
+        for fact in assistant.facts.iter_mut().filter(|f| chain.contains(&f.id) && (f.deleted_at.is_none() || !f.text.is_empty())) {
+            fact.deleted_at.get_or_insert(at);
             // Forgetting removes the words, not just the flag.
             fact.text.clear();
-            said.push("forgot one thing".to_owned());
+            changed = true;
         }
+        if changed { said.push("forgot one thing".to_owned()); }
     }
     let message_id = assistant.messages.iter().rev().find(|m| m.event_id.as_deref() == Some(event_id) && m.role == "human").map(|m| m.id.clone());
     for proposed in remember.iter().take(10) {
