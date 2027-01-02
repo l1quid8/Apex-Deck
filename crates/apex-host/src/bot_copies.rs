@@ -862,40 +862,497 @@ fn snapshot_copy(project_data: &Path, copy: &BotCopy, git_dir: &Path, base: &str
     Ok((left.is_empty() && !switching).then_some(snapshot))
 }
 
-/// Write `entry`'s new side to `path` under `dir`, or remove the file there.
-fn put_entry(project_data: &Path, root: &Path, dir: &Path, path: &str, entry: &DiffEntry) -> Result<(), String> {
-    let target = dir.join(path);
-    if entry.status == 'D' {
-        if target.exists() || target.is_symlink() {
-            std::fs::remove_file(&target)
-                .map_err(|e| format!("Could not remove {}: {e}", target.display()))?;
+/// How a path looks on disk, to notice that someone changed it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Look {
+    Missing,
+    File { len: u64, hash: u64, mode: u32 },
+    Link(PathBuf),
+    Folder,
+    Other,
+}
+
+fn metadata_of(path: &Path) -> Result<Option<std::fs::Metadata>, String> {
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) => Ok(Some(meta)),
+        Err(e) if matches!(e.kind(), std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory) => Ok(None),
+        Err(e) => Err(format!("Cannot inspect {}: {e}", path.display())),
+    }
+}
+
+fn look(path: &Path) -> Result<Look, String> {
+    use std::hash::Hasher;
+    use std::io::Read;
+    let Some(meta) = metadata_of(path)? else { return Ok(Look::Missing) };
+    let unreadable = |e: std::io::Error| format!("Could not read {}: {e}", path.display());
+    if meta.file_type().is_symlink() {
+        return std::fs::read_link(path).map(Look::Link).map_err(unreadable);
+    }
+    if meta.is_dir() {
+        return Ok(Look::Folder);
+    }
+    if !meta.is_file() {
+        return Ok(Look::Other);
+    }
+    let mut file = std::fs::File::open(path).map_err(unreadable)?;
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    let mut buffer = vec![0; 64 << 10];
+    loop {
+        match file.read(&mut buffer).map_err(unreadable)? {
+            0 => break,
+            n => hasher.write(&buffer[..n]),
         }
-        return Ok(());
     }
-    let bytes = get_blob(project_data, root, &entry.new_sha)?;
-    if let Some(parent) = target.parent() {
-        std::fs::create_dir_all(parent).map_err(|e| format!("Could not create dir: {e}"))?;
-    }
-    if target.exists() || target.is_symlink() {
-        std::fs::remove_file(&target)
-            .map_err(|e| format!("Could not remove existing {}: {e}", target.display()))?;
-    }
-    if entry.new_mode == "120000" {
-        let link_target = String::from_utf8(bytes)
-            .map_err(|e| format!("Invalid utf-8 in symlink {}: {e}", target.display()))?;
-        file_symlink(Path::new(&link_target), &target)
-            .map_err(|e| format!("Could not symlink {}: {e}", target.display()))?;
-    } else {
-        std::fs::write(&target, bytes)
-            .map_err(|e| format!("Could not write {}: {e}", target.display()))?;
-        #[cfg(unix)]
-        if entry.new_mode == "100755" {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o755))
-                .map_err(|e| format!("Could not set permissions on {}: {e}", target.display()))?;
+    #[cfg(unix)]
+    let mode = std::os::unix::fs::PermissionsExt::mode(&meta.permissions());
+    #[cfg(not(unix))]
+    let mode = u32::from(meta.permissions().readonly());
+    Ok(Look::File { len: meta.len(), hash: hasher.finish(), mode })
+}
+
+/// The folders above a Git path, outermost first.
+fn parents(path: &str) -> impl Iterator<Item = &str> {
+    path.match_indices('/').map(|(end, _)| &path[..end])
+}
+
+/// `look` that never reads through a link or a file standing where a folder was.
+fn look_in(dir: &Path, path: &str) -> Result<Look, String> {
+    for parent in parents(path) {
+        if !metadata_of(&dir.join(parent))?.is_some_and(|m| m.is_dir()) {
+            return Ok(Look::Missing);
         }
     }
+    look(&dir.join(path))
+}
+
+/// `path` as the disk spells it, which differs where the disk ignores capitals.
+fn real_path(dir: &Path, path: &str) -> String {
+    let mut real: Vec<String> = Vec::new();
+    let mut folder = dir.to_path_buf();
+    for name in path.split('/') {
+        let names: Vec<String> = std::fs::read_dir(&folder)
+            .map(|entries| entries.flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect())
+            .unwrap_or_default();
+        let found = names.iter().find(|n| *n == name)
+            .or_else(|| names.iter().find(|n| n.to_lowercase() == name.to_lowercase()))
+            .map_or(name, String::as_str)
+            .to_string();
+        folder.push(&found);
+        real.push(found);
+    }
+    real.join("/")
+}
+
+/// Whether a file stands where `path` needs a folder, or a folder where it
+/// needs a file.
+fn in_the_way(dir: &Path, path: &str) -> Result<bool, String> {
+    for parent in parents(path) {
+        if metadata_of(&dir.join(parent))?.is_some_and(|m| !m.is_dir()) {
+            return Ok(true);
+        }
+    }
+    Ok(metadata_of(&dir.join(path))?.is_some_and(|m| m.is_dir()))
+}
+
+/// Copy a file to a name that must be free, with its permissions and time.
+fn copy_new(from: &Path, to: &Path) -> std::io::Result<()> {
+    let mut source = std::fs::File::open(from)?;
+    let mut target = std::fs::OpenOptions::new().write(true).create_new(true).open(to)?;
+    let copied = (|| {
+        std::io::copy(&mut source, &mut target)?;
+        let meta = source.metadata()?;
+        let _ = target.set_modified(meta.modified()?);
+        target.set_permissions(meta.permissions())
+    })();
+    if copied.is_err() {
+        drop(target);
+        let _ = std::fs::remove_file(to);
+    }
+    copied
+}
+
+/// Give `to` the file or link at `from`, never over anything already there.
+fn place(from: &Path, to: &Path) -> std::io::Result<()> {
+    if std::fs::symlink_metadata(from)?.file_type().is_symlink() {
+        return file_symlink(&std::fs::read_link(from)?, to);
+    }
+    match std::fs::hard_link(from, to) {
+        // Another drive, or a disk without hard links.
+        Err(e) if e.kind() != std::io::ErrorKind::AlreadyExists => copy_new(from, to),
+        linked => linked,
+    }
+}
+
+/// Move to a free name, which may be on another drive.
+fn move_aside(from: &Path, to: &Path) -> std::io::Result<()> {
+    match std::fs::rename(from, to) {
+        Err(e) if e.kind() == std::io::ErrorKind::CrossesDevices => {
+            place(from, to)?;
+            std::fs::remove_file(from).inspect_err(|_| {
+                let _ = std::fs::remove_file(to);
+            })
+        }
+        moved => moved,
+    }
+}
+
+#[cfg(test)]
+type StepHook = Box<dyn FnMut(&str) -> Result<(), String>>;
+#[cfg(test)]
+thread_local!(static BEFORE_STEP: std::cell::RefCell<Option<StepHook>> = Default::default());
+
+/// Tests stop or edit files here, between the checks and each change.
+fn before_step(_path: &str) -> Result<(), String> {
+    #[cfg(test)]
+    BEFORE_STEP.with(|hook| hook.borrow_mut().as_mut().map_or(Ok(()), |hook| hook(_path)))?;
     Ok(())
+}
+
+struct Change {
+    /// The prepared file; none for a removal.
+    new: Option<PathBuf>,
+    adds: bool,
+    old_mode: String,
+    saw: Look,
+    in_place: bool,
+}
+
+enum Step {
+    MovedAside(String),
+    Placed(String, Look),
+    MadeFolder(String),
+    RemovedFolder(String, std::fs::Permissions),
+}
+
+/// Changes to the files of `dir` that all happen or are all undone. New files
+/// are prepared, and originals set aside, in a folder inside the project's Git
+/// folder, which is deleted only once nothing in it is needed.
+struct Swap<'a> {
+    project_data: &'a Path,
+    root: &'a Path,
+    dir: &'a Path,
+    folder: Option<PathBuf>,
+    changes: std::collections::BTreeMap<String, Change>,
+    done: Vec<Step>,
+    keep: bool,
+}
+
+impl Drop for Swap<'_> {
+    fn drop(&mut self) {
+        if let Some(folder) = self.folder.as_ref().filter(|_| !self.keep) {
+            let _ = std::fs::remove_dir_all(folder);
+        }
+    }
+}
+
+impl<'a> Swap<'a> {
+    fn new(project_data: &'a Path, root: &'a Path, dir: &'a Path) -> Self {
+        Self { project_data, root, dir, folder: None, changes: Default::default(), done: Vec::new(), keep: false }
+    }
+
+    fn folder(&mut self) -> Result<PathBuf, String> {
+        if let Some(folder) = &self.folder {
+            return Ok(folder.clone());
+        }
+        let git_dir = PathBuf::from(run_git(self.project_data, self.root, &[], &["rev-parse", "--absolute-git-dir"])?);
+        let failed = |e: std::io::Error| format!("Could not make a folder to prepare files in: {e}");
+        let folder = loop {
+            let folder = git_dir.join(format!("apex-swap-{}-{}", std::process::id(), SNAPSHOT_INDEX_SEQ.fetch_add(1, Ordering::Relaxed)));
+            match std::fs::create_dir(&folder) {
+                Ok(()) => break folder,
+                // Originals an earlier run kept are never reused.
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(e) => return Err(failed(e)),
+            }
+        };
+        self.folder = Some(folder.clone());
+        std::fs::create_dir(folder.join("new")).map_err(failed)?;
+        std::fs::create_dir(folder.join("old")).map_err(failed)?;
+        Ok(folder)
+    }
+
+    fn add(&mut self, path: &str, new: Option<PathBuf>, adds: bool, old_mode: &str) {
+        let change = Change { new, adds, old_mode: old_mode.to_string(), saw: Look::Missing, in_place: false };
+        self.changes.insert(path.to_string(), change);
+    }
+
+    fn prepared(&mut self) -> Result<PathBuf, String> {
+        Ok(self.folder()?.join("new").join(self.changes.len().to_string()))
+    }
+
+    /// Take `entry`'s new side for `path`, or its removal.
+    fn put_entry(&mut self, path: &str, entry: &DiffEntry) -> Result<(), String> {
+        if entry.status == 'D' {
+            self.add(path, None, false, &entry.old_mode);
+            return Ok(());
+        }
+        let bytes = get_blob(self.project_data, self.root, &entry.new_sha)?;
+        let staged = self.prepared()?;
+        let failed = |e: std::io::Error| format!("Could not prepare {path}: {e}");
+        if entry.new_mode == "120000" {
+            let target = String::from_utf8(bytes).map_err(|e| format!("Invalid utf-8 in symlink {path}: {e}"))?;
+            file_symlink(Path::new(&target), &staged).map_err(failed)?;
+        } else {
+            std::fs::write(&staged, bytes).map_err(failed)?;
+            #[cfg(unix)]
+            if entry.new_mode == "100755" {
+                use std::os::unix::fs::PermissionsExt;
+                std::fs::set_permissions(&staged, std::fs::Permissions::from_mode(0o755)).map_err(failed)?;
+            }
+        }
+        self.add(path, Some(staged), entry.status == 'A', &entry.old_mode);
+        Ok(())
+    }
+
+    /// New contents for the file at `path`, keeping its permissions.
+    fn rewrite(&mut self, path: &str, bytes: &[u8]) -> Result<(), String> {
+        let staged = self.prepared()?;
+        std::fs::write(&staged, bytes)
+            .and_then(|()| std::fs::set_permissions(&staged, std::fs::metadata(self.dir.join(path))?.permissions()))
+            .map_err(|e| format!("Could not prepare {path}: {e}"))?;
+        self.add(path, Some(staged), false, "100644");
+        Ok(())
+    }
+
+    /// Make every change, or none. `false`, with nothing changed, when
+    /// `unchanged` says the files moved on since the changes were worked out.
+    fn run(mut self, unchanged: impl FnOnce() -> Result<bool, String>) -> Result<bool, String> {
+        for (path, change) in &mut self.changes {
+            change.saw = look_in(self.dir, path)?;
+        }
+        if !unchanged()? {
+            return Ok(false);
+        }
+        self.check_the_way()?;
+        self.keep = true;
+        let Err(cause) = self.apply() else {
+            self.keep = false;
+            return Ok(true);
+        };
+        if self.undo() {
+            self.keep = false;
+            return Err(cause);
+        }
+        // Only the originals stay: a prepared file is a hard link to the one
+        // placed from it, which may still be in the working files.
+        if let Some(folder) = &self.folder {
+            let _ = std::fs::remove_dir_all(folder.join("new"));
+        }
+        let originals = self.folder.as_deref().unwrap_or(self.dir).join("old");
+        Err(format!(
+            "{cause}. Deck couldn't put everything back; your original files are in {}",
+            crate::assistant_git::external_path(&originals).display()
+        ))
+    }
+
+    /// Refuse, before anything changes, what these changes would have to
+    /// destroy or write through.
+    fn check_the_way(&mut self) -> Result<(), String> {
+        let dir = self.dir;
+        let removed: HashSet<String> = self.changes.iter().filter(|(_, c)| c.new.is_none()).map(|(p, _)| p.clone()).collect();
+        let goes = |path: &str| removed.contains(path) || removed.contains(&real_path(dir, path));
+        let unexpected = |path: &str| format!("{path}: an ignored or unexpected file is in the way");
+        'changes: for (path, change) in &mut self.changes {
+            for parent in parents(path) {
+                let Some(meta) = metadata_of(&dir.join(parent))? else { continue 'changes };
+                if meta.is_dir() {
+                    continue;
+                }
+                let link = meta.file_type().is_symlink();
+                // A removal below a file has nothing left to remove.
+                if goes(parent) || (!link && change.new.is_none()) {
+                    continue 'changes;
+                }
+                return Err(if link { format!("{parent}: a folder link is in the way") } else { unexpected(parent) });
+            }
+            let Some(new) = &change.new else { continue };
+            let Some(meta) = metadata_of(&dir.join(path))? else { continue };
+            if meta.is_dir() {
+                let mut folders = vec![real_path(dir, path)];
+                while let Some(folder) = folders.pop() {
+                    let failed = |e: std::io::Error| format!("Could not read folder {folder}: {e}");
+                    for entry in std::fs::read_dir(dir.join(&folder)).map_err(failed)? {
+                        let entry = entry.map_err(failed)?;
+                        let inside = format!("{folder}/{}", entry.file_name().to_string_lossy());
+                        if entry.file_type().map_err(failed)?.is_dir() {
+                            folders.push(inside);
+                        } else if !removed.contains(&inside) {
+                            return Err(unexpected(&inside));
+                        }
+                    }
+                }
+                continue;
+            }
+            if goes(path) {
+                continue;
+            }
+            if change.adds {
+                // Already what it should be: there is nothing to replace.
+                change.in_place = match (&change.saw, look(new)?) {
+                    (Look::File { len, hash, .. }, Look::File { len: new_len, hash: new_hash, .. }) => (*len, *hash) == (new_len, new_hash),
+                    (saw, new) => *saw == new,
+                };
+                if !change.in_place {
+                    return Err(unexpected(path));
+                }
+            } else if meta.file_type().is_symlink() && change.old_mode != "120000" {
+                return Err(format!("{path}: a link is in the way"));
+            }
+        }
+        Ok(())
+    }
+
+    fn apply(&mut self) -> Result<(), String> {
+        let changes = std::mem::take(&mut self.changes);
+        let changed = |path: &str| format!("{path} changed while Deck was copying");
+        let mut removals: Vec<_> = changes.iter().filter(|(_, c)| c.new.is_none()).collect();
+        removals.sort_by_key(|(path, _)| std::cmp::Reverse(path.matches('/').count()));
+        // Folders the removals may have emptied, by their name without capitals.
+        let mut emptied = HashMap::new();
+        for (path, change) in removals {
+            before_step(path)?;
+            if look_in(self.dir, path)? != change.saw {
+                return Err(changed(path));
+            }
+            if matches!(change.saw, Look::File { .. } | Look::Link(_)) {
+                self.set_aside(path, &change.saw)?;
+                emptied.extend(parents(path).map(|parent| (parent.to_lowercase(), parent.to_string())));
+            }
+        }
+        for (path, change) in &changes {
+            let Some(new) = change.new.as_ref().filter(|_| !change.in_place) else { continue };
+            before_step(path)?;
+            for parent in parents(path) {
+                let folder = self.dir.join(parent);
+                if let Some(meta) = metadata_of(&folder)? {
+                    if !meta.is_dir() {
+                        return Err(changed(parent));
+                    }
+                    // A folder renamed only in its capitals is made again,
+                    // unless it holds anything the removals did not empty.
+                    let Some(old) = emptied.get(&parent.to_lowercase()).filter(|old| *old != parent) else { continue };
+                    if real_path(self.dir, parent) != *old || !self.holds_only(old, &emptied)? {
+                        continue;
+                    }
+                    self.remove_empty(old)?;
+                }
+                std::fs::create_dir(&folder).map_err(|e| format!("Could not create folder {parent}: {e}"))?;
+                self.done.push(Step::MadeFolder(parent.to_string()));
+            }
+            let target = self.dir.join(path);
+            if metadata_of(&target)?.is_some_and(|m| m.is_dir()) {
+                let real = real_path(self.dir, path);
+                self.remove_empty(&real)?;
+            }
+            let expected = match change.saw {
+                Look::File { .. } | Look::Link(_) if !change.adds => change.saw.clone(),
+                _ => Look::Missing,
+            };
+            if look(&target)? != expected {
+                return Err(changed(path));
+            }
+            if expected != Look::Missing {
+                self.set_aside(path, &expected)?;
+            }
+            let placed = look(new)?;
+            place(new, &target).map_err(|e| format!("Could not write {path}: {e}"))?;
+            self.done.push(Step::Placed(path.clone(), placed));
+        }
+        Ok(())
+    }
+
+    fn set_aside(&mut self, path: &str, saw: &Look) -> Result<(), String> {
+        let aside = self.folder()?.join("old").join(path);
+        let failed = |e: std::io::Error| format!("Could not move {path} aside: {e}");
+        if let Some(parent) = aside.parent() {
+            std::fs::create_dir_all(parent).map_err(failed)?;
+        }
+        move_aside(&self.dir.join(path), &aside).map_err(failed)?;
+        self.done.push(Step::MovedAside(path.to_string()));
+        // An edit made just before the move came along with the file.
+        if look(&aside)? != *saw {
+            return Err(format!("{path} changed while Deck was copying"));
+        }
+        Ok(())
+    }
+
+    /// Whether all that is in the folder at `path` is folders in `emptied`.
+    fn holds_only(&self, path: &str, emptied: &HashMap<String, String>) -> Result<bool, String> {
+        let failed = |e: std::io::Error| format!("Could not read folder {path}: {e}");
+        for entry in std::fs::read_dir(self.dir.join(path)).map_err(failed)? {
+            let entry = entry.map_err(failed)?;
+            let inside = format!("{path}/{}", entry.file_name().to_string_lossy());
+            if !entry.file_type().map_err(failed)?.is_dir()
+                || !emptied.contains_key(&inside.to_lowercase())
+                || !self.holds_only(&inside, emptied)?
+            {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
+    /// Remove a folder that holds nothing but empty folders.
+    fn remove_empty(&mut self, path: &str) -> Result<(), String> {
+        let folder = self.dir.join(path);
+        let failed = |e: std::io::Error| format!("Could not remove folder {path}: {e}");
+        let permissions = std::fs::symlink_metadata(&folder).map_err(failed)?.permissions();
+        for entry in std::fs::read_dir(&folder).map_err(failed)? {
+            let entry = entry.map_err(failed)?;
+            if entry.file_type().map_err(failed)?.is_dir() {
+                self.remove_empty(&format!("{path}/{}", entry.file_name().to_string_lossy()))?;
+            }
+        }
+        std::fs::remove_dir(&folder).map_err(failed)?;
+        self.done.push(Step::RemovedFolder(path.to_string(), permissions));
+        Ok(())
+    }
+
+    /// Undo in reverse, never over a newer edit. `false` when something could
+    /// not be put back.
+    fn undo(&mut self) -> bool {
+        let mut complete = true;
+        while let Some(step) = self.done.pop() {
+            complete &= match step {
+                Step::Placed(path, placed) => match look_in(self.dir, &path) {
+                    Ok(now) if now == placed => std::fs::remove_file(self.dir.join(&path)).is_ok(),
+                    now => now == Ok(Look::Missing),
+                },
+                Step::MovedAside(path) => self.put_back(&path),
+                Step::MadeFolder(path) => {
+                    // One that has since gained files stays.
+                    let _ = std::fs::remove_dir(self.dir.join(path));
+                    true
+                }
+                Step::RemovedFolder(path, permissions) => {
+                    let folder = self.dir.join(path);
+                    match std::fs::create_dir(&folder) {
+                        Ok(()) => std::fs::set_permissions(&folder, permissions).is_ok(),
+                        Err(_) => std::fs::symlink_metadata(&folder).is_ok_and(|m| m.is_dir()),
+                    }
+                }
+            };
+        }
+        complete
+    }
+
+    fn put_back(&self, path: &str) -> bool {
+        let Some(folder) = &self.folder else { return false };
+        let (aside, target) = (folder.join("old").join(path), self.dir.join(path));
+        let real_parents = parents(path).all(|p| std::fs::symlink_metadata(self.dir.join(p)).is_ok_and(|m| m.is_dir()));
+        if !real_parents || !matches!(look(&target), Ok(Look::Missing)) {
+            return false;
+        }
+        // A link is moved whole: not every system can make it again.
+        if std::fs::symlink_metadata(&aside).is_ok_and(|m| m.file_type().is_symlink()) {
+            return move_aside(&aside, &target).is_ok();
+        }
+        let back = place(&aside, &target).is_ok();
+        if back {
+            let _ = std::fs::remove_file(&aside);
+        }
+        back
+    }
 }
 
 /// Remember the copy as merged while the project check runs in it.
@@ -917,16 +1374,15 @@ fn end_check(project_data: &Path, copy: &BotCopy) -> Result<(), String> {
     let changed = diff_trees(project_data, &copy.root, &now, &snapshot)?;
     #[cfg(windows)]
     check_windows_materialization(&changed)?;
-    // Removals first: the check may have put a file where a folder was.
-    for removing in [true, false] {
-        for (path, entry) in &changed {
-            if (entry.status == 'D') != removing || SHARED_SHORTCUT_PATHS.contains(&path.as_str()) || path.starts_with("node_modules/")
-                || entry.old_mode == "160000" || entry.new_mode == "160000" {
-                continue;
-            }
-            put_entry(project_data, &copy.root, &copy.work, path, entry)?;
+    let mut swap = Swap::new(project_data, &copy.root, &copy.work);
+    for (path, entry) in &changed {
+        if SHARED_SHORTCUT_PATHS.contains(&path.as_str()) || path.starts_with("node_modules/")
+            || entry.old_mode == "160000" || entry.new_mode == "160000" {
+            continue;
         }
+        swap.put_entry(path, entry)?;
     }
+    swap.run(|| Ok(true))?;
     run_git(project_data, &copy.root, &[], &["update-ref", "-d", &checking]).map(|_| ())
 }
 
@@ -1002,6 +1458,7 @@ pub fn merge_main_into_copy(project_data: &Path, copy: &BotCopy) -> Result<FoldO
     }
 
     let mut conflicts = Vec::new();
+    let mut swap = Swap::new(project_data, &root, work);
 
     for path in &all_paths {
         if SHARED_SHORTCUT_PATHS.contains(&path.as_str()) || path.starts_with("node_modules/") {
@@ -1014,7 +1471,7 @@ pub fn merge_main_into_copy(project_data: &Path, copy: &BotCopy) -> Result<FoldO
             if m.old_mode == "160000" || m.new_mode == "160000" {
                 continue;
             }
-            put_entry(project_data, &root, work, path, m)?;
+            swap.put_entry(path, m)?;
         } else if let (None, Some(_c)) = (m_opt, c_opt) {
             continue;
         } else if let (Some(m), Some(c)) = (m_opt, c_opt) {
@@ -1029,6 +1486,11 @@ pub fn merge_main_into_copy(project_data: &Path, copy: &BotCopy) -> Result<FoldO
                 continue;
             }
             if m.status == 'D' || c.status == 'D' {
+                // There is no text to clash over when the copy made a folder
+                // of main's file, or a file of its folder.
+                if m.status != 'D' && in_the_way(work, path)? {
+                    return Err(format!("{path}: main's changes need a file or folder where the copy has the other"));
+                }
                 conflicts.push(path.clone());
                 continue;
             }
@@ -1084,17 +1546,15 @@ pub fn merge_main_into_copy(project_data: &Path, copy: &BotCopy) -> Result<FoldO
                 conflicts.push(path.clone());
                 continue;
             }
-            if let Some(parent) = target.parent() {
-                let _ = std::fs::create_dir_all(parent);
-            }
-            std::fs::write(&target, &res.stdout)
-                .map_err(|e| format!("Could not write merged file {}: {e}", target.display()))?;
+            swap.rewrite(path, &res.stdout)?;
 
             if res.status.code() != Some(0) {
                 conflicts.push(path.clone());
             }
         }
     }
+
+    swap.run(|| Ok(true))?;
 
     // Update base ref to M: work has now received M's changes (cleanly or with conflict markers)
     run_git(project_data, &root, &[], &["update-ref", &base_ref, &m_commit])?;
@@ -1147,11 +1607,6 @@ pub fn apply_copy_to_main(project_data: &Path, copy: &BotCopy, snapshot: &str) -
         &[],
         &["rev-parse", "--verify", &format!("{base_ref}^{{tree}}")],
     )?;
-    let current_main_tree = snapshot_tree_id(project_data, &root)?;
-    if current_main_tree != expected_tree {
-        return Ok(FoldOutcome::MainMoved);
-    }
-
     let base = run_git(project_data, &root, &[], &["rev-parse", "--verify", &base_ref])?;
     let diff = diff_trees(project_data, &root, &base, snapshot)?;
 
@@ -1159,6 +1614,7 @@ pub fn apply_copy_to_main(project_data: &Path, copy: &BotCopy, snapshot: &str) -
     check_windows_materialization(&diff)?;
 
     let mut files = Vec::new();
+    let mut swap = Swap::new(project_data, &root, &root);
 
     for (path, entry) in &diff {
         if SHARED_SHORTCUT_PATHS.contains(&path.as_str()) || path.starts_with("node_modules/") {
@@ -1167,61 +1623,12 @@ pub fn apply_copy_to_main(project_data: &Path, copy: &BotCopy, snapshot: &str) -
         if entry.old_mode == "160000" || entry.new_mode == "160000" {
             continue;
         }
-        let target = root.join(path);
-        if entry.status == 'D' {
-            if target.exists() || target.is_symlink() {
-                std::fs::remove_file(&target)
-                    .map_err(|e| format!("Could not remove file {}: {e}", target.display()))?;
-            }
-            files.push(path.clone());
-        } else {
-            let bytes = get_blob(project_data, &root, &entry.new_sha)?;
-            if let Some(parent) = target.parent() {
-                std::fs::create_dir_all(parent)
-                    .map_err(|e| format!("Could not create parent dir: {e}"))?;
-            }
-            let temp_name = format!(
-                "{}.tmp-fold-{}-{}",
-                target
-                    .file_name()
-                    .and_then(|n| n.to_str())
-                    .unwrap_or("file"),
-                std::process::id(),
-                SNAPSHOT_INDEX_SEQ.fetch_add(1, Ordering::Relaxed)
-            );
-            let tmp = target.with_file_name(temp_name);
-            if tmp.exists() || tmp.is_symlink() {
-                let _ = std::fs::remove_file(&tmp);
-            }
-            if entry.new_mode == "120000" {
-                let link_target = String::from_utf8(bytes).map_err(|e| {
-                    format!("Invalid utf-8 in symlink {}: {e}", target.display())
-                })?;
-                file_symlink(Path::new(&link_target), &tmp).map_err(|e| {
-                    format!("Could not create symlink at {}: {e}", tmp.display())
-                })?;
-            } else {
-                std::fs::write(&tmp, bytes)
-                    .map_err(|e| format!("Could not write to {}: {e}", tmp.display()))?;
-                #[cfg(unix)]
-                if entry.new_mode == "100755" {
-                    use std::os::unix::fs::PermissionsExt;
-                    std::fs::set_permissions(
-                        &tmp,
-                        std::fs::Permissions::from_mode(0o755),
-                    )
-                    .map_err(|e| format!("Could not set permissions on {}: {e}", tmp.display()))?;
-                }
-            }
-            std::fs::rename(&tmp, &target).map_err(|e| {
-                format!(
-                    "Could not rename {} to {}: {e}",
-                    tmp.display(),
-                    target.display()
-                )
-            })?;
-            files.push(path.clone());
-        }
+        swap.put_entry(path, entry)?;
+        files.push(path.clone());
+    }
+
+    if !swap.run(|| Ok(snapshot_tree_id(project_data, &root)? == expected_tree))? {
+        return Ok(FoldOutcome::MainMoved);
     }
 
     files.sort();
@@ -4397,5 +4804,397 @@ mod tests {
             }
             other => panic!("Expected Clean, got {:?}", other),
         }
+    }
+
+    fn commit_all(data: &Path, dir: &Path) {
+        run_git(data, dir, &[], &["add", "-A"]).unwrap();
+        run_git(data, dir, &[], &["commit", "-qm", "setup"]).unwrap();
+    }
+
+    fn put(dir: &Path, path: &str, content: &str) {
+        let path = dir.join(path);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, content).unwrap();
+    }
+
+    fn read(dir: &Path, path: &str) -> Option<String> {
+        fs::read_to_string(dir.join(path)).ok()
+    }
+
+    /// The folders a swap left inside Git's folder.
+    fn kept_folders(root: &Path) -> Vec<PathBuf> {
+        fs::read_dir(root.join(".git")).unwrap().flatten()
+            .filter(|e| e.file_name().to_string_lossy().starts_with("apex-swap-"))
+            .map(|e| e.path())
+            .collect()
+    }
+
+    fn names(dir: &Path) -> Vec<String> {
+        let mut names: Vec<String> = fs::read_dir(dir).unwrap().flatten()
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        names
+    }
+
+    struct StepGuard;
+    impl Drop for StepGuard {
+        fn drop(&mut self) {
+            BEFORE_STEP.with(|hook| *hook.borrow_mut() = None);
+        }
+    }
+
+    fn on_step(hook: impl FnMut(&str) -> Result<(), String> + 'static) -> StepGuard {
+        BEFORE_STEP.with(|slot| *slot.borrow_mut() = Some(Box::new(hook)));
+        StepGuard
+    }
+
+    /// `a` is a file; `b` is a folder with nested files.
+    fn swappable(name: &str) -> (Temp, PathBuf, PathBuf) {
+        let (tmp, root, data) = init_repo(name);
+        put(&root, "a", "a file\n");
+        put(&root, "b/c/d.txt", "deep\n");
+        put(&root, "b/e.txt", "shallow\n");
+        commit_all(&data, &root);
+        (tmp, root, data)
+    }
+
+    /// Make `a` a folder and `b` a file.
+    fn swap_kinds(dir: &Path) {
+        fs::remove_file(dir.join("a")).unwrap();
+        put(dir, "a/x/index.ts", "now a folder\n");
+        fs::remove_dir_all(dir.join("b")).unwrap();
+        put(dir, "b", "now a file\n");
+    }
+
+    fn assert_swapped(dir: &Path) {
+        assert_eq!(read(dir, "a/x/index.ts").as_deref(), Some("now a folder\n"));
+        assert_eq!(read(dir, "b").as_deref(), Some("now a file\n"));
+    }
+
+    fn assert_unswapped(dir: &Path) {
+        assert_eq!(read(dir, "a").as_deref(), Some("a file\n"));
+        assert_eq!(read(dir, "b/c/d.txt").as_deref(), Some("deep\n"));
+        assert_eq!(read(dir, "b/e.txt").as_deref(), Some("shallow\n"));
+    }
+
+    #[test]
+    fn apply_swaps_files_and_folders() {
+        let (_tmp, root, data) = swappable("swap-apply");
+        let copy = create_copy(&root, &data, "t", "b").unwrap();
+        fs::create_dir_all(root.join("b/empty/deeper")).unwrap();
+        swap_kinds(&copy.work);
+        assert!(matches!(merged_then_apply(&data, &copy).unwrap(), FoldOutcome::Clean { .. }));
+        assert_swapped(&root);
+        assert!(kept_folders(&root).is_empty());
+    }
+
+    #[test]
+    fn apply_replaces_empty_folders_with_a_new_file() {
+        let (_tmp, root, data) = init_repo("swap-empty");
+        let copy = create_copy(&root, &data, "t", "b").unwrap();
+        fs::create_dir_all(root.join("new/empty")).unwrap();
+        put(&copy.work, "new", "a file\n");
+        assert!(matches!(merged_then_apply(&data, &copy).unwrap(), FoldOutcome::Clean { .. }));
+        assert_eq!(read(&root, "new").as_deref(), Some("a file\n"));
+    }
+
+    #[test]
+    fn a_merge_swaps_files_and_folders_in_the_copy() {
+        let (_tmp, root, data) = swappable("swap-merge");
+        let copy = create_copy(&root, &data, "t", "b").unwrap();
+        fs::create_dir_all(copy.work.join("b/empty")).unwrap();
+        swap_kinds(&root);
+        assert!(matches!(merge_main_into_copy(&data, &copy).unwrap(), FoldOutcome::Clean { .. }));
+        assert_swapped(&copy.work);
+        assert!(kept_folders(&root).is_empty());
+    }
+
+    #[test]
+    fn cleaning_up_after_a_check_swaps_files_and_folders_back() {
+        let (_tmp, root, data) = swappable("swap-check");
+        let copy = create_copy(&root, &data, "t", "b").unwrap();
+        begin_check(&data, &copy, &snapshot_tree(&data, &copy.work).unwrap()).unwrap();
+        swap_kinds(&copy.work);
+        end_check(&data, &copy).unwrap();
+        assert_unswapped(&copy.work);
+        // And the other way: the agent swapped them and the check swaps back.
+        swap_kinds(&copy.work);
+        begin_check(&data, &copy, &snapshot_tree(&data, &copy.work).unwrap()).unwrap();
+        fs::remove_dir_all(copy.work.join("a")).unwrap();
+        put(&copy.work, "a", "a file\n");
+        fs::remove_file(copy.work.join("b")).unwrap();
+        fs::create_dir_all(copy.work.join("b/empty")).unwrap();
+        end_check(&data, &copy).unwrap();
+        assert_swapped(&copy.work);
+        assert!(kept_folders(&root).is_empty());
+    }
+
+    #[test]
+    fn a_merge_stops_before_touching_a_copy_with_the_other_kind() {
+        // The agent edited the file main made a folder of.
+        let (_tmp, root, data) = swappable("swap-merge-file");
+        let copy = create_copy(&root, &data, "t", "b").unwrap();
+        put(&copy.work, "a", "by the agent\n");
+        swap_kinds(&root);
+        let err = merge_main_into_copy(&data, &copy).unwrap_err();
+        assert!(err.starts_with("a:"), "{err}");
+        assert_eq!(read(&copy.work, "a").as_deref(), Some("by the agent\n"));
+        assert_eq!(read(&copy.work, "b/e.txt").as_deref(), Some("shallow\n"));
+
+        // The agent added to the folder main made a file of.
+        let (_tmp, root, data) = swappable("swap-merge-folder");
+        let copy = create_copy(&root, &data, "t", "b").unwrap();
+        put(&copy.work, "b/added.txt", "by the agent\n");
+        swap_kinds(&root);
+        let err = merge_main_into_copy(&data, &copy).unwrap_err();
+        assert!(err.contains("b/added.txt"), "{err}");
+        assert_unswapped(&copy.work);
+        assert_eq!(read(&copy.work, "b/added.txt").as_deref(), Some("by the agent\n"));
+
+        // The agent made a folder of the file main edited.
+        let (_tmp, root, data) = swappable("swap-merge-agent-folder");
+        let copy = create_copy(&root, &data, "t", "b").unwrap();
+        fs::remove_file(copy.work.join("a")).unwrap();
+        put(&copy.work, "a/mine.txt", "by the agent\n");
+        put(&root, "a", "main edit\n");
+        let err = merge_main_into_copy(&data, &copy).unwrap_err();
+        assert!(err.starts_with("a: main's changes need"), "{err}");
+        assert_eq!(read(&copy.work, "a/mine.txt").as_deref(), Some("by the agent\n"));
+    }
+
+    #[test]
+    fn a_failure_partway_puts_everything_back() {
+        let (_tmp, root, data) = swappable("swap-partway");
+        put(&root, "z.txt", "z\n");
+        commit_all(&data, &root);
+        let copy = create_copy(&root, &data, "t", "b").unwrap();
+        fs::create_dir_all(root.join("b/empty/deeper")).unwrap();
+        swap_kinds(&copy.work);
+        put(&copy.work, "made/new.txt", "new\n");
+        put(&copy.work, "z.txt", "z changed\n");
+        let reached = std::rc::Rc::new(std::cell::Cell::new(false));
+        let seen = reached.clone();
+        let check_root = root.clone();
+        let _hook = on_step(move |path| {
+            if path != "z.txt" {
+                return Ok(());
+            }
+            seen.set(check_root.join("made/new.txt").exists() && check_root.join("b").is_file());
+            Err("stopped partway".into())
+        });
+        assert_eq!(merged_then_apply(&data, &copy).unwrap_err(), "stopped partway");
+        assert!(reached.get(), "the earlier changes were made before it stopped");
+        assert_unswapped(&root);
+        assert!(root.join("b/empty/deeper").is_dir());
+        assert_eq!(read(&root, "z.txt").as_deref(), Some("z\n"));
+        assert_eq!(names(&root), [".git", "a", "b", "seed.txt", "z.txt"]);
+        assert!(kept_folders(&root).is_empty());
+    }
+
+    #[test]
+    fn ignored_files_are_never_replaced() {
+        let (_tmp, root, data) = swappable("swap-ignored");
+        put(&root, ".gitignore", "*.log\n");
+        commit_all(&data, &root);
+        let copy = create_copy(&root, &data, "t", "b").unwrap();
+        put(&root, "b/c/keep.log", "mine\n");
+        swap_kinds(&copy.work);
+        let err = merged_then_apply(&data, &copy).unwrap_err();
+        assert!(err.contains("b/c/keep.log: an ignored or unexpected file"), "{err}");
+        assert_unswapped(&root);
+        assert_eq!(read(&root, "b/c/keep.log").as_deref(), Some("mine\n"));
+
+        // An ignored file where the agent adds one.
+        let (_tmp, root, data) = swappable("swap-ignored-add");
+        let copy = create_copy(&root, &data, "t", "b").unwrap();
+        put(&root, ".git/info/exclude", "local.env\n");
+        put(&root, "local.env", "mine\n");
+        put(&copy.work, "a", "edited\n");
+        put(&copy.work, "local.env", "the agent's\n");
+        run_git(&data, &copy.work, &[], &["add", "-f", "local.env"]).unwrap();
+        let err = merged_then_apply(&data, &copy).unwrap_err();
+        assert!(err.contains("local.env: an ignored or unexpected file"), "{err}");
+        assert_eq!(read(&root, "local.env").as_deref(), Some("mine\n"));
+        assert_eq!(read(&root, "a").as_deref(), Some("a file\n"));
+        assert!(kept_folders(&root).is_empty());
+    }
+
+    #[test]
+    fn nothing_is_written_through_a_folder_link() {
+        let (tmp, root, data) = init_repo("swap-link");
+        let copy = create_copy(&root, &data, "t", "b").unwrap();
+        let outside = tmp.path().join("outside");
+        fs::create_dir(&outside).unwrap();
+        put(&root, ".git/info/exclude", "linked\n");
+        crate::git_changes::link_dir(&outside, &root.join("linked")).unwrap();
+        put(&copy.work, "linked/new.txt", "new\n");
+        run_git(&data, &copy.work, &[], &["add", "-f", "linked/new.txt"]).unwrap();
+        let err = merged_then_apply(&data, &copy).unwrap_err();
+        assert!(err.contains("linked: a folder link is in the way"), "{err}");
+        assert!(names(&outside).is_empty());
+    }
+
+    /// Two edited files; `b.txt` is changed once `a.txt` is in place.
+    fn two_edits(name: &str) -> (Temp, PathBuf, PathBuf, BotCopy) {
+        let (tmp, root, data) = init_repo(name);
+        put(&root, "a.txt", "a\n");
+        put(&root, "b.txt", "b\n");
+        commit_all(&data, &root);
+        let copy = create_copy(&root, &data, "t", "b").unwrap();
+        put(&copy.work, "a.txt", "a by the agent\n");
+        put(&copy.work, "b.txt", "b by the agent\n");
+        (tmp, root, data, copy)
+    }
+
+    #[test]
+    fn an_edit_made_while_copying_is_kept() {
+        let (_tmp, root, data, copy) = two_edits("swap-late-edit");
+        let edit = root.join("b.txt");
+        let _hook = on_step(move |path| {
+            if path == "b.txt" {
+                fs::write(&edit, "newer\n").unwrap();
+            }
+            Ok(())
+        });
+        let err = merged_then_apply(&data, &copy).unwrap_err();
+        assert_eq!(err, "b.txt changed while Deck was copying");
+        assert_eq!(read(&root, "a.txt").as_deref(), Some("a\n"));
+        assert_eq!(read(&root, "b.txt").as_deref(), Some("newer\n"));
+        assert!(kept_folders(&root).is_empty());
+    }
+
+    #[test]
+    fn a_failed_undo_keeps_the_originals_and_says_where() {
+        let (_tmp, root, data, copy) = two_edits("swap-failed-undo");
+        let edit = root.join("a.txt");
+        let _hook = on_step(move |path| {
+            if path != "b.txt" {
+                return Ok(());
+            }
+            fs::write(&edit, "newer\n").unwrap();
+            Err("stopped partway".into())
+        });
+        let err = merged_then_apply(&data, &copy).unwrap_err();
+        let kept = kept_folders(&root);
+        assert_eq!(kept.len(), 1, "{err}");
+        assert!(err.starts_with("stopped partway. Deck couldn't put everything back; your original files are in "), "{err}");
+        assert!(err.contains(kept[0].file_name().unwrap().to_str().unwrap()), "{err}");
+        assert_eq!(read(&kept[0], "old/a.txt").as_deref(), Some("a\n"));
+        // Prepared files are hard links to placed ones, so none may stay behind.
+        assert_eq!(names(&kept[0]), ["old"]);
+        assert_eq!(read(&root, "a.txt").as_deref(), Some("newer\n"));
+        assert_eq!(read(&root, "b.txt").as_deref(), Some("b\n"));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_locked_file_leaves_main_as_it_was() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let (_tmp, root, data, copy) = two_edits("swap-locked");
+        // Others may read it, but not move or delete it.
+        let _lock = fs::OpenOptions::new().read(true).share_mode(1).open(root.join("b.txt")).unwrap();
+        let err = merged_then_apply(&data, &copy).unwrap_err();
+        assert!(err.starts_with("Could not move b.txt aside"), "{err}");
+        assert_eq!(read(&root, "a.txt").as_deref(), Some("a\n"));
+        assert_eq!(read(&root, "b.txt").as_deref(), Some("b\n"));
+        assert!(kept_folders(&root).is_empty());
+    }
+
+    #[test]
+    fn renames_that_only_change_capitals_land() {
+        let (_tmp, root, data) = init_repo("swap-capitals");
+        put(&root, "Readme.txt", "read me\n");
+        put(&root, "Docs/page.txt", "page\n");
+        commit_all(&data, &root);
+        let copy = create_copy(&root, &data, "t", "b").unwrap();
+        for (from, to) in [("Readme.txt", "step"), ("step", "readme.txt"), ("Docs", "step"), ("step", "docs")] {
+            run_git(&data, &copy.work, &[], &["mv", from, to]).unwrap();
+        }
+        assert!(matches!(merged_then_apply(&data, &copy).unwrap(), FoldOutcome::Clean { .. }));
+        let mut found = names(&root);
+        // A disk that tells capitals apart keeps the emptied `Docs`, as with any deletion.
+        if cfg!(not(any(windows, target_os = "macos"))) {
+            found.retain(|name| name != "Docs");
+        }
+        assert_eq!(found, [".git", "docs", "readme.txt", "seed.txt"]);
+        assert_eq!(read(&root, "docs/page.txt").as_deref(), Some("page\n"));
+    }
+
+    #[test]
+    fn a_folder_kept_for_its_capitals_keeps_everything_inside() {
+        for ignored in [true, false] {
+            let (_tmp, root, data) = init_repo(&format!("swap-capitals-kept-{ignored}"));
+            put(&root, ".gitignore", "*.log\n");
+            put(&root, "Docs/page.txt", "page\n");
+            commit_all(&data, &root);
+            let copy = create_copy(&root, &data, "t", "b").unwrap();
+            for (from, to) in [("Docs", "step"), ("step", "docs")] {
+                run_git(&data, &copy.work, &[], &["mv", from, to]).unwrap();
+            }
+            // An empty folder nothing touched.
+            fs::create_dir_all(root.join("Docs/other/deeper")).unwrap();
+            if ignored {
+                put(&root, "Docs/keep.log", "mine\n");
+            }
+            assert!(matches!(merged_then_apply(&data, &copy).unwrap(), FoldOutcome::Clean { .. }));
+            assert!(root.join("Docs/other/deeper").is_dir(), "ignored file beside it: {ignored}");
+            assert_eq!(read(&root, "docs/page.txt").as_deref(), Some("page\n"));
+        }
+    }
+
+    fn set_readonly(path: &Path, readonly: bool) {
+        let mut permissions = fs::metadata(path).unwrap().permissions();
+        permissions.set_readonly(readonly);
+        fs::set_permissions(path, permissions).unwrap();
+    }
+
+    fn is_readonly(path: &Path) -> bool {
+        fs::metadata(path).unwrap().permissions().readonly()
+    }
+
+    #[test]
+    fn read_only_files_are_replaced_and_restored_without_leftovers() {
+        for stop in [false, true] {
+            let (_tmp, root, data, copy) = two_edits(&format!("swap-read-only-{stop}"));
+            set_readonly(&root.join("a.txt"), true);
+            let _hook = on_step(move |path| if stop && path == "b.txt" { Err("stopped partway".into()) } else { Ok(()) });
+            assert_eq!(merged_then_apply(&data, &copy).is_err(), stop);
+            assert_eq!(read(&root, "a.txt").as_deref(), Some(if stop { "a\n" } else { "a by the agent\n" }));
+            if stop {
+                assert!(is_readonly(&root.join("a.txt")));
+                set_readonly(&root.join("a.txt"), false);
+            }
+            assert!(kept_folders(&root).is_empty());
+        }
+    }
+
+    #[test]
+    fn a_failed_merge_restores_a_read_only_file() {
+        let (_tmp, root, data) = init_repo("swap-read-only-merge");
+        put(&root, "a.txt", "1\n2\n3\n4\n5\n6\n7\n");
+        put(&root, "b.txt", "b\n");
+        commit_all(&data, &root);
+        let copy = create_copy(&root, &data, "t", "b").unwrap();
+        put(&copy.work, "a.txt", "agent\n2\n3\n4\n5\n6\n7\n");
+        put(&root, "a.txt", "1\n2\n3\n4\n5\n6\nmain\n");
+        put(&root, "b.txt", "b in main\n");
+        set_readonly(&copy.work.join("a.txt"), true);
+        let reached = std::rc::Rc::new(std::cell::Cell::new(false));
+        let seen = reached.clone();
+        let merged = copy.work.join("a.txt");
+        let _hook = on_step(move |path| {
+            if path != "b.txt" {
+                return Ok(());
+            }
+            seen.set(fs::read_to_string(&merged).is_ok_and(|text| text.contains("main")));
+            Err("stopped partway".into())
+        });
+        assert_eq!(merge_main_into_copy(&data, &copy).unwrap_err(), "stopped partway");
+        assert!(reached.get(), "the read-only file was rewritten before it stopped");
+        assert_eq!(read(&copy.work, "a.txt").as_deref(), Some("agent\n2\n3\n4\n5\n6\n7\n"));
+        assert!(is_readonly(&copy.work.join("a.txt")));
+        set_readonly(&copy.work.join("a.txt"), false);
+        assert!(kept_folders(&root).is_empty());
     }
 }
