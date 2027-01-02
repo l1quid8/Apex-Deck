@@ -10,6 +10,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
 pub(crate) const NOT_GITHUB: &str = "This thread's folder is not a Git checkout with a GitHub origin.";
+const STALE_COPY: &str = "Deck's record of your copy doesn't match Git, so no task branch was started and nothing changed. End your turn, then run task start again in your next one.";
 const NAMING: &str = "Use a branch name like fix/paste-images: feat, fix, chore, docs, ci, refactor, test or perf, a slash, then lowercase letters, digits and dashes.";
 const KINDS: [&str; 8] = ["feat", "fix", "chore", "docs", "ci", "refactor", "test", "perf"];
 
@@ -273,6 +274,11 @@ fn git_remote(data: &Path, cwd: &Path, args: &[&str]) -> Result<String, String> 
 /// A commit holding `copy`'s working tree (shortcut links left out) on top
 /// of the copy's base, or `None` when the copy has no changes.
 fn copy_changes(data: &Path, copy: &BotCopy) -> Result<Option<String>, String> {
+    // On any other base, work merged in from the main folder would read as the agent's.
+    let saved = git(data, &copy.work, &[&copy.work], &[], &["rev-parse", "--verify", &crate::bot_copies::base_ref(copy)]);
+    if saved.ok().as_deref() != Some(copy.base.as_str()) {
+        return Err(STALE_COPY.into());
+    }
     let tree = crate::bot_copies::snapshot_tree_id(data, &copy.work)?;
     let base_tree = git(data, &copy.work, &[&copy.work], &[], &["rev-parse", &format!("{}^{{tree}}", copy.base)])?;
     if tree == base_tree {
@@ -802,6 +808,64 @@ mod tests {
         assert!(copy.work.join("other.txt").exists(), "the base keeps the other agent's file");
         assert_eq!(repo.store.get("t", "a").unwrap(), Some(started.folder.clone()));
         assert_eq!(repo.store.get("t", "b").unwrap(), None);
+    }
+
+    #[tokio::test]
+    async fn start_while_fixing_a_clash_moves_only_this_agents_changes() {
+        use crate::bot_copies::{load_copies, FoldQueue, FoldTask};
+        use std::sync::{Arc, Mutex};
+        let repo = Repo::new();
+        let data = repo.data.path();
+        let copy = repo.copy("a");
+        std::fs::write(copy.work.join("shared.txt"), "mine\n").unwrap();
+        std::fs::write(copy.work.join("mine.txt"), "mine\n").unwrap();
+        std::fs::write(repo.root().join("shared.txt"), "theirs\n").unwrap();
+        std::fs::write(repo.root().join("extra.txt"), "uncommitted\n").unwrap();
+        let queue = Arc::new(FoldQueue::new(data.to_path_buf()));
+        let fold = |copy: BotCopy| queue.enqueue(FoldTask {
+            thread: "t".into(),
+            copy,
+            editor_handle: Arc::new(Mutex::new(None)),
+            event_sink: Arc::new(|_| {}),
+            reconcile: Some(Arc::new(|_, _, _| Box::pin(async { Ok(()) }))),
+            room: None,
+        });
+        fold(copy.clone());
+        queue.wait_idle().await;
+
+        // The turn that fixes the clash loads the saved record, as the host does.
+        let record = load_copies(data).remove(0);
+        assert!(crate::bot_copies::adoptable(&record.state), "{record:?}");
+        std::fs::write(record.work.join("shared.txt"), "both\n").unwrap();
+        let started = repo.start(Some(&record), "a", "fix/clash").unwrap();
+        let changed = git(&started.folder.path, &["diff", "--name-only", "origin/main"]);
+        let mut changed: Vec<&str> = changed.lines().collect();
+        changed.sort();
+        changed.dedup();
+        assert_eq!(changed, ["mine.txt", "shared.txt"]);
+
+        fold(record);
+        queue.wait_idle().await;
+        assert!(load_copies(data).is_empty(), "{:?}", load_copies(data));
+        assert_eq!(std::fs::read_to_string(repo.root().join("shared.txt")).unwrap(), "theirs\n");
+        assert!(!repo.root().join("mine.txt").exists());
+    }
+
+    #[test]
+    fn start_refuses_a_base_that_differs_from_gits() {
+        let repo = Repo::new();
+        let copy = repo.copy("a");
+        std::fs::write(copy.work.join("mine.txt"), "mine\n").unwrap();
+        let base_ref = crate::bot_copies::base_ref(&copy);
+        git(repo.root(), &["commit", "-q", "--allow-empty", "-m", "elsewhere"]);
+        for change in [&["update-ref", &base_ref, "HEAD"][..], &["update-ref", "-d", &base_ref]] {
+            git(repo.root(), change);
+            assert_eq!(repo.start(Some(&copy), "a", "fix/stale").unwrap_err(), STALE_COPY);
+            assert_eq!(repo.store.get("t", "a").unwrap(), None);
+            assert!(!repo.parent().join("fix-stale").exists());
+            assert!(git(repo.root(), &["branch", "--list", "fix/stale"]).is_empty());
+            assert!(copy.work.join("mine.txt").exists());
+        }
     }
 
     #[test]
