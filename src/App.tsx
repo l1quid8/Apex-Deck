@@ -1,3 +1,4 @@
+import { ReasoningIconContext } from "./ReasoningIcon";
 import { completeCommand } from "./daemon/requests.ts";
 import { skillStudio } from "./skillStudio";
 import { dockTarget } from "./composerTarget";
@@ -2083,6 +2084,7 @@ export function App() {
     chipParts: settings.botChips,
     landingTexture: effectiveLandingTexture(settings.landingTexture ?? DEFAULT_LANDING_TEXTURE, appearance),
     thinkingIndicator: settings.thinkingIndicator,
+    reasoningIcon: settings.reasoningIcon,
     codeRunButtons: settings.codeRunButtons,
     replyNames: settings.replyNames,
     voice: settings.voice,
@@ -3759,7 +3761,7 @@ export function App() {
     </div>
   );
 
-  return (
+  return <ReasoningIconContext.Provider value={settings.reasoningIcon}>
     <div className={`app${mainView.kind==='assistant'||creatingAssistant?' assistant-active':''}`}>
       <header className="titlebar">
         {/* Three groups: the two sides take equal room, so the section tabs sit at the centre. */}
@@ -4231,5 +4233,5 @@ export function App() {
         ))}
       </div>
     </div>
-  );
+  </ReasoningIconContext.Provider>;
 }

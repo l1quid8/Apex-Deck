@@ -282,3 +282,29 @@ test('the Update note only mentions the earlier version when Deck differs', () =
   assert.equal(draft.presetUpdateNote(withDraft(unchanged, {})), 'Mine updated.');
   assert.equal(draft.presetUpdateNote(onSavedPresetWithEdits()), 'Mine updated. Deck keeps the earlier version until you apply.');
 });
+
+test('reasoning icon drafts support independent revert, apply, reload and undo', () => {
+  const start = readSettings({ ...base(), reasoningIcon: 'brain' });
+  const edited = draft.storeDraft(start, { ...draft.workingDraft(start), reasoningIcon: 'linked-dots', colorMode: 'light' });
+  const reloaded = readSettings(JSON.parse(JSON.stringify(edited)));
+  assert.equal(reloaded.reasoningIcon, 'brain');
+  assert.deepEqual(draft.pendingChanges(reloaded, reloaded.appearanceDraft, true).at(-1),
+    { label: 'Reasoning icon', from: 'Brain', to: 'Linked dots' });
+  const reverted = draft.revertPending(reloaded, reloaded.appearanceDraft, 'Reasoning icon');
+  assert.equal(reverted.reasoningIcon, 'brain');
+  assert.equal(reverted.colorMode, 'light');
+  const applied = readSettings(draft.applyDraft(reloaded));
+  assert.equal(applied.reasoningIcon, 'linked-dots');
+  assert.equal(applied.appearanceDraft, undefined);
+  const undone = draft.restoreAppearance(applied, reloaded);
+  assert.equal(undone.reasoningIcon, 'brain');
+  assert.equal(undone.appearanceDraft.reasoningIcon, 'linked-dots');
+});
+
+test('missing and unknown icon styles keep legacy drafts usable and fall back safely', () => {
+  for (const reasoningIcon of [undefined, 'layers', 'lightbulb', '__proto__', 1, null]) {
+    assert.equal(readSettings({ reasoningIcon }).reasoningIcon, 'chess');
+    const settings = readSettings({ reasoningIcon: 'pulse', appearanceDraft: goodDraft({ reasoningIcon }) });
+    assert.equal(draft.applyDraft(settings).reasoningIcon, 'pulse');
+  }
+});

@@ -10,7 +10,7 @@ test("no settings file gives the defaults", () => {
 
 test("saved values are kept", () => {
   const saved = { version: 1, disabledProviders: ["grok"], newThread: { policy: "round_robin", max_bot_hops: 5, status_emojis: true }, newBotAccess: "ask", userName: "Tyler", userNickname: "Ty", terminal: { fontSize: 15, scrollback: 10000 }, preview: { openExternally: ["github.com"] }, confirmSteer: false, statusEmojis: true, codeRunButtons: false, replyNames: "both", threadPulls: false, botChips: { tool: false, effort: true, usage: false }, thinkingIndicator: { shape: "torus", random: true, hex: "#00FF88", cycle: false } };
-  assert.deepEqual(readSettings(saved), { ...saved, apexCodeMode: "auto" });
+  assert.deepEqual(readSettings(saved), { ...saved, apexCodeMode: "auto", reasoningIcon: "chess" });
 });
 
 test("Apex Code Mode defaults to Auto and preserves only Auto or Off", () => {

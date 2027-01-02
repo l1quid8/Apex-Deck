@@ -1,6 +1,8 @@
 // One popped-out pane or side-panel tab: a small top bar and the live view.
 // This window never saves anything; starts, closes and saves run in the owner.
 
+import { DEFAULT_REASONING_ICON } from "./reasoningIcons";
+import { ReasoningIconContext } from "./ReasoningIcon";
 import { useEffect, useMemo, useRef, useState } from "react";
 
 import { WorkspaceTasks } from "./WorkspaceTasksScreen";
@@ -51,6 +53,7 @@ const EMPTY_BUNDLE: ChatBundle = {
   chipParts: { tool: true, effort: true, usage: true },
   landingTexture: DEFAULT_LANDING_TEXTURE,
   thinkingIndicator: DEFAULT_THINKING_INDICATOR,
+  reasoningIcon: DEFAULT_REASONING_ICON,
   // No Run buttons until the owner says whether Settings has them on.
   codeRunButtons: false,
   replyNames: DEFAULT_REPLY_NAMES,
@@ -255,7 +258,7 @@ export function PopoutApp({ token }: { token: string }) {
     if (route) void route.openTarget(path, cwd || null, false).catch(() => {});
   };
 
-  return (
+  return <ReasoningIconContext.Provider value={bundle.reasoningIcon}>
     <div className="popout">
       <header className="popout-bar">
         {renaming && isChatPane ? (
@@ -331,7 +334,7 @@ export function PopoutApp({ token }: { token: string }) {
         )}
       </div>
     </div>
-  );
+  </ReasoningIconContext.Provider>;
 }
 
 /** A popped-out terminal, thread or preview. */

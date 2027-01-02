@@ -10,6 +10,7 @@ import type { Access, ParticipantConfig, RoomOptions, TurnPolicy } from "./types
 import { isChipStyle, type ChipParts } from "./botChip.ts";
 import { accentHex, readAppearance, themeMode, type AppearanceSettings, type AppearanceValues } from "./themes.ts";
 import { readAppearanceDraft, type AppearanceDraft } from "./appearanceDraft.ts";
+import { DEFAULT_REASONING_ICON, readReasoningIcon, type ReasoningIconStyle } from "./reasoningIcons.ts";
 import { DEFAULT_REPLY_NAMES, readReplyNames, type ReplyNames } from "./replyNames.ts";
 import { DEFAULT_THINKING_INDICATOR, readThinkingIndicator, type ThinkingIndicator } from "./thinkingMotion.ts";
 
@@ -92,6 +93,7 @@ export interface AppSettings {
   botChips: ChipParts;
   /** The shape and colour of the busy indicator beside a working bot. */
   thinkingIndicator: ThinkingIndicator;
+  reasoningIcon: ReasoningIconStyle;
 }
 
 export const SCROLLBACK_CHOICES = [1000, 5000, 10000, 50000];
@@ -115,6 +117,7 @@ export const DEFAULT_SETTINGS: AppSettings = {
   threadPulls: true,
   botChips: { tool: true, effort: true, usage: true },
   thinkingIndicator: DEFAULT_THINKING_INDICATOR,
+  reasoningIcon: DEFAULT_REASONING_ICON,
 };
 
 const POLICIES: TurnPolicy[] = ["mention", "everyone", "round_robin"];
@@ -148,7 +151,8 @@ export function readSettings(raw: unknown, legacyDisabled?: unknown): AppSetting
   const terminal = record(saved.terminal);
   const d = DEFAULT_SETTINGS;
   const appearance = saved.appearance !== null && typeof saved.appearance === "object" && !Array.isArray(saved.appearance) ? readAppearance(saved.appearance) : undefined;
-  const appearanceDraft = readAppearanceDraft(saved.appearanceDraft, appearance?.saved ?? []);
+  const reasoningIcon = readReasoningIcon(saved.reasoningIcon);
+  const appearanceDraft = readAppearanceDraft(saved.appearanceDraft, appearance?.saved ?? [], reasoningIcon);
   // The top-level switch is the default for new threads. Older files may only
   // carry the per-thread copy; accept either and keep the two in step.
   const statusEmojis = typeof saved.statusEmojis === "boolean"
@@ -181,6 +185,7 @@ export function readSettings(raw: unknown, legacyDisabled?: unknown): AppSetting
     threadPulls: typeof saved.threadPulls === "boolean" ? saved.threadPulls : d.threadPulls,
     botChips: readBotChips(saved.botChips),
     thinkingIndicator: readThinkingIndicator(saved.thinkingIndicator),
+    reasoningIcon,
     ...(appearance ? { appearance } : {}),
     ...(appearanceDraft ? { appearanceDraft } : {}),
     ...(saved.worktrees ? { worktrees: readWorktrees(saved.worktrees) } : {}),

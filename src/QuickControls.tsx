@@ -1,7 +1,7 @@
 // The quick menu's icon controls: one small cell per setting, whose icon shows
 // the current choice and moves to the next one on click.
 
-import { useEffect, useRef, useState, type CSSProperties, type ReactNode } from 'react';
+import { useEffect, useImperativeHandle, useRef, useState, type CSSProperties, type ReactNode, type Ref } from 'react';
 import type { Access, Speed } from './types';
 
 /** How long after the last click a cycled choice saves. */
@@ -10,11 +10,15 @@ export const CYCLE_SETTLE_MS = 450;
 const stroke = { fill: 'none', stroke: 'currentColor', strokeWidth: 1.7, strokeLinecap: 'round', strokeLinejoin: 'round' } as const;
 
 /** A cell that steps through `options`: click for the next, Shift-click or the left arrow for the previous. */
-export function CycleButton<T extends string>({ label, options, value, onChange, icon, className, disabled, hint }: {
+export function CycleButton<T extends string>({ label, options, value, onChange, onPreview, flushRef, icon, className, disabled, hint }: {
   label: string;
   options: { value: T; text: string; title?: string }[];
   value: string;
   onChange: (value: T) => void;
+  /** Mirror the pending choice before the delayed save. */
+  onPreview?: (value: T) => void;
+  /** A second input for the same setting must settle pending clicks before taking over. */
+  flushRef?: Ref<() => void>;
   icon: (value: string) => ReactNode;
   className?: string;
   disabled?: boolean;
@@ -31,8 +35,13 @@ export function CycleButton<T extends string>({ label, options, value, onChange,
     if (timer.current) clearTimeout(timer.current);
     timer.current = null;
     const { pending: next, onChange: save } = latest.current;
-    if (next !== null) { setPending(null); save(next); }
+    if (next !== null) {
+      latest.current.pending = null;
+      setPending(null);
+      save(next);
+    }
   };
+  useImperativeHandle(flushRef, () => flush);
   useEffect(() => () => { if (timer.current) { clearTimeout(timer.current); const { pending: next, onChange: save } = latest.current; if (next !== null) save(next); } }, []);
   const shown = pending ?? value;
   const index = Math.max(0, options.findIndex(o => o.value === shown));
@@ -43,6 +52,7 @@ export function CycleButton<T extends string>({ label, options, value, onChange,
     const from = Math.max(0, options.findIndex(o => o.value === (latest.current.pending ?? value)));
     const next = options[(from + by + options.length) % options.length].value;
     setPending(next);
+    onPreview?.(next);
     latest.current = { pending: next, onChange };
     if (timer.current) clearTimeout(timer.current);
     timer.current = setTimeout(flush, CYCLE_SETTLE_MS);
@@ -58,13 +68,6 @@ export function CycleButton<T extends string>({ label, options, value, onChange,
     <span className="quick-cell-icon" aria-hidden="true">{icon(current?.value ?? '')}</span>
     <span className="quick-cell-label">{current?.text}</span>
   </button>;
-}
-
-/** Bars that fill up to the chosen reasoning level. Step 0 is the tool's default. */
-export function ReasoningBars({ steps, index }: { steps: number; index: number }) {
-  return <span className="quick-bars">
-    {Array.from({ length: steps }, (_, i) => <span key={i} className={i <= index ? 'on' : undefined} style={{ height: `${6 + i * (10 / Math.max(1, steps - 1))}px` }} />)}
-  </span>;
 }
 
 /** A gauge whose needle points left for Default, up for Standard and right for Fast. */

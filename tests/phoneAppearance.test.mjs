@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { BUILTIN_SKINS, defaultAppearanceSettings } from '../src/themes.ts';
-import { PHONE_APPEARANCE_KEY, loadPhoneAppearance, savePhoneAppearance, applyPhoneTheme, watchPhoneTransparency, loadPhoneChipStyle, savePhoneChipStyle } from '../src/phone/appearance.ts';
+import { PHONE_APPEARANCE_KEY, loadPhoneAppearance, savePhoneAppearance, applyPhoneTheme, watchPhoneTransparency, loadPhoneChipStyle, savePhoneChipStyle, loadPhoneReasoningIcon, savePhoneReasoningIcon } from '../src/phone/appearance.ts';
 
 test('phone chip styles validate saved values and handle unavailable storage', () => {
   const values = new Map([['apex-deck.settings', 'desktop']]);
@@ -68,4 +68,17 @@ test('native transparency changes win over a late initial read and stop after cl
   listener({ reduced: true });
   assert.deepEqual(seen, [true, false]);
   assert.equal(removed, true);
+});
+
+test('the phone remembers reasoning icons separately and handles unavailable storage', () => {
+  const values = new Map();
+  const storage = { getItem: key => values.get(key) ?? null, setItem: (key, value) => values.set(key, value) };
+  assert.equal(loadPhoneReasoningIcon(storage), 'chess');
+  assert.equal(savePhoneReasoningIcon(storage, 'linked-dots'), true);
+  assert.equal(loadPhoneReasoningIcon(storage), 'linked-dots');
+  assert.equal(loadPhoneChipStyle(storage), 'classic');
+  assert.equal(loadPhoneReasoningIcon({ getItem: () => 'invalid' }), 'chess');
+  const blocked = { getItem() { throw Error('denied'); }, setItem() { throw Error('quota'); } };
+  assert.equal(loadPhoneReasoningIcon(blocked), 'chess');
+  assert.equal(savePhoneReasoningIcon(blocked, 'dot'), false);
 });

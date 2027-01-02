@@ -1,3 +1,6 @@
+import { DEFAULT_REASONING_ICON, type ReasoningIconStyle } from "../reasoningIcons";
+import { ReasoningIconPicker } from "../ReasoningIconPicker";
+import { ReasoningIconContext } from "../ReasoningIcon";
 import { usePhoneSending } from "./usePhoneSending";
 import { MAX_STEPS_SHOWN, PhoneActivitySteps, PhoneWorkingTurn } from './PhoneWorkingTurn';
 import { phoneCompanionMode } from './phoneCompanion';
@@ -46,7 +49,7 @@ import { MachinePage } from "./MachinePage";
 import { PhoneCodeReview, ReviewAttentionWatch } from "./PhoneCodeReview";
 import { PhoneAppPermissionsScreen, PhoneComputerUseScreen, usePhoneComputerStatus } from "./ComputerUseSettings";
 import { defaultAppearanceSettings, type AppearanceSettings as AppearanceState } from "../themes";
-import { applyPhoneTheme, loadPhoneAppearance, savePhoneAppearance, loadPhoneChipStyle, savePhoneChipStyle, loadPhoneReplyNames, savePhoneReplyNames, loadPhoneThreadPulls, savePhoneThreadPulls, loadPhoneThinkingIndicator, savePhoneThinkingIndicator } from "./appearance";
+import { loadPhoneReasoningIcon, savePhoneReasoningIcon, applyPhoneTheme, loadPhoneAppearance, savePhoneAppearance, loadPhoneChipStyle, savePhoneChipStyle, loadPhoneReplyNames, savePhoneReplyNames, loadPhoneThreadPulls, savePhoneThreadPulls, loadPhoneThinkingIndicator, savePhoneThinkingIndicator } from "./appearance";
 import type { ThinkingIndicator } from "../thinkingMotion";
 import { ChipStylePicker } from "../ChipStylePicker";
 import { ThinkingIndicatorControls } from "../ThinkingIndicatorControls";
@@ -230,7 +233,7 @@ import { createFolderUnsupported, folderRows, plainListing, plainPath } from "..
 import { addFolders } from "../workspaces";
 import {
   ArrowDown, ArrowLeft, ArrowUp, Check, CheckCircle, ChevronDown, ChevronLeft, ChevronRight, ChevronUp, Eye, EyeOff, Folder, GitBranch, Globe, Laptop, Lock, MessageSquare,
-  SectionGrid, SectionThread, More, Plug, Plus, Settings, X, ReasoningPiece, Lightning, AskAccess, EditAccess, FullAccess,
+  SectionGrid, SectionThread, More, Plug, Plus, Settings, X, Lightning, AskAccess, EditAccess, FullAccess,
 } from "./icons";
 import { PhoneResets } from "./PhoneResets";
 import { AgentMenuUsage } from "./AgentMenuUsage";
@@ -562,6 +565,15 @@ export function PhoneApp() {
     setChipStyle(next);
     try { setChipSaveError(!savePhoneChipStyle(localStorage, next)); }
     catch { setChipSaveError(true); }
+  };
+  const [reasoningIcon, setReasoningIcon] = useState<ReasoningIconStyle>(() => {
+    try { return loadPhoneReasoningIcon(localStorage); } catch { return DEFAULT_REASONING_ICON; }
+  });
+  const [iconSaveError, setIconSaveError] = useState(false);
+  const changeReasoningIcon = (next: ReasoningIconStyle) => {
+    setReasoningIcon(next);
+    try { setIconSaveError(!savePhoneReasoningIcon(localStorage, next)); }
+    catch { setIconSaveError(true); }
   };
   // What the heading over a reply names, saved on this phone like the chip style.
   const [replyNames, setReplyNames] = useState<ReplyNames>(() => {
@@ -4727,7 +4739,7 @@ export function PhoneApp() {
       )}
     </>
   );
-  return (
+  return <ReasoningIconContext.Provider value={reasoningIcon}>
     <div className="ph-app" data-rev={tick} data-chip-style={chipStyle}>
       <div className="phone-frame">
         {!inChat && !showAlfredConversation && tab !== "review" && (
@@ -5298,6 +5310,11 @@ export function PhoneApp() {
               <p>Choose how agents look in the thread bar. Saved on this phone.</p>
               {chipSaveError && <p className="ph-banner" role="alert">This chip style is active, but couldn't be saved on this phone. Storage may be full or unavailable.</p>}
               <ChipStylePicker value={chipStyle} onChange={changeChipStyle} />
+            </section>
+            <section className="appearance-section" aria-labelledby="phone-reasoning-heading">
+              <h3 id="phone-reasoning-heading">Reasoning icon</h3>
+              {iconSaveError && <p className="ph-banner" role="alert">This icon is active, but couldn't be saved on this phone.</p>}
+              <ReasoningIconPicker value={reasoningIcon} onChange={changeReasoningIcon} />
             </section>
             <section className="appearance-section" aria-labelledby="phone-reply-names-heading">
               <h3 id="phone-reply-names-heading">Name on replies</h3>
@@ -6118,7 +6135,7 @@ export function PhoneApp() {
         )}
       </div>
     </div>
-  );
+  </ReasoningIconContext.Provider>;
 }
 
 /** The phone's one back button: the iOS chevron, as in a thread's title bar, then where it goes. */
@@ -6381,7 +6398,7 @@ function BotSheet(props: {
       {showSettings && <fieldset className="ph-turn ph-agent-settings" disabled={Boolean(props.offline)} aria-busy={result.saving}>
         {(showReasoning || fastAvailable) && <div className="ph-agent-effort">
           {showReasoning ? <ReasoningSlider key={JSON.stringify([model, levels])} compact efforts={levels} value={levels.includes(effort) ? effort : ""}
-            defaultLabel={props.apiModels.find(m => m.id === model)?.default_effort ?? undefined} thumb={ReasoningPiece} accessory={bolt}
+            defaultLabel={props.apiModels.find(m => m.id === model)?.default_effort ?? undefined} accessory={bolt}
             onCommit={(value) => { setEffort(value); if (value !== (levels.includes(effort) ? effort : "")) void apply({ effort: value }); }} />
             : <div className="ph-agent-fast-only"><span>Fast mode</span>{bolt}</div>}
           {fastAvailable && speed !== "" && <button type="button" className="ph-agent-speed-default" onClick={() => { setSpeed(""); void apply({ speed: "" }); }}>Use default speed</button>}
@@ -6457,7 +6474,7 @@ function BotSheet(props: {
             </form>
           )}
           <div className="ph-reasoning">
-            <ReasoningSlider efforts={levels} value={levels.includes(effort) ? effort : ""} onCommit={(value) => { setEffort(value); if (value !== (levels.includes(effort) ? effort : "")) void apply({ effort: value }); }} />
+            <ReasoningSlider key={JSON.stringify([model, levels])} efforts={levels} value={levels.includes(effort) ? effort : ""} onCommit={(value) => { setEffort(value); if (value !== (levels.includes(effort) ? effort : "")) void apply({ effort: value }); }} />
           </div>
           {phoneSpeed(props.config) && (
             <div className="ph-speed">
