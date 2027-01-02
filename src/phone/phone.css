@@ -896,6 +896,12 @@
 .ph-label textarea { min-height: 96px; resize: vertical; font-size: 16px; }
 /* Deleting an agent, once confirmed, reads as the one thing on the sheet that can't be undone. */
 .ph-app .ph-danger { color: var(--red); border-color: color-mix(in srgb, var(--red) 45%, transparent); }
+/* "Discard your changes?" covers the agent sheet and the dimmed area above it. */
+.ph-discard-back { position: absolute; inset: 0; z-index: 1; display: grid; place-items: center; padding: 24px; background: #0009; animation: ph-fade 160ms ease-out; }
+.ph-discard-back:focus { outline: none; }
+.ph-discard { width: min(100%, 320px); max-height: 100%; overflow-y: auto; padding: 18px; border: 1px solid var(--line); border-radius: 18px; background: var(--phone-sheet, var(--panel)); text-align: center; }
+.ph-discard h3 { margin: 0 0 8px; font-size: 18px; }
+.ph-discard button + button { margin-top: 8px; }
 .ph-form h3 { margin-bottom: 12px; }
 .ph-row2 { display: grid; grid-template-columns: minmax(0, 1fr) 88px; gap: 10px; }
 .ph-hidden-file { display: none; }

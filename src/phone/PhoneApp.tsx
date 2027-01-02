@@ -171,7 +171,7 @@ import { PhoneOfflineQueue } from "./PhoneOfflineQueue";
 import { deleteThreadGate, deleteThreadWords, removeThreadFrom } from "./threadDelete";
 import { canNavigateThreadCitation, isThreadCitationUrl, noteStartedHere, ONE_LEVEL_MAX, originRef, parentThread, type ParentThread, type ParsedThreadCitationLink, parseThreadCitationLink, placeSubThreads, resolveThreadCitationSeq, startedAtPlace, type StartedHere, SUB_THREADS_ANCHOR_CAPABILITY, START_NEW_SUB_THREAD, SUB_THREADS_CAPABILITY, subThreadAnchor, subThreadKey, subThreadTargets, subThreadUsed, type SubThreadAnchor, type SubThreadDeletePreview, type SubThreadRequest, type SubThreadRow, type SubThreadTarget } from "../subThreads";
 import { ParentThreadLink, SubThreadLinks } from "../SubThreadLinks";
-import { AgentSheet } from "./AgentSheet";
+import { AgentSheet, type AgentCloseGuard } from "./AgentSheet";
 import { cacheLayout, layoutOnly, LiveAgents, watchAgents, loadSheetTemplates, threadAgentOptions } from "./liveAgents";
 import { draftAgents, resolveDraftRoster, workDraftRoster, removeAgent, saveAgentDraft, type AgentSave } from "./agentEdit";
 import { createPhoneChatDelivery } from "./phoneChatDelivery";
@@ -918,6 +918,11 @@ export function PhoneApp() {
   const botSheet = botPreview ? null : botPanel?.id ?? null;
   /** The agent the Agents tab is changing: an id, or null while making a new one. Null closes the sheet. */
   const [agentSheet, setAgentSheet] = useState<{ owner: LiveAgents; id: string | null } | null>(null);
+  const agentClose = useRef<AgentCloseGuard | null>(null);
+  const agentOpening = useRef(0);
+  const agentHeld = useRef(false);
+  const sheetProfiles = useRef<ParticipantConfig[]>([]);
+  const sheetAgent = useRef<ParticipantConfig | null>(null);
   /** The bots the Mac offers, which a new agent starts from. Loaded when the sheet opens. */
   const [agentTemplates, setAgentTemplates] = useState<ChatProfile[] | null>(null);
   const [agentTemplatesProblem, setAgentTemplatesProblem] = useState("");
@@ -1500,7 +1505,6 @@ export function PhoneApp() {
     ?? links.find(link => link.status === "online") ?? mac ?? links[0] ?? null;
   const agentOwner = agentLink ? rosterFor(agentLink.id) : undefined;
   const agentProfiles = agentOwner?.profiles ?? [];
-  const agentHost = agentOwner?.host;
   useEffect(() => {
     if (tab !== "agents" || !agentSheet || agentSheet.id !== null || agentSheet.owner !== agentOwner) return;
     return loadSheetTemplates(agentOwner, chatProfilesOn, setAgentTemplates, error => {
@@ -1508,12 +1512,29 @@ export function PhoneApp() {
       setAgentTemplatesProblem(words(error));
     });
   }, [tab, agentOwner, agentSheet]);
-  const personaDrafter = useMemo(() => agentSheet && agentOwner === agentSheet.owner
-    ? agentOwner.host.personaDrafter(() => agentOwner.profiles, agentSheet.id, () => agentOwner.disabledProviders ?? [])
-    : undefined, [agentOwner, agentSheet]);
+  // The open sheet's own machine. Its last loaded list stands in while that machine is reconnecting.
+  const sheetOwner = agentSheet ? rosterFor(agentSheet.owner.host.machine.id) : undefined;
+  if (agentSheet) {
+    const loaded = sheetOwner?.ready ? sheetOwner : agentSheet.owner.ready ? agentSheet.owner : null;
+    if (loaded) sheetProfiles.current = loaded.profiles;
+  }
+  const sheetGone = Boolean(agentSheet?.id && !sheetProfiles.current.some(profile => profile.id === agentSheet.id));
+  // An agent removed elsewhere takes an unchanged sheet with it. A draft stays until it is discarded.
+  useEffect(() => {
+    if (sheetGone && !agentSaving && !agentClose.current?.atRisk) setAgentSheet(null);
+  }, [sheetGone, agentSaving]);
+  useEffect(() => {
+    if (agentSheet && !agentSaving && sheetOwner?.ready && sheetOwner !== agentSheet.owner) setAgentSheet(current => current === agentSheet ? { ...agentSheet, owner: sheetOwner } : current);
+  }, [agentSheet, agentSaving, sheetOwner, sheetOwner?.ready]);
+  const personaDrafter = useMemo(() => agentSheet && agentSheet.owner.active
+    ? agentSheet.owner.host.personaDrafter(() => agentSheet.owner.profiles, agentSheet.id, () => agentSheet.owner.disabledProviders ?? [])
+    : undefined, [agentSheet, agentSheet?.owner.active]);
   useLayoutEffect(() => {
-    setAgentSheet(null);
-    setAgentTemplates(null);
+    // Once a save or delete was tried, a dropped connection must not take the draft with it.
+    if (tab !== "agents" || !agentHeld.current) {
+      setAgentSheet(null);
+      setAgentTemplates(null);
+    }
     setDetected(null);
     if (tab !== "agents" || !agentOwner) return;
     let live = true;
@@ -2393,24 +2414,34 @@ export function PhoneApp() {
     setAgentSaveProblem("");
     setAgentTemplatesProblem("");
     setAgentTemplates(null);
-    setAgentSheet({ id: null, owner: agentOwner });
+    openAgentSheet(agentOwner, null);
   }
 
   function changeAgent(id: string) {
     if (!agentOwner) return;
     setAgentSaveProblem("");
-    setAgentSheet({ id, owner: agentOwner });
+    openAgentSheet(agentOwner, id);
+  }
+
+  function openAgentSheet(owner: LiveAgents, id: string | null) {
+    agentOpening.current++;
+    agentHeld.current = false;
+    sheetProfiles.current = owner.profiles;
+    sheetAgent.current = null;
+    setAgentSheet({ id, owner });
   }
 
   async function editAgents(change: (profiles: ParticipantConfig[]) => ParticipantConfig[]) {
-    if (!agentSheet || agentSheet.owner !== agentOwner) return;
+    if (!agentSheet) return;
+    const opening = agentOpening.current;
+    agentHeld.current = true;
     setAgentSaving(true);
     setAgentSaveProblem("");
     try {
       await sessionEdits.current(() => agentSheet.owner.save(change, `${phoneSaveTag.current}:${++phoneSaveSeq.current}`));
       setAgentSheet(current => current === agentSheet ? null : current);
     } catch (error) {
-      if (agentSheet.owner.active) setAgentSaveProblem(words(error));
+      if (opening === agentOpening.current) setAgentSaveProblem(words(error));
     } finally {
       setAgentSaving(false);
     }
@@ -5546,19 +5577,22 @@ export function PhoneApp() {
             state={threadTrees} busyTurn={Object.keys(openRoom?.working ?? {}).length > 0} options={NEW_THREAD}
             feedback={feedback} onClose={() => setWorktreesOpen(false)} onNotice={setNotice} />
         )}
-        {agentSheet && agentSheet.owner === agentOwner && (() => {
-          // The agent this sheet changes. Gone from the list while the sheet was open means nothing to change.
-          const editing = agentSheet.id ? agentProfiles.find((profile) => profile.id === agentSheet.id) ?? null : null;
+        {agentSheet && (() => {
+          // The agent this sheet changes, as last seen if it has since gone from the list.
+          const editing = agentSheet.id ? sheetProfiles.current.find((profile) => profile.id === agentSheet.id) ?? sheetAgent.current : null;
           if (agentSheet.id && !editing) return null;
+          sheetAgent.current = editing;
+          const host = agentSheet.owner.host;
+          const close = () => setAgentSheet(null);
           return (
-            <Sheet title={editing ? editing.display_name : "New agent"} onClose={() => setAgentSheet(null)}>
-              <AgentSheet agent={editing}
-                others={agentProfiles.filter((profile) => profile.id !== agentSheet.id)}
+            <Sheet title={editing ? editing.display_name : "New agent"} onClose={() => { if (agentClose.current) agentClose.current.close(); else close(); }}>
+              <AgentSheet agent={editing} guard={agentClose} onClose={close}
+                others={sheetProfiles.current.filter((profile) => profile.id !== agentSheet.id)}
                 templates={editing ? null : agentTemplates} templatesProblem={agentTemplatesProblem}
                 saveProblem={agentSaveProblem} saving={agentSaving}
                 drafter={personaDrafter}
-                listModels={agentHost ? (tool) => agentHost.backend.agentModels(tool) : undefined}
-                listApiModels={agentHost?.backend.agentBotModels ? (agent) => agentHost.backend.agentBotModels!(agent) : undefined}
+                listModels={(tool) => host.backend.agentModels(tool)}
+                listApiModels={host.backend.agentBotModels ? (agent) => host.backend.agentBotModels!(agent) : undefined}
                 onSave={(config) => { void saveAgent(config); }}
                 onDelete={() => { if (editing) void deleteAgent(editing.id); }} />
             </Sheet>
