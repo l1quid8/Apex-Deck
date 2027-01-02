@@ -6544,6 +6544,102 @@ async fn forget_after_a_list_lookup_still_works() {
     assert_eq!(last_reply(&f), "Forgotten.");
 }
 
+/// One reply's memory changes, applied at a chosen time.
+fn memory_reply(f: &Fixture, remember: serde_json::Value, forget: &[&str], at: u64) {
+    let remember: Vec<ProposedFact> = serde_json::from_value(remember).unwrap();
+    let forget: Vec<String> = forget.iter().map(|id| (*id).to_owned()).collect();
+    f.host.change_assistant(&f.id, |a| { apply_memory(a, &remember, &forget, "pe-test", at); Ok(()) }).unwrap();
+}
+
+/// f-1 is corrected to f-2 and then f-3. f-4 has nothing to do with them.
+fn corrected_memory() -> Fixture {
+    let f = Fixture::new();
+    for (text, replaces) in [("Timezone is PST", None), ("Timezone is CST", Some("f-1")), ("Timezone is UTC", Some("f-2")), ("Likes tea", None)] {
+        memory_reply(&f, serde_json::json!([{"text":text,"explicit":true,"replaces":replaces}]), &[], 10);
+    }
+    f
+}
+
+fn forgot_notes(f: &Fixture) -> Vec<String> {
+    f.get().messages.iter().filter(|m| m.text.contains("forgot")).map(|m| m.text.clone()).collect()
+}
+
+fn fact_states(f: &Fixture) -> Vec<(String, Option<u64>)> {
+    f.get().facts.iter().map(|fact| (fact.text.clone(), fact.deleted_at)).collect()
+}
+
+#[tokio::test]
+async fn forgetting_any_version_in_chat_forgets_them_all() {
+    for id in ["f-3", "f-2", "f-1"] {
+        let f = corrected_memory();
+        memory_reply(&f, serde_json::json!([]), &[id], 20);
+        let gone = (String::new(), Some(20));
+        assert_eq!(fact_states(&f), vec![gone.clone(), gone.clone(), gone, ("Likes tea".into(), None)], "forgetting {id}");
+        assert_eq!(forgot_notes(&f), vec!["Memory: forgot one thing."], "forgetting {id}");
+    }
+}
+
+#[tokio::test]
+async fn forgetting_two_versions_together_says_it_once() {
+    let f = corrected_memory();
+    memory_reply(&f, serde_json::json!([]), &["f-3", "f-1"], 20);
+    assert_eq!(forgot_notes(&f), vec!["Memory: forgot one thing."]);
+}
+
+#[tokio::test]
+async fn forgetting_finishes_a_partly_erased_memory_and_keeps_old_dates() {
+    let f = corrected_memory();
+    // What an earlier chat forget left behind.
+    f.host.change_assistant(&f.id, |a| { a.facts[2].text.clear(); a.facts[2].deleted_at = Some(15); Ok(()) }).unwrap();
+    memory_reply(&f, serde_json::json!([]), &["f-3"], 20);
+    assert_eq!(fact_states(&f), vec![(String::new(), Some(20)), (String::new(), Some(20)), (String::new(), Some(15)), ("Likes tea".into(), None)]);
+    assert_eq!(forgot_notes(&f), vec!["Memory: forgot one thing."]);
+    // Nothing left to change, so nothing more is said.
+    memory_reply(&f, serde_json::json!([]), &["f-1", "f-99"], 30);
+    assert_eq!(fact_states(&f)[0], (String::new(), Some(20)));
+    assert_eq!(forgot_notes(&f).len(), 1);
+}
+
+#[tokio::test]
+async fn forgetting_and_correcting_in_one_reply_saves_the_new_wording_separately() {
+    let f = corrected_memory();
+    memory_reply(&f, serde_json::json!([{"text":"Timezone is GMT","explicit":true,"replaces":"f-3"}]), &["f-3"], 20);
+    let facts = f.get().facts;
+    assert!(facts[..3].iter().all(|fact| fact.text.is_empty() && fact.deleted_at == Some(20)));
+    assert_eq!(facts[4].text, "Timezone is GMT");
+    assert!(facts[4].current(20) && facts.iter().all(|fact| fact.superseded_by.as_deref() != Some(facts[4].id.as_str())));
+}
+
+#[tokio::test]
+async fn a_chat_forget_leaves_no_erased_words_after_reload() {
+    let made_up = corrected_memory();
+    let saved = |root: &std::path::Path| crate::authority_file::fixture_path(&root.join("data/saved-chats-v1/personal-assistants.json"));
+    // Back up the made-up data, and test on a second copy of it.
+    let backup = made_up.root.join("personal-assistants.backup");
+    std::fs::copy(saved(&made_up.root), &backup).unwrap();
+    let mut f = Fixture::new();
+    std::fs::copy(&backup, saved(&f.root)).unwrap();
+    f.id = made_up.id.clone();
+    f.restart();
+    let fake = Fake::new(true);
+    fake.say(r#"{"reply":"Forgotten.","forget":["f-3"]}"#);
+    f.host.personal_send(&f.id, "forget", "Forget my timezone").unwrap();
+    f.drain(&fake.tools()).await;
+    f.restart();
+    let facts = f.get().facts;
+    assert!(facts[..3].iter().all(|fact| fact.text.is_empty() && fact.deleted_at.is_some()));
+    f.host.personal_send(&f.id, "after", "What is my timezone, and what do I like?").unwrap();
+    f.drain(&fake.tools()).await;
+    let prompt = fake.prompts.lock().unwrap().last().unwrap().clone();
+    let memory = prompt.split("What you remember").nth(1).unwrap().split("Conversation so far").next().unwrap().to_owned();
+    // Fact lines carry a clock time in UTC, so look for the erased wording itself.
+    assert!(memory.contains("Likes tea") && !memory.contains("Timezone is"), "{memory}");
+    // The way back: restoring the backup brings the made-up data back.
+    std::fs::copy(&backup, saved(&f.root)).unwrap();
+    f.restart();
+    assert_eq!(f.get().facts.iter().map(|fact| fact.text.as_str()).collect::<Vec<_>>(), ["Timezone is PST", "Timezone is CST", "Timezone is UTC", "Likes tea"]);
+}
+
 #[test]
 fn an_unfinished_step_after_a_finished_change_does_not_deny_the_change() {
     let reply = |kind: DecisionKind, ran: bool| admin::unfinished_reply(&serde_json::json!({"taskStatus":TaskStatus::NeedsYou,"decisionKind":kind,"ran":ran}), "", true).unwrap();
