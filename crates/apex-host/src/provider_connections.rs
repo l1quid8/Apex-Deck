@@ -246,10 +246,13 @@ fn may_tell(name: &str, address: &str) -> bool {
 
 /// A key name for `address` that no other provider or agent uses, with nothing filed under it yet.
 fn new_key_name(address: &str, used: &BTreeSet<String>) -> Result<String, String> {
-    (1..=MAX_CONNECTIONS + used.len() + 1)
-        .filter_map(|account| keys::name_for(address, account))
-        .find(|name| !used.contains(name) && !keys::present(name))
-        .ok_or_else(|| "Enter the provider's full address, like https://api.example.com/v1.".to_string())
+    for name in (1..=MAX_CONNECTIONS + used.len() + 1).filter_map(|account| keys::name_for(address, account)) {
+        // A key file that can't be read may hold a key under any of these names.
+        if !used.contains(&name) && keys::try_status(std::slice::from_ref(&name))? == [KeyState::Missing] {
+            return Ok(name);
+        }
+    }
+    Err("Enter the provider's full address, like https://api.example.com/v1.".to_string())
 }
 
 fn new_id(address: &str, taken: impl Fn(&str) -> bool) -> String {
@@ -340,7 +343,7 @@ impl Host {
     pub fn provider_list(&self) -> Result<Vec<ProviderConnection>, String> {
         let rows = self.provider_rows(&self.providers.saved()?)?;
         let names: Vec<String> = rows.iter().filter_map(|(c, _)| c.key_name.clone().filter(|name| may_tell(name, &c.base_url))).collect::<BTreeSet<_>>().into_iter().collect();
-        let states: BTreeMap<String, KeyState> = names.iter().cloned().zip(keys::status(&names)).collect();
+        let states: BTreeMap<String, KeyState> = names.iter().cloned().zip(keys::try_status(&names)?).collect();
         Ok(rows
             .into_iter()
             .map(|(c, agents)| ProviderConnection { key: c.key_name.as_ref().and_then(|name| states.get(name).copied()), id: c.id, name: c.name, base_url: c.base_url, key_name: c.key_name, agents })
@@ -501,7 +504,12 @@ impl Host {
     /// The models the provider called `id` offers, asked now and not remembered.
     pub async fn provider_models(&self, id: String) -> Result<Vec<apex_adapters::ApiModel>, String> {
         // An edit can hold the list while the Keychain asks the person something.
-        let (row, _) = crate::authority_reads::blocking_document_io(|| self.provider_row(&self.providers.saved()?, &id))?;
+        let (row, _) = crate::authority_reads::blocking_document_io(|| {
+            let found = self.provider_row(&self.providers.saved()?, &id)?;
+            // Asking without a key that is there but unreadable would blame the provider.
+            keys::try_status(found.0.key_name.as_slice())?;
+            Ok::<_, String>(found)
+        })?;
         apex_adapters::models_now(&row.base_url, row.key_name.as_deref()).await
     }
 }
@@ -830,6 +838,25 @@ mod tests {
             assert!(checked_address(bad).is_err(), "{bad}");
         }
         assert!(checked_address(&format!("https://example.com/{}", "a".repeat(MAX_ADDRESS))).is_err());
+    }
+
+    #[test]
+    fn a_key_file_that_cannot_be_read_is_an_error_and_no_new_name_is_picked() {
+        let deck = deck("broken-keys", json!([]));
+        let row = deck.host.provider_save(None, "Lab".into(), "https://lab.example/v1".into(), true).unwrap();
+        let providers = std::fs::read_to_string(deck.data.join(FILE)).unwrap();
+        let key_file = deck.data.join("api-keys.json");
+        std::fs::write(&key_file, "{ damaged").unwrap();
+        for why in [
+            deck.host.provider_list().unwrap_err(),
+            deck.host.provider_save(None, "New".into(), "https://new.example/v1".into(), true).unwrap_err(),
+            deck.host.provider_key_set(row.id.clone(), row.base_url.clone(), text("sk-lab")).unwrap_err(),
+            deck.host.provider_remove(row.id, false).unwrap_err(),
+        ] {
+            assert!(why.contains("api-keys.json"), "{why}");
+        }
+        assert_eq!(std::fs::read_to_string(deck.data.join(FILE)).unwrap(), providers);
+        assert_eq!(std::fs::read_to_string(&key_file).unwrap(), "{ damaged");
     }
 
     #[test]

@@ -1,5 +1,5 @@
 use apex_core::{
-    Approver, Backend, ContextUse, DeltaSink, NoApprover, Participant, ParticipantConfig, ParticipantError, Progress,
+    Approver, Backend, ContextUse, CutOff, DeltaSink, NoApprover, Participant, ParticipantConfig, ParticipantError, Progress,
     ProgressSink, Reply, Role, TurnRequest,
 };
 use async_trait::async_trait;
@@ -252,6 +252,8 @@ pub(crate) enum SseLine {
     Error(String),
     Usage { input: Option<u64>, output: Option<u64>, cached: Option<u64>, cost_usd: Option<f64> },
     Context(ContextUse),
+    /// The answer ended before the model had finished.
+    CutOff(CutOff),
     Done,
     Ignored,
 }
@@ -302,6 +304,11 @@ pub(crate) fn parse_sse_line(line: &str) -> Vec<SseLine> {
                 other => other.to_string(),
             },
         });
+    }
+    match value["choices"][0]["finish_reason"].as_str() {
+        Some("length") => out.push(SseLine::CutOff(CutOff::Length)),
+        Some("content_filter") => out.push(SseLine::CutOff(CutOff::ContentFilter)),
+        _ => {}
     }
     if let Ok(context) = serde_json::from_value::<ContextUse>(value["usage"]["context"].clone()) {
         if context.window_tokens > 0 { out.push(SseLine::Context(context)); }
@@ -664,7 +671,8 @@ impl Participant for OpenAiCompatParticipant {
             if let Some(context) = streamed.context { on_progress(Progress::Context(context)); }
             rounds.push(streamed.usage);
             thinking.push_str(&streamed.reasoning);
-            let Some(turn) = turn.as_mut().filter(|_| !streamed.calls.is_empty()) else { break };
+            let run_calls = finish_round(&mut reply, &streamed);
+            let Some(turn) = turn.as_mut().filter(|_| run_calls) else { break };
 
             let mut said = json!({
                 "role": "assistant",
@@ -744,7 +752,8 @@ impl Participant for OpenAiCompatParticipant {
             reply.text.push_str(&note);
         }
         if deepseek && !approver.stop_on_approval() && !thinking.is_empty() && !thinking_off {
-            self.remember_reasoning(&reply.text, thinking);
+            // Keyed by the text the chat saves, which is what comes back.
+            self.remember_reasoning(&reply.saved_text(), thinking);
         }
 
         let info = match info {
@@ -828,6 +837,14 @@ struct Streamed {
     calls: Vec<ToolCall>,
     context: Option<ContextUse>,
     usage: Usage,
+    cut_off: Option<CutOff>,
+}
+
+/// Mark the reply with how this answer ended, and say whether to run its
+/// tool calls. Those of a cut-off answer may be incomplete, so none are run.
+fn finish_round(reply: &mut Reply, streamed: &Streamed) -> bool {
+    reply.cut_off = streamed.cut_off;
+    streamed.cut_off.is_none() && !streamed.calls.is_empty()
 }
 
 /// Read an event stream to its end, passing on the text as it arrives.
@@ -887,6 +904,7 @@ async fn read_stream(response: reqwest::Response, url: &str, on_text: &mut (dyn 
                     }
                 }
                 SseLine::Context(context) => out.context = Some(context),
+                SseLine::CutOff(cut_off) => out.cut_off = Some(cut_off),
                 SseLine::Usage { input, output, cached, cost_usd } => out.usage = Usage { input, output, cached, cost_usd },
                 SseLine::Error(message) => {
                     *computer_content |= out.calls.iter().any(ToolCall::has_computer_content);
@@ -2472,5 +2490,125 @@ fn gateway_provider(model: &str) -> Option<apex_core::AgentTool> {
     match model.split('/').next()? {
         "claude" => Some(AgentTool::ClaudeCode), "codex" => Some(AgentTool::Codex),
         "muse" => Some(AgentTool::Muse), "grok" => Some(AgentTool::Grok), "gemini" => Some(AgentTool::Gemini), _ => None,
+    }
+}
+
+#[cfg(test)]
+mod cut_off_tests {
+    use super::*;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    /// A local server answering each POST with the next event stream, and
+    /// counting them. Anything else (the model list) is not found.
+    async fn serve(streams: Vec<String>) -> (String, Arc<std::sync::atomic::AtomicUsize>) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let asked = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let count = asked.clone();
+        tokio::spawn(async move {
+            loop {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let mut bytes = Vec::new();
+                let mut buffer = [0; 8192];
+                // Read the whole request, so closing doesn't reset the reply.
+                loop {
+                    let n = socket.read(&mut buffer).await.unwrap();
+                    bytes.extend_from_slice(&buffer[..n]);
+                    let text = String::from_utf8_lossy(&bytes);
+                    let Some((head, body)) = text.split_once("\r\n\r\n") else { continue };
+                    let length = head.lines().find_map(|line| {
+                        let (key, value) = line.split_once(':')?;
+                        key.eq_ignore_ascii_case("content-length").then(|| value.trim().parse::<usize>().unwrap())
+                    }).unwrap_or(0);
+                    if n == 0 || body.len() >= length { break; }
+                }
+                let (status, body) = if bytes.starts_with(b"POST") {
+                    let n = count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    ("200 OK", streams.get(n).cloned().unwrap_or_default())
+                } else {
+                    ("404 Not Found", String::new())
+                };
+                socket.write_all(format!("HTTP/1.1 {status}\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).as_bytes()).await.unwrap();
+            }
+        });
+        (format!("http://{address}/v1"), asked)
+    }
+
+    fn events(chunks: &[Value]) -> String {
+        chunks.iter().map(|chunk| format!("data: {chunk}\n\n")).collect::<String>() + "data: [DONE]\n\n"
+    }
+
+    fn choice(delta: Value, finish: Value) -> Value {
+        json!({"choices":[{"delta":delta,"finish_reason":finish}]})
+    }
+
+    async fn reply(base_url: &str, tools: bool) -> Reply {
+        let config: ParticipantConfig = serde_json::from_value(json!({"id":"cut", "display_name":"Cut", "backend":{
+            "kind":"open_ai_compatible", "base_url":base_url, "model":"fixture-cut"
+        }})).unwrap();
+        let mut bot = OpenAiCompatParticipant::new(config);
+        if tools {
+            bot = bot.with_tools(&crate::BuildContext::default());
+        }
+        bot.respond(TurnRequest::default(), &|_| {}).await.unwrap()
+    }
+
+    #[tokio::test]
+    async fn chat_completions_marks_a_cut_off_reply() {
+        for (reason, cut_off) in [("length", CutOff::Length), ("content_filter", CutOff::ContentFilter)] {
+            // The usage arrives after, in a chunk with no reason of its own.
+            let (url, _) = serve(vec![events(&[
+                choice(json!({"content":"half an ans"}), Value::Null),
+                choice(json!({}), json!(reason)),
+                json!({"choices":[],"usage":{"prompt_tokens":3,"completion_tokens":2}}),
+            ])]).await;
+            let reply = reply(&url, false).await;
+            assert_eq!(reply.text, "half an ans", "the note is added when the chat saves it");
+            assert_eq!(reply.cut_off, Some(cut_off));
+            assert_eq!(reply.output_tokens, Some(2));
+        }
+        let (url, _) = serve(vec![events(&[choice(json!({"content":"all of it"}), json!("stop"))])]).await;
+        assert_eq!(reply(&url, false).await.cut_off, None);
+    }
+
+    #[tokio::test]
+    async fn an_empty_cut_off_reply_is_still_marked() {
+        let (url, _) = serve(vec![events(&[choice(json!({"reasoning_content":"hmm"}), json!("length"))])]).await;
+        let reply = reply(&url, false).await;
+        assert_eq!(reply.saved_text(), CutOff::Length.note());
+    }
+
+    #[tokio::test]
+    async fn tool_calls_from_a_cut_off_answer_are_not_run() {
+        let call = json!({"tool_calls":[{"index":0,"id":"a","type":"function","function":{"name":"read_file","arguments":"{\"path\":\"no"}}]});
+        let (url, asked) = serve(vec![
+            events(&[choice(call, json!("length"))]),
+            events(&[choice(json!({"content":"went on"}), json!("stop"))]),
+        ]).await;
+        let reply = reply(&url, true).await;
+        assert_eq!(asked.load(std::sync::atomic::Ordering::SeqCst), 1, "no result was sent back");
+        assert_eq!(reply.cut_off, Some(CutOff::Length));
+        assert_eq!(reply.text, "");
+    }
+
+    /// Local servers can't be reached through the Responses route, so this
+    /// drives its stream reader and the helper the reply loop finishes with.
+    #[tokio::test]
+    async fn responses_marks_a_cut_off_reply() {
+        for (reason, cut_off) in [("max_output_tokens", CutOff::Length), ("content_filter", CutOff::ContentFilter)] {
+            let incomplete = json!({"type":"response.incomplete","response":{
+                "id":"resp","model":"gpt","created_at":1,"status":"incomplete",
+                "incomplete_details":{"reason":reason},
+                "output":[{"type":"message","role":"assistant","content":[{"type":"output_text","text":"half"}]}]
+            }});
+            let (url, _) = serve(vec![format!("data: {incomplete}\n\n")]).await;
+            let url = format!("{url}/responses");
+            let response = reqwest::Client::new().post(&url).send().await.unwrap();
+            let streamed = read_stream(response, &url, &mut |_| {}, &mut false).await.unwrap();
+            let mut reply = Reply::text(streamed.text.clone());
+            assert!(!finish_round(&mut reply, &streamed));
+            assert_eq!(reply.text, "half");
+            assert_eq!(reply.cut_off, Some(cut_off));
+        }
     }
 }

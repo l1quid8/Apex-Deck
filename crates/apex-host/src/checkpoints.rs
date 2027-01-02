@@ -12,10 +12,13 @@
 //! A checkpoint also names the files it couldn't read, and one that failed
 //! outright is still listed. Who changed such a file, and when, isn't known, so
 //! a revert says it may be someone else's work instead of claiming it.
+//!
+//! Git knows nothing of the checkpoint lists, so cleanup first gives every tree
+//! they name a ref under `KEEP_REFS`, and only then lets Git pack and prune.
 
 use std::collections::{BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, RwLock};
 
 use apex_core::ParticipantId;
 use serde::{Deserialize, Serialize};
@@ -24,6 +27,20 @@ use serde::{Deserialize, Serialize};
 pub const SKIPPED_FOLDERS: &[&str] = &["node_modules", "target", ".venv", "venv", "__pycache__", ".next", ".turbo", ".gradle", "Pods", ".git"];
 /// Files larger than this are left out of snapshots, so a revert can't restore them.
 pub const MAX_FILE: u64 = 50 * 1024 * 1024;
+
+/// Refs that keep what a store must not lose. Rebuilt at every cleanup.
+const KEEP_REFS: &str = "refs/deck/keep";
+/// A store with more loose objects than this is cleaned without waiting (Git's own default).
+const LOOSE_LIMIT: u64 = 6700;
+/// How often every store is cleaned, and how long after its first cleanup
+/// nothing is deleted from it.
+const CLEANUP_EVERY: std::time::Duration = std::time::Duration::from_secs(14 * 24 * 60 * 60);
+/// The chat and file lists as they were before the first cleanup.
+const BACKUP: &str = "backup-before-cleanup";
+
+/// When a store was first and last cleaned, in seconds since 1970.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+struct Cleaned { first: u64, last: u64 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -131,6 +148,10 @@ pub struct Snapshots {
     lists: Mutex<HashMap<String, Arc<Mutex<()>>>>,
     epochs: Mutex<HashMap<String, Arc<std::sync::atomic::AtomicU64>>>,
     stores: Mutex<HashMap<PathBuf, StoreState>>,
+    /// One per store folder: shared by whatever uses the store, held alone by cleanup.
+    turns: Mutex<HashMap<PathBuf, Arc<RwLock<()>>>>,
+    /// Keeps a fork from moving checkpoints between lists while cleanup reads them.
+    forking: Mutex<()>,
 }
 
 fn isolated_git(
@@ -182,9 +203,19 @@ fn isolated_git(
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped());
     let mut child = command.spawn().map_err(|e| format!("could not run git: {e}"))?;
-    if let Some(input) = input { child.stdin.take().unwrap().write_all(input).map_err(|e| e.to_string())?; }
-    let out = child.wait_with_output().map_err(|e| e.to_string())?;
+    // Written beside the wait: Git may answer before it has read everything.
+    let pipe = child.stdin.take();
+    let (written, out) = std::thread::scope(|scope| {
+        let writer = scope.spawn(move || match (pipe, input) {
+            (Some(mut pipe), Some(input)) => pipe.write_all(input),
+            _ => Ok(()),
+        });
+        let out = child.wait_with_output();
+        (writer.join(), out)
+    });
+    let out = out.map_err(|e| e.to_string())?;
     if !out.status.success() { return Err(String::from_utf8_lossy(&out.stderr).trim().to_string()); }
+    written.map_err(|_| "could not write to git".to_string())?.map_err(|e| e.to_string())?;
     Ok(out.stdout)
 }
 
@@ -310,7 +341,7 @@ pub fn irreversible(command: &str) -> bool {
 }
 
 impl Snapshots {
-    pub fn new(root: PathBuf) -> Self { Snapshots { root, threads: Mutex::default(), lists: Mutex::default(), epochs: Mutex::default(), stores: Mutex::default() } }
+    pub fn new(root: PathBuf) -> Self { Snapshots { root, threads: Mutex::default(), lists: Mutex::default(), epochs: Mutex::default(), stores: Mutex::default(), turns: Mutex::default(), forking: Mutex::default() } }
 
     fn empty_dir(&self) -> PathBuf {
         let empty = self.root.join("empty");
@@ -403,6 +434,13 @@ impl Snapshots {
     fn bump_epoch(&self, thread: &str) {
         self.epoch_cell(thread).fetch_add(1, std::sync::atomic::Ordering::SeqCst);
     }
+
+    fn turn(&self, dir: &Path) -> Arc<RwLock<()>> {
+        Arc::clone(self.turns.lock().unwrap().entry(dir.to_path_buf()).or_default())
+    }
+
+    /// The turn for the store of `cwd`, to be read-locked while the store is used.
+    fn folder_turn(&self, cwd: &Path) -> Arc<RwLock<()>> { self.turn(&self.root.join(folder_key(cwd))) }
 
     /// Tests stand in for a slow snapshot by holding a thread's lock.
     #[cfg(test)]
@@ -548,6 +586,8 @@ impl Snapshots {
             }
         }
         epoch.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        // Held until the list names the new tree, so cleanup can't run in between.
+        let turn = self.folder_turn(cwd); let _turn = turn.read().unwrap_or_else(|e| e.into_inner());
         let taken = self.write_tree(cwd, thread);
         let list = self.list_lock(thread); let _list = list.lock().unwrap();
         let mut file = self.load(thread)?;
@@ -616,6 +656,7 @@ impl Snapshots {
     }
 
     fn plan_from(&self, thread: &str, cwd: &Path, file: &ThreadFile, k: usize) -> Result<RevertPlan, String> {
+        let turn = self.folder_turn(cwd); let _turn = turn.read().unwrap_or_else(|e| e.into_inner());
         let store = self.store(cwd)?;
         let now = { let lock = self.thread_lock(thread); let _guard = lock.lock().unwrap(); self.write_tree(cwd, thread)? };
         let list = &file.checkpoints[k..];
@@ -667,6 +708,7 @@ impl Snapshots {
             return Err("The files couldn't be saved at that point, so only the chat can go back.".into());
         }
         let tree = file.checkpoints[k].tree.clone();
+        let turn = self.folder_turn(cwd); let _turn = turn.read().unwrap_or_else(|e| e.into_inner());
         let store = self.store(cwd)?;
         // Not read then, so there is nothing to put back and no proof it was missing.
         let (mut failed, wanted): (Vec<String>, Vec<String>) = paths.iter().filter(|p| safe_path(p)).cloned().partition(|path| file.checkpoints[k].unsure(path));
@@ -743,6 +785,7 @@ impl Snapshots {
         let _first = first.lock().unwrap();
         let _second = (!Arc::ptr_eq(&first, &second)).then(|| second.lock().unwrap());
         self.bump_epoch(target);
+        let _forking = self.forking.lock().unwrap_or_else(|e| e.into_inner());
         let source_file = { let list = self.list_lock(source); let _list = list.lock().unwrap(); self.load(source) };
         let Ok(mut file) = source_file else { return };
         if let Some(upto) = upto {
@@ -757,25 +800,176 @@ impl Snapshots {
     pub fn diff_since_start(&self, thread: &str, cwd: &Path) -> Option<Result<String, String>> {
         let file = match self.load(thread) { Ok(file) => file, Err(error) => return Some(Err(error)) };
         let first = file.checkpoints.first()?.tree.clone();
+        let turn = self.folder_turn(cwd); let _turn = turn.read().unwrap_or_else(|e| e.into_inner());
         Some(self.store(cwd).and_then(|store| {
             let now = { let lock = self.thread_lock(thread); let _guard = lock.lock().unwrap(); self.write_tree(cwd, thread)?.tree };
             self.git(&store, cwd, None, &["diff", "--no-color", "--no-ext-diff", "--no-renames", &first, &now], None).map(|b| String::from_utf8_lossy(&b).into_owned())
         }))
     }
 
-    /// Drop loose objects no thread can reach any more. Cheap enough to run at startup.
+    /// Pack each store and drop what no chat can go back to. A store is left
+    /// as it is unless everything it must keep can be found and protected.
     pub fn compact(&self) {
-        let Ok(dirs) = std::fs::read_dir(&self.root) else { return };
-        for dir in dirs.flatten() {
-            remove_abandoned(&dir.path());
-            let store = dir.path().join("store.git");
-            if store.join("HEAD").exists() {
-                if self.ensure_store(&store, &dir.path()).is_ok() {
-                    let _ = isolated_git(&self.empty_dir(), Some(&store), None, None, &["gc", "--auto", "--quiet"], None);
+        let Ok(entries) = std::fs::read_dir(&self.root) else { return };
+        let dirs: Vec<PathBuf> = entries.flatten().map(|entry| entry.path()).collect();
+        for dir in &dirs { remove_abandoned(dir); }
+        let stores: Vec<&PathBuf> = dirs.iter().filter(|dir| dir.join("store.git").join("HEAD").exists()).collect();
+        if stores.is_empty() || self.read_lists().is_none() { return; }
+        if let Err(error) = self.back_up(&stores) {
+            eprintln!("[apex-deck] snapshot cleanup skipped, no backup: {error}");
+            return;
+        }
+        for dir in stores {
+            let turn = self.turn(dir);
+            // Never queue for the turn: a queued cleanup would also hold up
+            // the other chats in a folder behind one slow snapshot.
+            let _turn = loop {
+                match turn.try_write() {
+                    Ok(held) => break held,
+                    Err(std::sync::TryLockError::Poisoned(held)) => break held.into_inner(),
+                    Err(std::sync::TryLockError::WouldBlock) => std::thread::sleep(std::time::Duration::from_millis(50)),
                 }
+            };
+            // Read again now that no snapshot can add to this store.
+            let Some(lists) = self.read_lists() else { return };
+            if let Err(error) = self.clean_store(dir, &lists) {
+                eprintln!("[apex-deck] snapshot cleanup left a store as it was: {error}");
             }
         }
     }
+
+    /// Every chat's checkpoint list, or `None` if any of them can't be read:
+    /// what it names can't be protected then.
+    fn read_lists(&self) -> Option<HashMap<String, ThreadFile>> {
+        let _forking = self.forking.lock().unwrap_or_else(|e| e.into_inner());
+        let entries = match std::fs::read_dir(self.root.join("threads")) {
+            Ok(entries) => entries,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Some(HashMap::new()),
+            Err(_) => return None,
+        };
+        let mut lists = HashMap::new();
+        for entry in entries {
+            let path = entry.ok()?.path();
+            if path.extension().is_none_or(|extension| extension != "json") { continue; }
+            let thread = path.file_stem()?.to_str()?;
+            lists.insert(thread.to_string(), self.load(thread).ok()?);
+        }
+        Some(lists)
+    }
+
+    /// Copy the chat lists and each store folder's file lists, once, before the
+    /// first cleanup. Putting them back is the way back.
+    fn back_up(&self, stores: &[&PathBuf]) -> std::io::Result<()> {
+        let backup = self.root.join(BACKUP);
+        if backup.exists() { return Ok(()); }
+        let partial = self.root.join(format!("{BACKUP}.partial"));
+        if partial.exists() { std::fs::remove_dir_all(&partial)?; }
+        std::fs::create_dir_all(&partial)?;
+        let threads = self.root.join("threads");
+        for dir in stores.iter().copied().chain(threads.exists().then_some(&threads)) {
+            let Some(name) = dir.file_name() else { continue };
+            std::fs::create_dir_all(partial.join(name))?;
+            for entry in std::fs::read_dir(dir)? {
+                let entry = entry?;
+                let file = entry.file_name();
+                let wanted = if *dir == threads { file.to_string_lossy().ends_with(".json") } else { index_owner(&file.to_string_lossy()).is_some() };
+                if !wanted { continue; }
+                let copy = partial.join(name).join(&file);
+                // Snapshots go by an index's date, so the copy keeps it.
+                let copied = std::fs::metadata(entry.path()).and_then(|m| m.modified())
+                    .and_then(|date| std::fs::copy(entry.path(), &copy).and_then(|_| set_date(&copy, date)));
+                match copied {
+                    Err(error) if error.kind() != std::io::ErrorKind::NotFound => return Err(error),
+                    _ => {}
+                }
+            }
+        }
+        std::fs::write(partial.join("README"), "The chat and file lists from before Apex Deck first cleaned up its snapshots.\nTo go back, close Deck and copy these folders over the ones beside this folder.\n")?;
+        std::fs::rename(&partial, &backup)
+    }
+
+    fn clean_store(&self, dir: &Path, lists: &HashMap<String, ThreadFile>) -> Result<(), String> {
+        let store = dir.join("store.git");
+        self.ensure_store(&store, dir)?;
+        let git = |index: Option<&Path>, args: &[&str], input: Option<&[u8]>| {
+            isolated_git(&self.empty_dir(), Some(&store), None, index, args, input)
+        };
+        let marker = dir.join("cleaned.json");
+        let cleaned: Option<Cleaned> = std::fs::read(&marker).ok().and_then(|bytes| serde_json::from_slice(&bytes).ok());
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_err(|e| e.to_string())?.as_secs();
+        let every = CLEANUP_EVERY.as_secs();
+        if cleaned.is_some_and(|at| now.saturating_sub(at.last) < every) {
+            let counted = text(git(None, &["count-objects", "-v"], None)?);
+            let loose: u64 = counted.lines().find_map(|line| line.strip_prefix("count: ")).and_then(|n| n.parse().ok()).unwrap_or(0);
+            if loose <= LOOSE_LIMIT { return Ok(()); }
+        }
+
+        // Every listed tree that is in this store, whichever folder its chat is
+        // in now: a project may have moved or gone.
+        let listed: BTreeSet<&str> = lists.values().flat_map(|file| file.checkpoints.iter().map(|c| c.tree.as_str()))
+            .filter(|tree| !tree.is_empty() && tree.bytes().all(|b| b.is_ascii_hexdigit()))
+            .collect();
+        let mut keep = BTreeSet::new();
+        if !listed.is_empty() {
+            let input: String = listed.iter().map(|tree| format!("{tree}\n")).collect();
+            for line in text(git(None, &["cat-file", "--batch-check"], Some(input.as_bytes()))?).lines() {
+                let mut fields = line.split(' ');
+                if let (Some(id), Some("tree")) = (fields.next(), fields.next()) { keep.insert(id.to_string()); }
+            }
+        }
+
+        // The next snapshot starts from a chat's file list (its index), which
+        // can name files no checkpoint does.
+        let mut orphans = Vec::new();
+        for entry in std::fs::read_dir(dir).map_err(|e| e.to_string())? {
+            let entry = entry.map_err(|e| e.to_string())?;
+            let name = entry.file_name().to_string_lossy().into_owned();
+            let Some((thread, old)) = index_owner(&name) else { continue };
+            if !lists.contains_key(thread) { orphans.push(entry.path()); continue; }
+            if old && dir.join(format!("dated-index-{thread}")).exists() { continue; }
+            // Named like a snapshot's working copy, so one left behind is removed.
+            let copy = NextIndex { path: dir.join(format!("{name}.next-cleanup-{}", std::process::id())), from: None };
+            std::fs::copy(entry.path(), &copy.path).map_err(|e| e.to_string())?;
+            keep.insert(text(git(Some(&copy.path), &["write-tree"], None)?));
+        }
+
+        // Anything missing means the store is damaged.
+        if !keep.is_empty() {
+            let input: String = keep.iter().map(|tree| format!("{tree}\n")).collect();
+            let reached = git(None, &["rev-list", "--objects", "--stdin"], Some(input.as_bytes()))?;
+            let input: String = String::from_utf8_lossy(&reached).lines()
+                .filter_map(|line| line.split(' ').next()).map(|id| format!("{id}\n")).collect();
+            let found = git(None, &["cat-file", "--batch-check"], Some(input.as_bytes()))?;
+            if String::from_utf8_lossy(&found).lines().any(|line| line.ends_with(" missing")) {
+                return Err("saved files are missing from it".into());
+            }
+        }
+
+        for orphan in orphans { let _ = std::fs::remove_file(orphan); }
+        let refs = text(git(None, &["for-each-ref", "--format=%(refname)", KEEP_REFS], None)?);
+        let wanted: BTreeSet<String> = keep.iter().map(|tree| format!("{KEEP_REFS}/{tree}")).collect();
+        let mut changes: String = keep.iter().map(|tree| format!("update {KEEP_REFS}/{tree} {tree}\n")).collect();
+        for name in refs.lines().filter(|name| !wanted.contains(*name)) { changes.push_str(&format!("delete {name}\n")); }
+        if !changes.is_empty() { git(None, &["update-ref", "--stdin"], Some(changes.as_bytes()))?; }
+
+        // Not `--auto`, which may leave Git working after it returns.
+        let first = cleaned.map_or(now, |at| at.first);
+        let prune = if now.saturating_sub(first) < every { "--no-prune" } else { "--prune=2.weeks.ago" };
+        git(None, &["gc", "--quiet", prune], None)?;
+        let bytes = serde_json::to_vec(&Cleaned { first, last: now }).map_err(|e| e.to_string())?;
+        std::fs::write(marker, bytes).map_err(|e| e.to_string())
+    }
+}
+
+/// The chat a file list in a store folder belongs to, and whether it is from
+/// an earlier Deck. `None` for anything else, including working copies.
+fn index_owner(name: &str) -> Option<(&str, bool)> {
+    let (thread, old) = match name.strip_prefix("dated-index-") {
+        Some(thread) => (thread, false),
+        None => (name.strip_prefix("index-")?, true),
+    };
+    // A chat's name holds no dot; Git's locks and working copies do.
+    (!thread.contains('.')).then_some((thread, old))
 }
 
 /// Remove working copies of an index left by a snapshot that was cut off. A day
@@ -1470,5 +1664,263 @@ mod tests {
         snaps.compact();
 
         assert!(!marker.exists(), "Hostile script must never be executed by any git operation");
+    }
+
+    fn make_writable(path: &Path) -> std::fs::Permissions {
+        let kept = std::fs::metadata(path).unwrap().permissions();
+        let mut writable = kept.clone();
+        #[allow(clippy::permissions_set_readonly_false)]
+        writable.set_readonly(false);
+        std::fs::set_permissions(path, writable).unwrap();
+        kept
+    }
+
+    /// Date everything in the store of `cwd` fifteen days back.
+    fn age(snaps: &Snapshots, cwd: &Path) {
+        let at = std::time::SystemTime::now() - std::time::Duration::from_secs(15 * 24 * 60 * 60);
+        let mut stack = vec![snaps.root.join(folder_key(cwd)).join("store.git").join("objects")];
+        while let Some(dir) = stack.pop() {
+            for entry in std::fs::read_dir(dir).unwrap().flatten() {
+                if entry.file_type().unwrap().is_dir() { stack.push(entry.path()); continue; }
+                let kept = make_writable(&entry.path());
+                set_date(&entry.path(), at).unwrap();
+                std::fs::set_permissions(entry.path(), kept).unwrap();
+            }
+        }
+    }
+
+    /// Make the store's cleanups look as if they happened fifteen days earlier.
+    fn two_weeks_pass(dir: &Path) {
+        let marker = dir.join("cleaned.json");
+        let mut at: Cleaned = serde_json::from_slice(&std::fs::read(&marker).unwrap()).unwrap();
+        let passed = 15 * 24 * 60 * 60;
+        at.first -= passed;
+        at.last -= passed;
+        std::fs::write(marker, serde_json::to_vec(&at).unwrap()).unwrap();
+    }
+
+    fn has(dir: &Path, id: &str) -> bool {
+        let empty = dir.parent().unwrap().join("empty");
+        isolated_git(&empty, Some(&dir.join("store.git")), None, None, &["cat-file", "-e", id], None).is_ok()
+    }
+
+    fn loose(dir: &Path, id: &str) -> PathBuf { dir.join("store.git").join("objects").join(&id[..2]).join(&id[2..]) }
+
+    fn untouched(dir: &Path) -> bool {
+        !dir.join("cleaned.json").exists() && !dir.join("store.git").join("refs").join("deck").exists()
+    }
+
+    fn blob(snaps: &Snapshots, cwd: &Path, tree: &str, name: &str) -> String {
+        let store = snaps.store(cwd).unwrap();
+        text(snaps.git(&store, cwd, None, &["rev-parse", &format!("{tree}:{name}")], None).unwrap())
+    }
+
+    /// Chat `thread` saves `text` in `name` and then changes it, so only the
+    /// returned checkpoint still needs the first contents.
+    fn saved_then_changed(snaps: &Snapshots, cwd: &Path, thread: &str, name: &str, text: &str) -> (String, String) {
+        std::fs::write(cwd.join(name), text).unwrap();
+        let point = snaps.take(thread, cwd, 0, Kind::Send, None).unwrap();
+        let id = blob(snaps, cwd, &point.tree, name);
+        std::fs::write(cwd.join(name), format!("{text}, changed")).unwrap();
+        snaps.take(thread, cwd, 1, Kind::Idle, None).unwrap();
+        (point.tree, id)
+    }
+
+    #[test]
+    fn cleanup_keeps_old_points_and_drops_a_deleted_chats_data() {
+        let (cwd, snaps) = folder("cleanup");
+        let dir = snaps.root.join(folder_key(&cwd));
+        let (_, kept) = saved_then_changed(&snaps, &cwd, "t", "a.txt", "mine");
+        let (gone_tree, gone) = saved_then_changed(&snaps, &cwd, "gone", "b.txt", "theirs");
+        snaps.delete("gone");
+        age(&snaps, &cwd);
+
+        snaps.compact();
+        assert!(has(&dir, &gone), "the first cleanup deletes nothing");
+        two_weeks_pass(&dir);
+        snaps.compact();
+        assert!(has(&dir, &kept));
+        assert!(!has(&dir, &gone) && !has(&dir, &gone_tree));
+
+        std::fs::write(cwd.join("a.txt"), "later").unwrap();
+        assert!(snaps.restore("t", &cwd, 0, None, &["a.txt".into()]).unwrap().is_empty());
+        assert_eq!(std::fs::read_to_string(cwd.join("a.txt")).unwrap(), "mine");
+        std::fs::write(cwd.join("new.txt"), "new").unwrap();
+        snaps.take("t", &cwd, 2, Kind::Send, None).unwrap();
+        std::fs::remove_dir_all(cwd.parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn cleanup_drops_what_clear_and_rewind_forgot_and_keeps_what_is_shared() {
+        let (cwd, snaps) = folder("cleanup-forget");
+        let dir = snaps.root.join(folder_key(&cwd));
+        std::fs::write(cwd.join("shared.txt"), "shared").unwrap();
+        let (_, cleared) = saved_then_changed(&snaps, &cwd, "cleared", "c.txt", "cleared");
+        std::fs::remove_file(cwd.join("c.txt")).unwrap();
+        snaps.take("rewound", &cwd, 0, Kind::Send, None).unwrap();
+        std::fs::write(cwd.join("r.txt"), "rewound away").unwrap();
+        let later = snaps.take("rewound", &cwd, 2, Kind::Send, None).unwrap();
+        let rewound = blob(&snaps, &cwd, &later.tree, "r.txt");
+        let shared = blob(&snaps, &cwd, &later.tree, "shared.txt");
+        std::fs::remove_file(cwd.join("r.txt")).unwrap();
+        snaps.clear("cleared", Some(&cwd));
+        snaps.rewind("rewound", &cwd, 1, None, Kind::Restore).unwrap();
+        age(&snaps, &cwd);
+
+        snaps.compact();
+        two_weeks_pass(&dir);
+        snaps.compact();
+        assert!(!has(&dir, &cleared) && !has(&dir, &rewound));
+        assert!(has(&dir, &shared));
+        std::fs::remove_dir_all(cwd.parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn cleanup_keeps_what_only_a_chats_file_list_names() {
+        let (cwd, snaps) = folder("cleanup-index");
+        let dir = snaps.root.join(folder_key(&cwd));
+        snaps.take("t", &cwd, 0, Kind::Open, None).unwrap();
+        std::fs::write(cwd.join("a.txt"), "looked at, never listed").unwrap();
+        let unlisted = snaps.write_tree(&cwd, "t").unwrap().tree;
+        let named = blob(&snaps, &cwd, &unlisted, "a.txt");
+        // A chat deleted while its project was elsewhere left this behind.
+        std::fs::copy(snaps.index(&cwd, "t"), snaps.index(&cwd, "left-over")).unwrap();
+        age(&snaps, &cwd);
+
+        snaps.compact();
+        two_weeks_pass(&dir);
+        snaps.compact();
+        assert!(has(&dir, &named));
+        assert!(!snaps.index(&cwd, "left-over").exists());
+        snaps.take("t", &cwd, 1, Kind::Send, None).unwrap();
+        std::fs::remove_dir_all(cwd.parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn cleanup_protects_the_points_of_a_missing_project() {
+        let (cwd, snaps) = folder("cleanup-missing");
+        let dir = snaps.root.join(folder_key(&cwd));
+        let (tree, id) = saved_then_changed(&snaps, &cwd, "t", "a.txt", "one");
+        age(&snaps, &cwd);
+        std::fs::remove_dir_all(&cwd).unwrap();
+
+        snaps.compact();
+        two_weeks_pass(&dir);
+        snaps.compact();
+        assert!(has(&dir, &tree) && has(&dir, &id));
+        std::fs::remove_dir_all(cwd.parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn an_unreadable_list_stops_all_cleanup() {
+        let (cwd, snaps) = folder("cleanup-unreadable");
+        let dir = snaps.root.join(folder_key(&cwd));
+        saved_then_changed(&snaps, &cwd, "t", "a.txt", "one");
+        std::fs::write(snaps.thread_path("broken"), "{").unwrap();
+        std::fs::copy(snaps.index(&cwd, "t"), snaps.index(&cwd, "left-over")).unwrap();
+
+        snaps.compact();
+        assert!(untouched(&dir));
+        assert!(snaps.index(&cwd, "left-over").exists());
+        std::fs::remove_dir_all(cwd.parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn a_damaged_store_is_left_alone() {
+        let (cwd, snaps) = folder("cleanup-damaged");
+        let dir = snaps.root.join(folder_key(&cwd));
+        let (_, lost) = saved_then_changed(&snaps, &cwd, "t", "a.txt", "one");
+        make_writable(&loose(&dir, &lost));
+        std::fs::remove_file(loose(&dir, &lost)).unwrap();
+        std::fs::copy(snaps.index(&cwd, "t"), snaps.index(&cwd, "left-over")).unwrap();
+
+        snaps.compact();
+        assert!(untouched(&dir));
+        assert!(snaps.index(&cwd, "left-over").exists());
+        std::fs::remove_dir_all(cwd.parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn putting_the_backed_up_lists_back_brings_a_chats_points_back() {
+        let (cwd, snaps) = folder("cleanup-backup");
+        saved_then_changed(&snaps, &cwd, "t", "a.txt", "one");
+        age(&snaps, &cwd);
+        snaps.compact();
+        snaps.delete("t");
+        snaps.compact();
+
+        let backup = snaps.root.join(BACKUP);
+        for folder in ["threads".to_string(), folder_key(&cwd)] {
+            for entry in std::fs::read_dir(backup.join(&folder)).unwrap().flatten() {
+                std::fs::copy(entry.path(), snaps.root.join(&folder).join(entry.file_name())).unwrap();
+            }
+        }
+        assert!(snaps.index(&cwd, "t").exists());
+        assert!(snaps.restore("t", &cwd, 0, None, &["a.txt".into()]).unwrap().is_empty());
+        assert_eq!(std::fs::read_to_string(cwd.join("a.txt")).unwrap(), "one");
+        std::fs::remove_dir_all(cwd.parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn snapshots_and_cleanup_take_turns() {
+        let (cwd, snaps) = folder("cleanup-turns");
+        let dir = snaps.root.join(folder_key(&cwd));
+        std::fs::write(cwd.join("a.txt"), "one").unwrap();
+        snaps.take("t", &cwd, 0, Kind::Send, None).unwrap();
+        let snaps = Arc::new(snaps);
+        let turn = snaps.turn(&dir);
+        let wait = std::time::Duration::from_secs(30);
+        let short = std::time::Duration::from_millis(500);
+
+        // A snapshot that arrives during cleanup waits for it.
+        let cleaning = turn.write().unwrap();
+        let (done, taken) = std::sync::mpsc::channel();
+        let (other, work) = (Arc::clone(&snaps), cwd.clone());
+        std::thread::spawn(move || { let _ = done.send(other.take("u", &work, 0, Kind::Send, None).is_ok()); });
+        assert!(taken.recv_timeout(short).is_err());
+        drop(cleaning);
+        assert!(taken.recv_timeout(wait).unwrap());
+
+        // Cleanup waits for a snapshot under way, without holding up another.
+        let snapshot = turn.read().unwrap();
+        let (done, cleaned) = std::sync::mpsc::channel();
+        let other = Arc::clone(&snaps);
+        std::thread::spawn(move || { other.compact(); let _ = done.send(()); });
+        assert!(cleaned.recv_timeout(short).is_err());
+        assert!(untouched(&dir));
+        snaps.take("v", &cwd, 0, Kind::Send, None).unwrap();
+        drop(snapshot);
+        cleaned.recv_timeout(wait).unwrap();
+        assert!(dir.join("cleaned.json").exists());
+        std::fs::remove_dir_all(cwd.parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn a_store_over_gits_limit_is_cleaned_early_and_loses_nothing() {
+        let (cwd, snaps) = folder("cleanup-limit");
+        let dir = snaps.root.join(folder_key(&cwd));
+        std::fs::write(cwd.join("work.txt"), "first").unwrap();
+        snaps.take("t", &cwd, 0, Kind::Send, None).unwrap();
+        snaps.compact();
+        let first = std::fs::read(dir.join("cleaned.json")).unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(1100));
+        snaps.compact();
+        assert_eq!(std::fs::read(dir.join("cleaned.json")).unwrap(), first, "a small store waits two weeks");
+
+        // Enough that Git's own sampled estimate is over its limit too.
+        for n in 0..7600 { std::fs::write(cwd.join(format!("f{n}.txt")), format!("file {n}")).unwrap(); }
+        let point = snaps.take("t", &cwd, 1, Kind::Send, None).unwrap();
+        let id = blob(&snaps, &cwd, &point.tree, "f1.txt");
+        std::fs::write(cwd.join("f1.txt"), "changed").unwrap();
+        snaps.take("t", &cwd, 2, Kind::Idle, None).unwrap();
+        age(&snaps, &cwd);
+        snaps.compact();
+        assert_ne!(std::fs::read(dir.join("cleaned.json")).unwrap(), first);
+        assert!(has(&dir, &id) && has(&dir, &point.tree));
+        assert!(!loose(&dir, &id).exists(), "packed");
+        assert!(snaps.restore("t", &cwd, 1, None, &["f1.txt".into()]).unwrap().is_empty());
+        assert_eq!(std::fs::read_to_string(cwd.join("f1.txt")).unwrap(), "file 1");
+        snaps.take("t", &cwd, 3, Kind::Send, None).unwrap();
+        std::fs::remove_dir_all(cwd.parent().unwrap()).unwrap();
     }
 }

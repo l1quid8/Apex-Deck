@@ -59,6 +59,53 @@ pub(crate) async fn reply(config: ParticipantConfig, request: TurnRequest, attac
     }))
         .await.map_err(|_|"The assistant provider timed out. You can retry or select another provider.".to_string())?
         .map_err(|error|error.to_string())?;
+    if let Some(cut_off)=reply.cut_off { return Err(cut_off.error().into()); }
     report_api_request(StepStatus::Done);
     Ok((reply,ComputerUse{used:used.into_inner(),text_only:text_only.into_inner()}))
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use super::*;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    /// An API profile whose every answer stops at the model's output limit.
+    pub(crate) async fn cut_off_profile() -> ParticipantConfig {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            loop {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let mut bytes = Vec::new();
+                let mut buffer = [0; 8192];
+                // Read the whole request, so closing doesn't reset the reply.
+                loop {
+                    let n = socket.read(&mut buffer).await.unwrap();
+                    bytes.extend_from_slice(&buffer[..n]);
+                    let text = String::from_utf8_lossy(&bytes);
+                    let Some((head, body)) = text.split_once("\r\n\r\n") else { continue };
+                    let length = head.lines().find_map(|line| {
+                        let (key, value) = line.split_once(':')?;
+                        key.eq_ignore_ascii_case("content-length").then(|| value.trim().parse::<usize>().unwrap())
+                    }).unwrap_or(0);
+                    if n == 0 || body.len() >= length { break; }
+                }
+                let (status, body) = if bytes.starts_with(b"POST") {
+                    ("200 OK", "data: {\"choices\":[{\"delta\":{\"content\":\"half\"},\"finish_reason\":\"length\"}]}\n\ndata: [DONE]\n\n")
+                } else {
+                    ("404 Not Found", "")
+                };
+                socket.write_all(format!("HTTP/1.1 {status}\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).as_bytes()).await.unwrap();
+            }
+        });
+        serde_json::from_value(serde_json::json!({"id":"cut","display_name":"Cut","backend":{
+            "kind":"open_ai_compatible","base_url":format!("http://{address}/v1"),"model":"fixture-cut"
+        }})).unwrap()
+    }
+
+    #[tokio::test]
+    async fn a_cut_off_assistant_reply_is_an_error() {
+        let result = reply(cut_off_profile().await, TurnRequest::default(), vec![]).await;
+        assert_eq!(result.map(|(reply, _)| reply.text).unwrap_err(), apex_core::CutOff::Length.error());
+    }
 }

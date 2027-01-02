@@ -88,12 +88,91 @@ pub struct Reply {
     pub cost_micros: Option<u64>,
     /// True when `cost_micros` is an estimate (such as a price quote), not a figure the provider reported.
     pub cost_estimated: bool,
+    /// Set when the provider ended the reply before the model had finished.
+    pub cut_off: Option<CutOff>,
 }
 
 impl Reply {
     pub fn text(text: impl Into<String>) -> Self {
         Self { text: text.into(), ..Self::default() }
     }
+
+    /// The text a chat saves: a cut-off reply says so at its end, after
+    /// closing any code block it stopped inside, so the note isn't read as code.
+    pub fn saved_text(&self) -> String {
+        let Some(cut_off) = self.cut_off else { return self.text.clone() };
+        let mut text = self.text.trim().to_string();
+        if let Some(fence) = open_fence(&text) {
+            text.push('\n');
+            text.push_str(&fence);
+        }
+        if !text.is_empty() {
+            text.push_str("\n\n");
+        }
+        text.push_str(cut_off.note());
+        text
+    }
+}
+
+/// Why a provider ended a reply early.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CutOff {
+    /// The model reached its output limit.
+    Length,
+    /// The provider's content filter stopped it.
+    ContentFilter,
+}
+
+impl CutOff {
+    /// What the chat shows at the end of the reply.
+    pub fn note(self) -> &'static str {
+        match self {
+            Self::Length => "*[The reply was cut off at the model's output limit. Say continue to keep going.]*",
+            Self::ContentFilter => "*[The reply was cut off by the provider's content filter.]*",
+        }
+    }
+
+    /// The error for work that is no use unfinished, such as a summary.
+    pub fn error(self) -> &'static str {
+        match self {
+            Self::Length => "The answer was cut off at the model's output limit, so it wasn't used.",
+            Self::ContentFilter => "The answer was cut off by the provider's content filter, so it wasn't used.",
+        }
+    }
+}
+
+/// The line that closes the Markdown code block `text` ends inside, if any.
+fn open_fence(text: &str) -> Option<String> {
+    let mut open: Option<(usize, char, usize)> = None;
+    for line in text.lines() {
+        let mut rest = line.trim_start();
+        let mut indent = line.len() - rest.len();
+        if open.is_none() {
+            // A block can open on a list item's own line.
+            let number = rest.trim_start_matches(|c: char| c.is_ascii_digit());
+            let item = if number.len() < rest.len() {
+                number.strip_prefix(". ").or_else(|| number.strip_prefix(") "))
+            } else {
+                ["- ", "* ", "+ "].iter().find_map(|marker| rest.strip_prefix(marker))
+            };
+            if let Some(item) = item {
+                indent += rest.len() - item.len();
+                rest = item;
+            }
+        }
+        let Some(mark) = rest.chars().next().filter(|c| matches!(c, '`' | '~')) else { continue };
+        let after = rest.trim_start_matches(mark);
+        let length = rest.len() - after.len();
+        if length < 3 {
+            continue;
+        }
+        match open {
+            None if mark == '~' || !after.contains('`') => open = Some((indent, mark, length)),
+            Some((at, opened, needed)) if mark == opened && length >= needed && indent <= at + 3 && after.trim().is_empty() => open = None,
+            _ => {}
+        }
+    }
+    open.map(|(indent, mark, length)| format!("{}{}", " ".repeat(indent), mark.to_string().repeat(length)))
 }
 
 /// Why a participant could not reply.
@@ -200,4 +279,44 @@ pub trait Participant: Send + Sync {
     /// calls this before dropping a response future on Stop. Implementations
     /// must bound cleanup and report a failure when owned work may remain.
     async fn cancel_active_turn(&self) -> Result<bool, String> { Ok(false) }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn saved(text: &str, cut_off: CutOff) -> String {
+        Reply { cut_off: Some(cut_off), ..Reply::text(text) }.saved_text()
+    }
+
+    #[test]
+    fn a_finished_reply_is_saved_as_it_is() {
+        assert_eq!(Reply::text("```\nopen").saved_text(), "```\nopen");
+    }
+
+    #[test]
+    fn the_note_says_why_and_stands_alone_when_nothing_was_written() {
+        for cut_off in [CutOff::Length, CutOff::ContentFilter] {
+            assert_eq!(saved("Half", cut_off), format!("Half\n\n{}", cut_off.note()));
+            assert_eq!(saved("  ", cut_off), cut_off.note());
+        }
+        assert_ne!(CutOff::Length.note(), CutOff::ContentFilter.note());
+    }
+
+    #[test]
+    fn an_open_code_block_is_closed_before_the_note() {
+        let note = CutOff::Length.note();
+        for (text, fence) in [
+            ("```rust\nfn main() {", "```"),
+            ("~~~~\n~~~\nstill inside", "~~~~"),
+            ("````md\n```\nstill inside", "````"),
+            ("1. Run:\n\n    ```sh\n    ls", "    ```"),
+            ("- ```sh\n  ls", "  ```"),
+        ] {
+            assert_eq!(saved(text, CutOff::Length), format!("{text}\n{fence}\n\n{note}"), "{text:?}");
+        }
+        for text in ["```\ndone\n```\nand th", "Use ``` to fence", "```inline``` then", "- ```\n  x\n  ```"] {
+            assert_eq!(saved(text, CutOff::Length), format!("{text}\n\n{note}"), "{text:?}");
+        }
+    }
 }

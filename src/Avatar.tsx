@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState, type CSSProperties } from "react";
+import { useEffect, useMemo, useRef, useState, useSyncExternalStore, type CSSProperties } from "react";
 
 import type { AssistantAvatarAsset, AssistantRef } from "./assistantIdentity";
 import { avatarOwnerKey, type AvatarDraftOwner, type AssistantAvatarApi } from "./assistantAvatar";
@@ -58,8 +58,12 @@ function PatternAvatar({ seed, color, size = "md", working = false, levels, refi
   const planRefill = useRefill(refills?.plan);
   // A shared cell restarts when either side begins, never when a timer ends.
   const bothRefill = (contextRefill || planRefill) && `${refills?.context}-${refills?.plan}`;
+  const shimmering = useShimmer(working);
   const context = levels?.context;
   const plan = levels?.plan;
+
+  // Only a moving picture needs an element for every cell.
+  const moving = shimmering || frame !== null || Boolean(contextRefill || planRefill);
 
   // The chat clock ticks even for finished replies. Keep the whole rendered
   // grid stable between changes, including when the caller rebuilds levels.
@@ -70,7 +74,7 @@ function PatternAvatar({ seed, color, size = "md", working = false, levels, refi
     if (context === undefined || plan === undefined) {
       return (
         <span className={base} style={style} aria-hidden="true">
-          {cells.map((cell, i) => {
+          {!moving ? <Still size={size} percents={cells.map(cell => cell.on ? 100 : UNLIT_PERCENT)} /> : cells.map((cell, i) => {
             const lit = frame ? frame[i] : cell.on;
             return <i key={i} className={lit ? "on" : undefined} style={lit && working ? { animationDelay: `${cell.wave * SHIMMER_STEP_MS}ms` } : undefined} />;
           })}
@@ -83,7 +87,7 @@ function PatternAvatar({ seed, color, size = "md", working = false, levels, refi
     const playing = { context: contextRefill, plan: planRefill, both: bothRefill };
     return (
       <span className={`${base} battery${shell === "ok" ? "" : ` ${shell}`}`} style={style} aria-hidden="true">
-        {battery.map((cell, i) => {
+        {!moving ? <Still size={size} percents={battery.map(cell => Math.round(cell.alpha * 100))} /> : battery.map((cell, i) => {
           const refill = cell.on && playing[cell.side];
           const pixel: Record<string, string> = { "--a": `${Math.round(cell.alpha * 100)}%` };
           if (refill) pixel.animationDelay = `${refillDelay(Math.floor(i / GRID))}ms`;
@@ -93,7 +97,40 @@ function PatternAvatar({ seed, color, size = "md", working = false, levels, refi
         {shell === "critical" && <b className="identicon-low">low</b>}
       </span>
     );
-  }, [seed, color, size, working, frame, context, plan, contextRefill, planRefill, bothRefill]);
+  }, [seed, color, size, working, moving, frame, context, plan, contextRefill, planRefill, bothRefill]);
+}
+
+/** How strongly a cell outside the pattern shows without a battery. Matches `.identicon i`. */
+const UNLIT_PERCENT = 9;
+
+/** The whole grid as one drawing: a path for each strength, in units of one
+ *  cell plus its gap. styles.css sizes it from the same variables as the grid.
+ *  Large pictures have rounded cells, which take three strokes of that path. */
+function Still({ size, percents }: { size: "sm" | "md" | "lg"; percents: number[] }) {
+  const paths = new Map<number, string>();
+  percents.forEach((percent, i) => {
+    paths.set(percent, `${paths.get(percent) ?? ""}M${i % GRID} ${Math.floor(i / GRID)}h1`);
+  });
+  return (
+    <svg className="identicon-still">
+      {[...paths].map(([percent, d]) => size === "lg"
+        ? <g key={percent} opacity={percent / 100}><path d={d} /><path className="top" d={d} /><path className="bottom" d={d} /></g>
+        : <path key={percent} d={d} opacity={percent / 100} />)}
+    </svg>
+  );
+}
+
+/** Whether the working shimmer is actually running: not with Reduce Motion on. */
+function useShimmer(working: boolean): boolean {
+  return useSyncExternalStore(
+    (changed) => {
+      const query = working ? window.matchMedia?.("(prefers-reduced-motion: reduce)") : undefined;
+      query?.addEventListener("change", changed);
+      return () => query?.removeEventListener("change", changed);
+    },
+    () => working && !window.matchMedia?.("(prefers-reduced-motion: reduce)").matches,
+    () => working,
+  );
 }
 
 /** Restart only the side whose counter advanced. Cancel its old timeout so

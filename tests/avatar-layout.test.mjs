@@ -40,7 +40,8 @@ const html = `<!doctype html><body><main style="display:flex;align-items:center;
   const face = { seed: 'wiseup', color: '#2dd4bf' };
   for (const host of document.querySelectorAll('[data-size]')) {
     const avatar = createRoot(host);
-    flushSync(() => avatar.render(React.createElement(Avatar, { ...face, size: host.dataset.size })));
+    // Working, so there are cells to measure. avatar-still.test.mjs holds the still drawing to them.
+    flushSync(() => avatar.render(React.createElement(Avatar, { ...face, size: host.dataset.size, working: true })));
   }
   const meter = document.getElementById('meter');
   const root = createRoot(meter);
@@ -120,7 +121,7 @@ const html = `<!doctype html><body><main style="display:flex;align-items:center;
     // explicitly should restore the same seed and bring back the shimmer.
     flushSync(() => root.render(React.createElement(Avatar, { ...face, assistant, image, avatarApi, working:true })));
     requests.shift().resolve(new Blob(['bad png'], {type:'image/png'}));
-    await until(() => host.querySelectorAll('i').length === 100);
+    await until(() => host.querySelector('.identicon-still'));
     const fallback = host.querySelector('.identicon').innerHTML;
     flushSync(() => root.render(React.createElement(Avatar, face)));
     const restored = host.querySelector('.identicon').innerHTML === fallback;
@@ -235,7 +236,10 @@ test('Deck patterns fit ten rows and columns, while custom photos stay intact in
         await frame();
         assert.equal(await run('document.querySelector("#meter").getAnimations({subtree:true}).length'), 0);
         assert.equal(await run('document.querySelectorAll(".refill").length'), 0);
-        assert.deepEqual(await run('checkCalls()'), {grids:0, otherHost:false});
+        // Nothing moves, so a working picture is the still drawing, not 100 cells.
+        assert.equal(await run('document.querySelectorAll("#meter i").length'), 0);
+        assert.equal(await run('document.querySelectorAll("#meter .identicon-still").length'), 1);
+        assert.deepEqual(await run('checkCalls()'),{grids:0, otherHost:false});
         app.exit(0);
       }).catch(error => { console.error(error); app.exit(1); });
     `);

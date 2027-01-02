@@ -687,7 +687,7 @@ export function App() {
   /** A chat on screen covers the side panel. The panel stays mounted, hidden, so unsaved file edits survive. */
   const chatShown = !!openChat && mainView.kind === "workspace" && !creatingAssistant;
   // Only one of the two fills the window: ApexAgent going full collapses the side panel.
-  const sidePanelFull = detailsOpen && panel.full;
+  const sidePanelFull = detailsOpen && panel.full && !chatShown;
   const asideRef = useRef<HTMLElement | null>(null);
   const [detailsCollapsed, setDetailsCollapsed] = useState<Partial<Record<DetailsSection, boolean>>>({});
   const [detailsSlot, setDetailsSlot] = useState<HTMLElement | null>(null);
@@ -746,7 +746,7 @@ export function App() {
   };
   // Esc leaves full screen. It never hides the panel, and it leaves typing and open menus or dialogs alone.
   useEffect(() => {
-    if (!sidePanelFull || chatShown) return;
+    if (!sidePanelFull) return;
     const key = (event: KeyboardEvent) => {
       if (event.key !== "Escape" || event.defaultPrevented) return;
       const target = event.target instanceof Element ? event.target : null;
@@ -757,7 +757,7 @@ export function App() {
     };
     window.addEventListener("keydown", key, true);
     return () => window.removeEventListener("keydown", key, true);
-  }, [sidePanelFull, chatShown]);
+  }, [sidePanelFull]);
   const showDetails = (target?: DetailsSection) => {
     pendingSection.current = target;
     focusDetails.current = true;
@@ -2158,7 +2158,13 @@ export function App() {
   };
 
   /** Open a side-panel tab in its own window. The tab leaves the strip (remembered for return). */
-  const takeOutToWindow = (tabId: string, bounds?: { x: number; y: number; width: number; height: number }) => {
+  const popOutTab = (tabId: string, bounds?: { x: number; y: number; width: number; height: number }, discard = false) => {
+    // The new window reads Files from disk, so unsaved edits are asked about before it opens.
+    const file = !discard && panel.tabs.some((tab) => tab.id === tabId && tab.kind === "files") ? unsavedEditName() : null;
+    if (file) {
+      setQuestion({ ...discardQuestion(file), onConfirm: () => void popOutLive.current(tabId, bounds, true) });
+      return;
+    }
     const bridge = window.apexDeck?.popout;
     if (!bridge) {
       toast("Pop-outs need the Deck app.");
@@ -2192,15 +2198,9 @@ export function App() {
       toast(error instanceof Error ? error.message : String(error));
     });
   };
-  /** The newest takeout, so one agreed to after a question starts from the panel as it is by then. */
-  const takeOutLive = useRef(takeOutToWindow);
-  takeOutLive.current = takeOutToWindow;
-  /** The new window reads Files from disk, so unsaved edits are asked about before it opens. */
-  const popOutTab = (tabId: string, bounds?: { x: number; y: number; width: number; height: number }) => {
-    const file = panel.tabs.some((tab) => tab.id === tabId && tab.kind === "files") ? unsavedEditName() : null;
-    if (!file) return takeOutToWindow(tabId, bounds);
-    setQuestion({ ...discardQuestion(file), onConfirm: () => void takeOutLive.current(tabId, bounds) });
-  };
+  /** The newest popOutTab, so one agreed to after a question starts from the panel as it is by then. */
+  const popOutLive = useRef(popOutTab);
+  popOutLive.current = popOutTab;
 
   useRestorePopouts(Boolean(backend), externalPopouts, {
     panes: listed.filter(pane => !pane.closed && !pane.archived && !deleting.has(pane.id) && !popoutRefusal(pane)).map(pane => pane.id),
@@ -3814,7 +3814,7 @@ export function App() {
       {newChatOpen && <NewChatDialog chats={chats} onClose={() => setNewChatOpen(false)} onStarted={(row) => { setNewChatOpen(false); setMainView({kind:"workspace"}); setCreatingAssistant(false); setOpenChat({ hostId: row.hostId, room: row.id }); }} />}
       {storageError && <div className="storage-error" role="alert">{storageError}</div>}
       {appearanceStudio.pending.length > 0 && settingsOpen !== "appearance" && <AppearanceDraftBar studio={appearanceStudio} settings={settings} systemDark={systemDark} onResume={resumeAppearance} />}
-      <div className={`body${reviewProject ? " project-review-open" : ""}${sidePanelFull && !chatShown ? " right-panel-expanded" : ""}${planStacked && !chatShown ? " plan-stacked" : ""}`} ref={bodyRef}>
+      <div className={`body${reviewProject ? " project-review-open" : ""}${sidePanelFull ? " right-panel-expanded" : ""}${planStacked && !chatShown ? " plan-stacked" : ""}`} ref={bodyRef}>
         {railVisible && (
           <ProjectSidebar
             onLauncherError={toast}
@@ -3889,7 +3889,7 @@ export function App() {
           />
         )}
 
-        <main ref={canvasRef} className={`canvas section-${section}`} inert={sidePanelFull && !chatShown ? true : undefined} aria-hidden={sidePanelFull && !chatShown ? true : undefined}>
+        <main ref={canvasRef} className={`canvas section-${section}`} inert={sidePanelFull ? true : undefined} aria-hidden={sidePanelFull ? true : undefined}>
           {chatShown && (openChatRow
             ? <TalkOnlyChat onManageSkills={() => openSkills(openChat!.hostId)} onCreateSkill={skillCreator(openChat!.hostId)} onOpenChat={id => setOpenChat({hostId:openChat!.hostId,room:id})} incomingQuotes={waitingQuotes[subThreadKey(openChat!.hostId, openChat!.room)]?.[0]} onIncomingQuotesTaken={onIncomingQuotesTaken} onQueueQuote={(id, quote) => queueQuote(openChat!.hostId, id, quote)} settings={settings} agents={agents} profiles={profiles} onProfilesChange={saveAgents} key={chatKey(openChat!)} row={openChatRow} chats={chats} onClose={() => setOpenChat(null)}
                 draft={chatDrafts.current[chatKey(openChat!)] ?? ""} onDraft={(text) => { chatDrafts.current[chatKey(openChat!)] = text; }}

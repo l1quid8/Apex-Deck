@@ -726,26 +726,28 @@ async fn blocking_keys<T: Send + 'static>(
 
 async fn read_key_status_and_creds() -> Result<(FinanceKeySource, Option<(String, String)>), String> {
     blocking_keys(|| {
-        let names = vec![KEY_CLIENT_ID.to_string(), KEY_SECRET.to_string()];
-        let states = apex_adapters::keys::status(&names);
-        let id_state = states.first().copied().unwrap_or(KeyState::Missing);
-        let secret_state = states.get(1).copied().unwrap_or(KeyState::Missing);
+        // Both from one read, so a pair being replaced is never seen half done.
+        let mut found = apex_adapters::keys::try_find(&[KEY_CLIENT_ID, KEY_SECRET])?.into_iter();
+        let (Some((id_state, client_id)), Some((secret_state, secret))) = (found.next(), found.next()) else {
+            return Ok((FinanceKeySource::Missing, None));
+        };
         let source = match (id_state, secret_state) {
             (KeyState::Saved, KeyState::Saved) => FinanceKeySource::Saved,
             (KeyState::Missing, _) | (_, KeyState::Missing) => FinanceKeySource::Missing,
             _ => FinanceKeySource::Environment,
         };
-        if source == FinanceKeySource::Missing {
-            return Ok((FinanceKeySource::Missing, None));
-        }
-        let client_id = apex_adapters::keys::lookup(KEY_CLIENT_ID);
-        let secret = apex_adapters::keys::lookup(KEY_SECRET);
         match (client_id, secret) {
             (Some(cid), Some(sec)) => Ok((source, Some((cid, sec)))),
             _ => Ok((FinanceKeySource::Missing, None)),
         }
     })
     .await
+}
+
+/// One key, saved or from the environment. An error when the store can't be
+/// read, which is not the same as there being no key.
+async fn read_key(name: String) -> Result<Option<String>, String> {
+    blocking_keys(move || Ok(apex_adapters::keys::try_find(&[&name])?.pop().and_then(|(_, key)| key))).await
 }
 
 fn prune_pending_link_tokens(tokens: &mut Vec<PendingLinkToken>, now: i64) -> bool {
@@ -1418,7 +1420,7 @@ impl Finance {
         // Prevent orphaning linked Trial items under a different Plaid Client ID.
         let has_linked_items = !self.state.lock().unwrap().items.is_empty();
         if has_linked_items {
-            let existing_id = blocking_keys(|| Ok(apex_adapters::keys::lookup(KEY_CLIENT_ID))).await?;
+            let existing_id = read_key(KEY_CLIENT_ID.into()).await?;
             if let Some(existing) = existing_id.filter(|existing| existing != &client_id) {
                 let _ = existing;
                 return Err(
@@ -1453,17 +1455,9 @@ impl Finance {
             return Err(format!("Plaid rejected those keys: {}", prod_err.error_message));
         }
 
-        let previous_id = blocking_keys(|| Ok(apex_adapters::keys::lookup(KEY_CLIENT_ID))).await?;
+        let previous_id = read_key(KEY_CLIENT_ID.into()).await?;
         let (cid, sec) = (client_id.clone(), secret);
-        blocking_keys(move || {
-            apex_adapters::keys::save(KEY_CLIENT_ID, &cid)?;
-            if let Err(err) = apex_adapters::keys::save(KEY_SECRET, &sec) {
-                let _ = apex_adapters::keys::remove(KEY_CLIENT_ID);
-                return Err(err);
-            }
-            Ok(())
-        })
-        .await?;
+        blocking_keys(move || apex_adapters::keys::save_all(&[(KEY_CLIENT_ID, &cid), (KEY_SECRET, &sec)])).await?;
 
         if previous_id.as_deref() != Some(client_id.as_str()) {
             self.clear_link_tokens();
@@ -1482,7 +1476,7 @@ impl Finance {
 
         let env_remains = blocking_keys(|| {
             let names = vec![KEY_CLIENT_ID.to_string(), KEY_SECRET.to_string()];
-            let before = apex_adapters::keys::status(&names);
+            let before = apex_adapters::keys::try_status(&names)?;
             let had_saved = before.contains(&KeyState::Saved);
             let had_env = before.contains(&KeyState::Environment);
             if !had_saved && had_env {
@@ -1491,9 +1485,8 @@ impl Finance {
                         .into(),
                 );
             }
-            apex_adapters::keys::remove(KEY_CLIENT_ID)?;
-            apex_adapters::keys::remove(KEY_SECRET)?;
-            let after = apex_adapters::keys::status(&names);
+            apex_adapters::keys::remove_all(&[KEY_CLIENT_ID, KEY_SECRET])?;
+            let after = apex_adapters::keys::try_status(&names)?;
             Ok(after.contains(&KeyState::Environment))
         })
         .await?;
@@ -1957,7 +1950,7 @@ impl Finance {
         item: &FinanceItem,
     ) -> Result<(), String> {
         let token_key = item_token_key(&item.item_id);
-        let access_token = blocking_keys(move || Ok(apex_adapters::keys::lookup(&token_key)))
+        let access_token = read_key(token_key)
             .await?
             .ok_or_else(|| {
                 format!(
@@ -2267,7 +2260,8 @@ impl Finance {
 
         let token_key = item_token_key(&item_id);
         let lookup_key = token_key.clone();
-        let saved_token = blocking_keys(move || Ok(apex_adapters::keys::lookup(&lookup_key))).await?;
+        // A token that can't be read stops here: dropping the bank now would leave it linked on Plaid.
+        let saved_token = read_key(lookup_key).await?;
 
         if let Some(access_token) = saved_token {
             let (client_id, secret) = self.require_credentials().await?;
@@ -3499,6 +3493,22 @@ mod tests {
             assert!(change_err.contains("Unlink your connected banks"), "got: {change_err}");
             assert!(finance.remove_keys().await.is_err());
 
+            // 5b. A damaged key file is an error everywhere, and changes nothing.
+            let key_file = dir.path().join("api-keys.json");
+            let whole = std::fs::read_to_string(&key_file).unwrap();
+            std::fs::write(&key_file, "{ damaged").unwrap();
+            for why in [
+                finance.unlink_item("item-example-1".into()).await.unwrap_err(),
+                finance.sync(Some("item-example-1".into())).await.unwrap_err(),
+                finance.save_keys(mock.prod_client_id.clone(), mock.prod_secret.clone()).await.unwrap_err(),
+                finance.snapshot().await.unwrap_err(),
+            ] {
+                assert!(why.contains("api-keys.json") && !why.contains("relink"), "got: {why}");
+            }
+            assert_eq!(finance.state.lock().unwrap().items.len(), 1);
+            assert_eq!(std::fs::read_to_string(&key_file).unwrap(), "{ damaged");
+            std::fs::write(&key_file, whole).unwrap();
+
             // 6. Transient `/item/remove` error preserves Keychain token and local item!
             let unlink_err = finance.unlink_item("item-example-1".into()).await.unwrap_err();
             assert!(unlink_err.contains("Kept local connection intact"), "got: {unlink_err}");
@@ -3603,6 +3613,12 @@ mod tests {
             let cleared = finance.remove_keys().await.unwrap();
             assert!(!cleared.configured);
             assert_eq!(cleared.key_source, FinanceKeySource::Missing);
+
+            // 9b. Removing keys from a damaged file fails and leaves it alone.
+            let key_file = dir.path().join("api-keys.json");
+            std::fs::write(&key_file, "{ damaged").unwrap();
+            assert!(finance.remove_keys().await.unwrap_err().contains("api-keys.json"));
+            assert_eq!(std::fs::read_to_string(&key_file).unwrap(), "{ damaged");
 
             // 10. Keychain stall returns actionable timeout instead of hanging indefinitely.
             let stalled = blocking_keys_with_timeout(Duration::from_millis(25), || {
