@@ -81,7 +81,9 @@ function HostPathPrompt({ backend, request }: { backend: Backend; request: PathR
   const what = request.kind === "directory" ? "Folder" : "File";
   const rows = listing ? folderRows(listing, request.kind, hidden) : [];
   const drives = listing ? driveRows(listing) : [];
-  const chosen = typeOnly ? typed.trim() || null : request.kind === "directory" ? listing?.path ?? null : file;
+  // A path typed over the folder shown has to be opened before anything is chosen.
+  const moved = !typeOnly && typed.trim() !== (listing?.path ?? "");
+  const chosen = typeOnly || moved ? typed.trim() || null : request.kind === "directory" ? listing?.path ?? null : file;
   const cancel = () => pathPrompt.answer(null);
   const createFolder = async () => {
     const trimmed = newFolderName.trim();
@@ -113,6 +115,7 @@ function HostPathPrompt({ backend, request }: { backend: Backend; request: PathR
   };
   const choose = async () => {
     if (!chosen || loading || !hostCanMutate(status)) return;
+    if (moved) { void open(chosen); return; }
     const token = asked.current;
     if (typeOnly) {
       if (!chosen.startsWith("/")) return setProblem("Use a full path, starting with /.");
@@ -180,7 +183,13 @@ function HostPathPrompt({ backend, request }: { backend: Backend; request: PathR
               <li key={row.path}>
                 <button type="button" className={row.path === file ? "selected" : undefined} aria-pressed={row.folder ? undefined : row.path === file}
                   title={row.folder ? `Open ${row.name}` : row.name}
-                  onClick={() => row.folder ? void open(row.path) : setFile(row.path)}
+                  onClick={() => {
+                    if (row.folder) return void open(row.path);
+                    // The box goes back to this file's folder, dropping a path typed but not opened.
+                    setFile(row.path);
+                    setTyped(listing?.path ?? "");
+                    setProblem("");
+                  }}
                   onDoubleClick={() => { if (!row.folder && hostCanMutate(status) && pathPrompt.get() === request) pathPrompt.answer(row.path); }}>
                   {row.folder ? FOLDER_ICON : FILE_ICON}
                   <span>{row.name}</span>
@@ -197,7 +206,7 @@ function HostPathPrompt({ backend, request }: { backend: Backend; request: PathR
         {problem && <span id="path-prompt-problem" className="error" role="alert">{problem}</span>}
         <div className="confirm-actions">
           <button type="button" onClick={cancel}>Cancel</button>
-          <button type="submit" className="primary" disabled={!chosen || loading || !hostCanMutate(status)}>{typeOnly ? (loading ? "Checking…" : "Choose") : request.kind === "directory" ? "Choose this folder" : "Choose"}</button>
+          <button type="submit" className="primary" disabled={!chosen || loading || !hostCanMutate(status)}>{typeOnly ? (loading ? "Checking…" : "Choose") : moved ? "Go to folder" : request.kind === "directory" ? "Choose this folder" : "Choose"}</button>
         </div>
       </form>
     </div>,
