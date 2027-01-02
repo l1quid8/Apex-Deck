@@ -99,10 +99,20 @@ export async function renameCopies<T extends Mentionable>(participants: readonly
   }
 }
 
-/** The Agents tab after Save to Agents: the chat's bot replaces the agent saved under its id, unless another agent already answers to its name. */
-export function savedToAgents<T extends Mentionable>(profiles: readonly T[], bot: T): { profiles: T[] } | { error: string } {
+/**
+ * The Agents tab after Save to Agents: the chat's bot replaces the agent saved under its id, unless another agent already answers to its name.
+ * A chat's bot carries no roles, so the saved agent keeps its own.
+ */
+export function savedToAgents<T extends Mentionable & { roles?: unknown }>(profiles: readonly T[], bot: T): { profiles: T[] } | { error: string } {
   const clash = mentionClash(bot, profiles);
-  return clash ? { error: clashMessage(clash, "agents") } : { profiles: [...profiles.filter((p) => p.id !== bot.id), bot] };
+  if (clash) return { error: clashMessage(clash, "agents") };
+  const saved = profiles.find((p) => p.id === bot.id);
+  let next = bot;
+  if (saved) {
+    const { roles: _, ...rest } = bot;
+    next = (saved.roles === undefined ? rest : { ...rest, roles: saved.roles }) as T;
+  }
+  return { profiles: [...profiles.filter((p) => p.id !== bot.id), next] };
 }
 
 /** Gathers what each chat did with a rename and shows one note once they stop answering for `wait` ms. A chat that answers later gets a note of its own. */

@@ -73,6 +73,8 @@ import { saveThreadSteer, steerAnswer, steerAsks, threadSteer, type SteerAnswer,
 import { backgroundCommandLabel, composerCopy, doingNow, elapsed, headLine, heardFrom, isCommandLine, quietLine, threadStatusOf, type BotProgress } from "./composerStatus";
 import { botIdentity, mentionable, mentionFor, slug } from "./slug";
 import { copyRenamer, savedToAgents, type CopyOutcome, type CopyRename } from "./agentRenames";
+import { cleanRoles, withRoles, type AgentRole } from "./agentRoles";
+import { AgentRolesField } from "./AgentRolesField";
 import { nameForModel, uniqueName } from "./quickAdd";
 import { changeRoster, copiesUnderOriginals, copyOriginalId, speakerLabel, threadNames, type ThreadRoster } from "./copyNames";
 import { addInOrder, batchLabel, checkBatch, lineupText, MAX_NEW_BOTS, splitAdded } from "./batchAdd";
@@ -496,6 +498,8 @@ interface Draft {
   access: Access;
   /** Its voice on calls. Empty uses the default voice from Settings. */
   voice?: string;
+  /** Set on the Agents page only. */
+  roles?: AgentRole[];
 }
 
 /** Whether the preset's form asks for an API key. */
@@ -544,7 +548,7 @@ function quoteArg(arg: string): string {
 
 /** The form values that would recreate `config`, for editing it. */
 export function configToDraft(config: ParticipantConfig): Draft {
-  const base = { appearance: config.appearance ?? legacyAppearance(config.id), name: config.display_name, persona: config.persona, access: config.access, canReadImages: config.can_read_images ?? false, effort: config.effort ?? "", speed: config.speed ?? ("" as const), voice: config.voice ?? "", keyEnv: "", command: "", baseUrl: "", model: "" };
+  const base = { appearance: config.appearance ?? legacyAppearance(config.id), name: config.display_name, persona: config.persona, access: config.access, canReadImages: config.can_read_images ?? false, effort: config.effort ?? "", speed: config.speed ?? ("" as const), voice: config.voice ?? "", roles: cleanRoles(config.roles), keyEnv: "", command: "", baseUrl: "", model: "" };
   const b = config.backend;
   if (b.kind === "agent") return { ...base, preset: b.tool, model: b.model ?? "" };
   if (b.kind === "open_ai_compatible") {
@@ -576,7 +580,7 @@ export function draftToConfig(draft: Draft): ParticipantConfig | string {
   // A model with no effort setting must not be sent one.
   const levels = preset?.agent ? effortsFor(preset.efforts, AGENT_MODELS[preset.agent.tool], draft.model) : (preset?.efforts ?? []);
   const effort = levels.length > 0 ? draft.effort.trim().toLowerCase() || null : null;
-  return { id, display_name: draft.name.trim(), backend, persona: draft.persona.trim(), access: draft.access, can_read_images: draft.canReadImages ?? false, effort, ...(draft.speed && supportsSpeed(backend) ? { speed: draft.speed } : {}), ...(draft.voice ? { voice: draft.voice } : {}), ...(draft.appearance ? { appearance: draft.appearance } : {}) };
+  return withRoles({ id, display_name: draft.name.trim(), backend, persona: draft.persona.trim(), access: draft.access, can_read_images: draft.canReadImages ?? false, effort, ...(draft.speed && supportsSpeed(backend) ? { speed: draft.speed } : {}), ...(draft.voice ? { voice: draft.voice } : {}), ...(draft.appearance ? { appearance: draft.appearance } : {}) }, draft.roles);
 }
 
 /** A turn that is still running. */
@@ -3624,7 +3628,7 @@ export function ChatPane({ onRunner, onRunnerStarted, tagThreads, onTagThread, m
   const [providerDialog, setProviderDialog] = useState<{ on: Backend; item?: ProviderConnection } | null>(null);
   const pickProvider = (item: ProviderConnection) => {
     if (lacksKey(item)) return setProviderDialog({ on: backend, item });
-    setDraft((d) => ({ ...emptyDraft("api"), appearance: d.appearance, name: d.name, persona: d.persona, voice: d.voice, access: d.access, baseUrl: item.baseUrl, keyEnv: item.keyName ?? "" }));
+    setDraft((d) => ({ ...emptyDraft("api"), appearance: d.appearance, name: d.name, persona: d.persona, voice: d.voice, roles: d.roles, access: d.access, baseUrl: item.baseUrl, keyEnv: item.keyName ?? "" }));
     setFormError("");
   };
   // A provider's models load by themselves, for a new agent and for one being changed.
@@ -3671,7 +3675,7 @@ export function ChatPane({ onRunner, onRunnerStarted, tagThreads, onTagThread, m
     const next = PRESETS.find((p) => p.key === key)!;
     // Only tools that enforce access themselves can stop and ask.
     const opened = emptyDraft(key);
-    setDraft((d) => ({ ...opened, appearance: d.appearance, name: d.name, persona: d.persona, access: d.access === "ask" && !asksFirst(next) ? "read" : d.access }));
+    setDraft((d) => ({ ...opened, appearance: d.appearance, name: d.name, persona: d.persona, roles: d.roles, access: d.access === "ask" && !asksFirst(next) ? "read" : d.access }));
     // Model and effort names differ between backends, so they start empty.
     listing.current++;
     setApiModels([]);
@@ -3970,7 +3974,9 @@ export function ChatPane({ onRunner, onRunnerStarted, tagThreads, onTagThread, m
     details?.show("form");
     if (!byProvider && preset.api?.autoLoad && apiModels.length === 0) loadModels(draft);
     setDraft((d) => {
-      const base = presetOn(d.preset) ? d : emptyDraft(firstPreset, defaults.current.newBotAccess);
+      const kept = presetOn(d.preset) ? d : emptyDraft(firstPreset, defaults.current.newBotAccess);
+      // Switching straight from an edit to a new agent must not carry that agent's roles over.
+      const base = editing ? { ...kept, roles: undefined } : kept;
       // A new agent picks its pattern and colour as soon as the form opens, so
       // the preview is the look Save will keep rather than a second draw at save.
       return base.appearance ? base : { ...base, appearance: createAppearance([...identities.current.values()]) };
@@ -4023,6 +4029,7 @@ export function ChatPane({ onRunner, onRunnerStarted, tagThreads, onTagThread, m
             />
             <button type="button" className="ghost" onClick={() => set("appearance", { ...createAppearance([...identities.current.values()]), color: formAppearance.color })}>New pattern</button>
           </div>}
+          {profileMode && <AgentRolesField variant="cards" value={draft.roles} onChange={(roles) => set("roles", roles)} />}
           <div className="wide provider-field">
             <span className="field-title" id={`provider-title-${pane.id}`}>Provider</span>
             <ProviderGrid

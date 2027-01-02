@@ -2028,3 +2028,14 @@
   .ph-agent-settings:has(> .ph-agent-effort):has(> .ph-agent-access) { grid-template-columns: minmax(0, 1fr); }
   .ph-agent-settings:has(> .ph-agent-effort) > .ph-agent-access { border-left: 0; padding-left: 0; }
 }
+
+/* Agent roles: full-width rows split by thin lines, with no box around the group. */
+.ph-roles-field { margin-bottom: 12px; }
+.ph-roles-title, .ph-roles-hint { display: block; font-size: 13px; color: var(--muted); }
+.ph-roles-hint { margin-top: 5px; font-size: 12px; }
+.ph-app .ph-roles > button.ph-role { display: flex; align-items: center; gap: 12px; width: 100%; min-height: 44px; padding: 8px 2px; border: 0; border-radius: 0; background: transparent; color: inherit; text-align: left; }
+.ph-app .ph-roles > button.ph-role + button.ph-role { border-top: 1px solid var(--line); }
+.ph-role .agent-role-text strong { font-size: 15px; }
+.ph-role .agent-role-text small { font-size: 12px; overflow-wrap: anywhere; }
+.ph-role .agent-role-box { width: 20px; height: 20px; }
+.ph-app .ph-role[aria-checked="true"] > .agent-role-box { color: var(--accent-ink); }

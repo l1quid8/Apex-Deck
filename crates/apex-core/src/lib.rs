@@ -51,14 +51,14 @@ pub use participant::{
 };
 pub use participant_holds::{HeldMessage, ParticipantHold, ParticipantHolds};
 pub use sub_thread_seed::{quote, SeedMessage, SubThreadSeed, MAX_SEED_CHARS};
-pub use room::{decide_room_action, ChangeRecord, ClientMessageRecord, ClientMessageRequest, ClientMessageState, Compaction, Room, RoomEvent, RoomKind, RoomOptions, RoomSnapshot, TurnPolicy};
+pub use room::{decide_room_action, ChangeRecord, ClientMessageRecord, ClientMessageRequest, ClientMessageState, Compaction, Room, RoleLookup, RoomEvent, RoomKind, RoomOptions, RoomSnapshot, TurnPolicy};
 pub use write_gate::{CheckoutWriteGate, WriteLease, WriteWaitError};
 pub use types::{
     Access, AgentAppearance, AgentTool, Backend, ContextUse, FormerParticipant, MediaSettings, Message, MessageOrigin, ModelChoice, ParticipantConfig, ParticipantId, PlanUsage, Speed,
     PlanWindow, ResetCredit, ResetCredits, Speaker, TokenTotals,
 };
 pub use view::{render_conversation, render_follow_up, render_prompt, render_view, render_view_after, set_user_identity, system_prompt, user_identity, Role, ViewTurn, ANTIGRAVITY_PROGRESS_INSTRUCTIONS, PASS_TOKEN};
-pub use view::{agent_label, ClientCapabilities, GeneratedUiClientCapability, GeneratedUiCapability};
+pub use view::{agent_label, AgentRoles, ClientCapabilities, GeneratedUiClientCapability, GeneratedUiCapability};
 
 pub mod deck_skills;
 pub mod server_request;

@@ -5,6 +5,7 @@ import { createAppearance } from "../identicon";
 import { effortLabel } from "../models";
 import { SPEED_OPTIONS } from "../speed";
 import { profileLine } from "./ChatSheets";
+import { AgentRolesField } from "../AgentRolesField";
 import { agentAccessChoices, agentDraft, agentModels, agentPicksModel, agentPicksSpeed, agentProblem, agentReasoning, agentSources, agentStart, type AgentDraft, type AgentSave } from "./agentEdit";
 import type { PersonaDrafter, WriterOption } from "./personaDrafter";
 import { applyPersona, DraftRun } from "../personaDraft";
@@ -243,6 +244,8 @@ export function AgentSheet(props: {
       <input value={draft.name} autoFocus autoCapitalize="words" onChange={(event) => set({ name: event.target.value })} />
       <small>What you @mention in a thread. {profileLine(template)}</small>
     </label>
+
+    <AgentRolesField variant="rows" value={draft.roles} onChange={(roles) => set({ roles })} />
 
     {/* Brief + ✨ Write with AI — only when drafter is present (real connection) */}
     {props.drafter ? (() => {

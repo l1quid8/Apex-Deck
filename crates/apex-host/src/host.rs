@@ -2966,7 +2966,7 @@ impl Host {
                 Room::restore(roster, saved.snapshot)
             }
             None => Room::new(roster, options).with_kind(kind).with_sub_thread_seed(seed),
-        }.with_skills(self.skills.catalog());
+        }.with_skills(self.skills.catalog()).with_role_lookup(self.role_lookup(&id));
         let snapshot = room.snapshot();
         let deleted = Arc::<AtomicBool>::default();
         if let Some(cwd) = context.cwd.clone() {
