@@ -245,7 +245,7 @@ for (const code of ['EBUSY', 'EPERM']) {
     let close;
     runInNewContext(closed, {
       win: { id: 1, on: (_, run) => { close = run; } }, browser: { closeAll() {} }, closePopoutsOf() {},
-      windows: new Map([[1, {}], [2, { badge: 0 }]]), gate: { confirmed: false }, app: { setBadgeCount() {} },
+      windows: new Map([[1, {}], [2, { badge: 0 }]]), gate: { confirmed: false }, badge: { update() {} },
       Menu: { setApplicationMenu() {} }, menu: () => null,
       rememberWindows: () => saveHosts(file, state),
     });
