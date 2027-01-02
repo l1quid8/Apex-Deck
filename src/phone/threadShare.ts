@@ -18,3 +18,18 @@ export async function shareThreadFile(file: ShareFile, title: string, nav: Parti
     throw error;
   }
 }
+
+/** Share a Library file through the phone's share sheet. A browser that can't share it downloads it
+ *  instead; the phone app has no downloads, so there it throws. A closed sheet is not a failure. */
+export async function shareLibraryFile(file: File, url: string, native: boolean, nav: Partial<Sharer> = navigator): Promise<void> {
+  if (nav.share && nav.canShare?.({ files: [file] })) {
+    try {
+      await nav.share({ files: [file] });
+      return;
+    } catch (error) {
+      if (error instanceof Error && error.name === "AbortError") return;
+      if (native) throw error;
+    }
+  } else if (native) throw new Error("sharing is not supported");
+  const link = document.createElement("a"); link.href = url; link.download = file.name; link.click();
+}
