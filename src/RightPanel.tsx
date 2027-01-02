@@ -1,5 +1,6 @@
 // src/RightPanel.tsx
 import { useEffect, useLayoutEffect, useRef, useState, type PointerEvent as ReactPointerEvent, type ReactNode } from "react";
+import { createPortal } from "react-dom";
 import { isWindows } from "./paths";
 import { FIXED, KINDS, TAB_GAP, activate, closeTab, fitTabs, moveTab, openTab, outsideViewport, tabIndexAt, tabReleaseAction, type PanelTab, type RightPanelState, type TabFit, type TabKind } from "./rightPanelModel";
 import "./right-panel.css";
@@ -63,6 +64,7 @@ export function RightPanel({ state: stored, inAssistant, onChange, bodies, onClo
   const tipBox = useRef<HTMLDivElement | null>(null);
   const moreButton = useRef<HTMLButtonElement | null>(null);
   const menu = useRef<HTMLDivElement | null>(null);
+  const contextMenu = useRef<HTMLDivElement | null>(null);
   // Name widths, measured once per name rather than on every resize.
   const widths = useRef(new Map<string, number>());
   const suppressClick = useRef(false);
@@ -125,6 +127,26 @@ export function RightPanel({ state: stored, inAssistant, onChange, bodies, onClo
     return () => { window.removeEventListener("pointerdown", away); window.removeEventListener("keydown", key); };
   }, [menuOpen]);
   useEffect(() => { if (menuOpen) menu.current?.querySelector<HTMLButtonElement>("button:not(:disabled)")?.focus(); }, [menuOpen]);
+  // The tab menu opens at the pointer: pull it back inside the window and take focus.
+  useLayoutEffect(() => {
+    const el = contextMenu.current;
+    if (!context || !el) return;
+    el.style.left = `${Math.max(8, Math.min(context.x, window.innerWidth - el.offsetWidth - 8))}px`;
+    el.style.top = `${Math.max(8, Math.min(context.y, window.innerHeight - el.offsetHeight - 8))}px`;
+    el.querySelector("button")?.focus();
+  }, [context]);
+  useEffect(() => {
+    if (!context) return;
+    const key = (e: KeyboardEvent) => {
+      if (e.key !== "Escape") return;
+      // On document, so this runs before the window listeners that would also close the panel.
+      e.preventDefault();
+      setContext(null);
+      document.getElementById(`right-tab-${context.id}`)?.focus();
+    };
+    document.addEventListener("keydown", key);
+    return () => document.removeEventListener("keydown", key);
+  }, [context]);
   const toggleMenu = () => { setAddOpen(false); setMenuOpen((v) => !v); };
   const showTip = (button: HTMLElement, text: string, labelled: boolean) => {
     const box = panel.current?.getBoundingClientRect();
@@ -224,11 +246,12 @@ export function RightPanel({ state: stored, inAssistant, onChange, bodies, onClo
       <button role="menuitem" disabled={!canRemove} title={!canRemove && selectedTab ? `${TAB_LABEL[selectedTab.kind]} is a permanent tool` : undefined} onClick={() => { if (!canRemove) return; setMenuOpen(false); onChange(closeTab(state, state.active)); }}><span className="right-panel-menu-glyph">−</span>{selectedTab ? `Remove ${labelOf(selectedTab)}` : "Remove tool"}</button>
       <button role="menuitem" aria-pressed={state.full} onClick={() => { setMenuOpen(false); onFull(!state.full); }}><span className="right-panel-menu-glyph">{state.full ? "⤡" : "⤢"}</span>{state.full ? "Collapse" : "Expand"}</button>
     </div>}
-    {context && <div className="right-panel-context-backdrop" onClick={() => setContext(null)} onContextMenu={(e) => { e.preventDefault(); setContext(null); }}>
-      <div className="right-panel-context" role="menu" style={{ left: context.x, top: context.y }}>
+    {/* On the body: Glass themes' backdrop-filter would make the panel's aside the box that "fixed" measures from. */}
+    {context && createPortal(<div className="right-panel-context-backdrop" onClick={() => setContext(null)} onContextMenu={(e) => { e.preventDefault(); setContext(null); }}>
+      <div className="right-panel-context" role="menu" ref={contextMenu} style={{ left: context.x, top: context.y }}>
         <button role="menuitem" onClick={() => { const id = context.id; setContext(null); onPopout?.(id); }}>Open in new window</button>
       </div>
-    </div>}
+    </div>, document.body)}
     {tabs.map((tab) => {
       const visible = state.open && tab.id === state.active;
       const body = bodies[tab.kind];
