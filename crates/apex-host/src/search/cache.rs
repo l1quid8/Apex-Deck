@@ -137,7 +137,18 @@ fn parse(bytes: &[u8]) -> Option<RoomText> {
     })
 }
 
-fn key(path: &Path) -> std::io::Result<FileKey> {
+impl FileKey {
+    /// False when the filesystem gave no file ID, so a same-size replacement
+    /// with the same timestamps could pass for the file it replaced.
+    pub(crate) fn identifies(&self) -> bool {
+        #[cfg(windows)]
+        return self.identity.is_some();
+        #[cfg(not(windows))]
+        true
+    }
+}
+
+pub(crate) fn key(path: &Path) -> std::io::Result<FileKey> {
     #[cfg(windows)]
     let file = std::fs::File::open(path)?;
     #[cfg(windows)]
@@ -257,8 +268,7 @@ impl Cache {
         };
         drop(bytes);
         let text = Arc::new(text);
-        #[cfg(windows)]
-        if before.identity.is_none() {
+        if !before.identifies() {
             self.forget(path);
             return Loaded::Text(text);
         }
