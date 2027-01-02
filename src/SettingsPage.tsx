@@ -751,15 +751,18 @@ export function PlaidSettingsCard({ backend, highlight }: { backend: Backend; hi
   const [secret, setSecret] = useState("");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
+  const [loadError, setLoadError] = useState("");
   useEffect(() => {
     let cancelled = false;
     let off: (() => void) | undefined;
     const reload = () => {
       backend.financeSnapshot?.().then(
         (next) => {
-          if (!cancelled) setSnap(next);
+          if (!cancelled) { setSnap(next); setLoadError(""); }
         },
-        () => {},
+        (e) => {
+          if (!cancelled) setLoadError(e instanceof Error ? e.message : String(e));
+        },
       );
     };
     reload();
@@ -819,7 +822,7 @@ export function PlaidSettingsCard({ backend, highlight }: { backend: Backend; hi
     catch (e) { setError(e instanceof Error ? e.message : String(e)); }
     finally { setBusy(false); }
   };
-  const statusNote = error || (snap?.configured
+  const statusNote = error || loadError || (snap?.configured
     ? `Client ID ${snap.clientIdHint ?? "saved"} · ${snap.items.length} ${snap.items.length === 1 ? "bank" : "banks"} linked · ${snap.lifetimeSlotsUsed} of ${snap.trialSlotLimit} Trial slots used in Deck.`
     : undefined);
   return <>

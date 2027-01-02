@@ -301,6 +301,38 @@ fn in_environment(name: &str) -> bool {
     std::env::var(name).is_ok_and(|value| !value.trim().is_empty())
 }
 
+/// Whether two paths name one file, however its folder is spelled.
+fn same_file(one: &Path, other: &Path) -> bool {
+    let real = |path: &Path| Some((std::fs::canonicalize(path.parent()?).ok()?, path.file_name()?.to_owned()));
+    one == other || real(one).is_some_and(|one| Some(one) == real(other))
+}
+
+/// Make one change to every file in `paths`, all of them locked and read before
+/// any is written. `change` says whether a file needs writing. Returns the
+/// files written.
+fn rewrite(paths: &[PathBuf], change: impl Fn(&mut BTreeMap<String, String>) -> bool) -> Result<Vec<String>, String> {
+    // Locked in one order everywhere, so two runs can't each hold what the other wants.
+    let mut order: Vec<usize> = (0..paths.len()).collect();
+    order.sort_by_key(|&at| &paths[at]);
+    let mut locks: Vec<Option<apex_adapters::keys::Locked>> = paths.iter().map(|_| None).collect();
+    for at in order {
+        locks[at] = Some(apex_adapters::keys::lock_at(&paths[at])?);
+    }
+    let mut maps = paths.iter().map(|path| read(path)).collect::<Result<Vec<_>, _>>()?;
+    let mut written: Vec<String> = Vec::new();
+    for ((path, lock), keys) in paths.iter().zip(locks.iter().flatten()).zip(&mut maps) {
+        if !change(keys) {
+            continue;
+        }
+        lock.write(keys).map_err(|e| match written.is_empty() {
+            true => e,
+            false => format!("{e}. Already changed: {}. The two copies may now differ.", written.join(", ")),
+        })?;
+        written.push(path.display().to_string());
+    }
+    Ok(written)
+}
+
 /// The stores a write touches, in the order the answer lists them, with
 /// duplicates dropped so one file is never written twice. Deck's own store is
 /// the Keychain on a Mac, so it isn't a file there and isn't listed here.
@@ -309,7 +341,7 @@ fn targets(scope: Scope, store: DeckStore, deck_path: &Path, gateway_path: &Path
     if scope.writes_deck() && store == DeckStore::File {
         targets.push(deck_path.to_path_buf());
     }
-    if scope.writes_gateway() && !targets.iter().any(|path| path == gateway_path) {
+    if scope.writes_gateway() && !targets.iter().any(|path| same_file(path, gateway_path)) {
         targets.push(gateway_path.to_path_buf());
     }
     targets
@@ -399,13 +431,10 @@ fn execute(
             if key.is_empty() {
                 return Err("no key on stdin: pipe the key in, e.g. printf '%s' \"$KEY\" | apex-daemon keys set NAME".into());
             }
-            let mut saved = Vec::new();
-            for path in targets(scope, store, deck_path, gateway_path) {
-                let mut keys = read(&path)?;
+            let saved = rewrite(&targets(scope, store, deck_path, gateway_path), |keys| {
                 keys.insert(name.clone(), key.to_string());
-                apex_adapters::keys::write_at(&path, &keys)?;
-                saved.push(path.display().to_string());
-            }
+                true
+            })?;
             Ok(json!({
                 "name": name,
                 "saved": saved_answer(saved, store, scope),
@@ -423,14 +452,11 @@ fn execute(
             let in_keychain = store == DeckStore::Keychain
                 && scope.writes_deck()
                 && keychain_holds(&name);
-            let mut removed = Vec::new();
-            for path in targets(scope, store, deck_path, gateway_path) {
-                let mut keys = read(&path)?;
-                if keys.remove(&name).is_some() {
-                    apex_adapters::keys::write_at(&path, &keys)?;
-                    removed.push(path.display().to_string());
-                }
-            }
+            // A store with no file has nothing to forget, and gets no folder made for it.
+            let mut paths = targets(scope, store, deck_path, gateway_path);
+            paths.retain(|path| !matches!(path.try_exists(), Ok(false)));
+            #[cfg_attr(not(target_os = "macos"), allow(unused_mut))]
+            let mut removed = rewrite(&paths, |keys| keys.remove(&name).is_some())?;
             #[cfg(target_os = "macos")]
             if in_keychain {
                 removed.insert(0, KEYCHAIN_LABEL.to_string());
@@ -526,11 +552,15 @@ pub fn run(data_dir: Option<PathBuf>, action: ProviderKeysAction) -> Result<(), 
     // behind in `api-keys.json` and the answer names the Keychain instead.
     #[cfg(target_os = "macos")]
     if store == DeckStore::Keychain && action.scope().is_some_and(Scope::writes_deck) {
-        match (action.name(), key.as_deref()) {
-            (Some(name), Some(key)) => apex_adapters::keys::save(name, key)?,
-            (Some(name), None) => apex_adapters::keys::remove(name)?,
-            (None, _) => {}
-        }
+        let done = match (action.name(), key.as_deref()) {
+            (Some(name), Some(key)) => apex_adapters::keys::save(name, key),
+            (Some(name), None) => apex_adapters::keys::remove(name),
+            (None, _) => Ok(()),
+        };
+        done.map_err(|e| match action.scope().is_some_and(Scope::writes_gateway) {
+            true => format!("{e}. The gateway file {} was handled first, so the two copies may differ.", gateway_path.display()),
+            false => e,
+        })?;
     }
     println!(
         "{}",
@@ -787,6 +817,52 @@ mod tests {
         }, None).unwrap_err();
         assert!(err.contains("could not read"), "{err}");
         assert_eq!(std::fs::read_to_string(&deck).unwrap(), before);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    fn set_action(name: &str, scope: Scope) -> ProviderKeysAction {
+        ProviderKeysAction::Set { name: name.into(), scope, gateway_dir: None }
+    }
+
+    #[test]
+    fn a_damaged_second_store_leaves_the_first_alone() {
+        let dir = temp_dir("second");
+        let deck = dir.join(FILE);
+        let gateway = dir.join("gateway").join(FILE);
+        execute(&deck, &gateway, DeckStore::File, set_action("OLD_API_KEY", Scope::Both), Some("old")).unwrap();
+        let before = std::fs::read_to_string(&deck).unwrap();
+        std::fs::write(&gateway, "{ damaged").unwrap();
+        for (action, key) in [
+            (set_action("NEW_API_KEY", Scope::Both), Some("new")),
+            (ProviderKeysAction::Remove { name: "OLD_API_KEY".into(), scope: Scope::Both, gateway_dir: None }, None),
+        ] {
+            let err = execute(&deck, &gateway, DeckStore::File, action, key).unwrap_err();
+            assert!(err.contains("could not read"), "{err}");
+            assert_eq!(std::fs::read_to_string(&deck).unwrap(), before);
+        }
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn the_tool_and_the_app_changing_keys_at_once_lose_nothing() {
+        let dir = temp_dir("at-once");
+        let deck = dir.join(FILE);
+        let gateway = dir.join("gateway").join(FILE);
+        std::thread::scope(|scope| {
+            for n in 0..6 {
+                let (deck, gateway) = (&deck, &gateway);
+                scope.spawn(move || execute(deck, gateway, DeckStore::File, set_action(&format!("TOOL_{n}"), Scope::Both), Some("tool")).unwrap());
+                // What the app does: the same lock around its own read and write.
+                scope.spawn(move || {
+                    let lock = apex_adapters::keys::lock_at(deck).unwrap();
+                    let mut keys = read(deck).unwrap();
+                    keys.insert(format!("APP_{n}"), "app".into());
+                    lock.write(&keys).unwrap();
+                });
+            }
+        });
+        assert_eq!(read(&deck).unwrap().len(), 12);
+        assert_eq!(read(&gateway).unwrap().len(), 6);
         let _ = std::fs::remove_dir_all(dir);
     }
 
