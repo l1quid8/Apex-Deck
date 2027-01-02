@@ -879,6 +879,29 @@ mod tests {
         );
     }
 
+    /// A checkout as Git for Windows leaves it: CRLF on disk, LF in Git, and
+    /// `core.autocrlf` set only outside the repository.
+    #[cfg(windows)]
+    #[test]
+    fn a_windows_checkout_shows_no_changes_with_the_setting_outside_the_repository() {
+        let r = Repo::new();
+        std::fs::remove_file(r.0.join("one.txt")).unwrap();
+        std::fs::remove_file(r.0.join("two.txt")).unwrap();
+        r.git(&["-c", "core.autocrlf=true", "checkout", "--", "."]);
+        assert_eq!(std::fs::read(r.0.join("one.txt")).unwrap(), b"one\r\n");
+        let config = r.1.path().join("theirs.cfg");
+        std::fs::write(&config, "[core]\n\tautocrlf = true\n").unwrap();
+        for (system, personal) in [(Some(config.as_path()), None), (None, Some(config.as_path()))] {
+            let _config = crate::project_process::TestGitConfig::new(system, personal);
+            let state = status(r.1.path(), &r.0).unwrap();
+            assert!(state.clean && state.files.is_empty(), "{:?}", state.files.iter().map(|f| &f.path).collect::<Vec<_>>());
+        }
+        // The project's own setting wins: its CRLF files really do differ.
+        let _config = crate::project_process::TestGitConfig::new(Some(&config), None);
+        r.git(&["config", "core.autocrlf", "false"]);
+        assert_eq!(status(r.1.path(), &r.0).unwrap().files.len(), 2);
+    }
+
     #[cfg(windows)]
     #[test]
     fn junction_fallback_shares_folders_with_shell_punctuation_in_the_path() {
