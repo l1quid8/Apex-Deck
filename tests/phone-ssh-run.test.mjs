@@ -6,7 +6,7 @@ import path from "node:path";
 import test from "node:test";
 
 import { ConnectFailure, olderThan, readFeed, runSetup } from "../src/phone/sshRun.ts";
-import { PAIR, dataFolderCheck, findService, pairCommand, report, shellQuote, startPlain, startUser, stopUserService, trustCheckScript } from "../src/phone/sshScripts.ts";
+import { PAIR, dataFolderCheck, findService, pairCommand, probeBin, report, shellQuote, startPlain, startUser, stopUserService, trustCheckScript } from "../src/phone/sshScripts.ts";
 import { channelFromAppInfo, resolveAppChannel, verifiedChannelFromAppInfo } from "../src/phone/appChannel.ts";
 import { loadMachines, saveMachines } from "../src/phoneRules.ts";
 
@@ -1521,5 +1521,245 @@ test("runSetup skips the fresh-host trust prompt when an existing data directory
     assert.equal(stableHomeRun.vps.state.stable.trustHostCalls, 0);
   } finally {
     fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+// A throwaway Linux box for the start step: the generated scripts run for real
+// against fake system tools. PATH is set inside every script to the box's own
+// folder, so a Deck installed on the machine running the tests is never seen.
+const POSIX_SH = process.env.APEX_POSIX_SH || "/bin/sh";
+const BOX = { skip: process.platform === "win32" && !process.env.APEX_POSIX_SH && "POSIX sh check" };
+const SYSTEM_BIN = "/usr/local/bin/apex-daemon";
+const USER_BIN = "/home/demo/.local/bin/apex-daemon";
+const TEMPLATE = "/etc/systemd/system/apex-daemon@.service";
+const USER_UNIT = "/home/demo/.config/systemd/user/apex-daemon.service";
+const USER_LINK = "/home/demo/.config/systemd/user/default.target.wants/apex-daemon.service";
+const wants = (account) => `/etc/systemd/system/multi-user.target.wants/apex-daemon@${account}.service`;
+const STANDARD_UNIT = fs.readFileSync(new URL("../packaging/systemd/apex-daemon@.service", import.meta.url), "utf8").replace(/\r/g, "");
+
+const FAKES = {
+  sudo: `while :; do case "$1" in -n|-S|-k) shift ;; -p) shift 2 ;; *) break ;; esac; done
+FAKE_UID=0; export FAKE_UID; exec "$@"`,
+  id: `case "$1 $2" in
+"-u ") echo "\${FAKE_UID:-1000}" ;;
+"-un ") if [ "\${FAKE_UID:-1000}" = 0 ]; then echo root; else echo demo; fi ;;
+"-u root") echo 0 ;;
+*) echo 1000 ;;
+esac`,
+  loginctl: `[ "$1" != show-user ] || echo yes`,
+  pgrep: `[ -e "@STATE@/plain-running" ]`,
+  setsid: `exec "$@"`,
+  nohup: `echo "plain $1" >> "@STATE@/log"`,
+  crontab: `if [ "$1" = -l ]; then cat "@STATE@/cron" 2>/dev/null; else cat > "@STATE@/cron"; fi`,
+  sleep: `exit 0`,
+  systemctl: `D="@ROOT@/etc/systemd/system"; S="@STATE@"; U="$HOME/.config/systemd/user"
+kind=system
+if [ "$1" = --user ]; then kind=user; shift; [ ! -e "$S/no-user-bus" ] || exit 1; fi
+cmd=$1; shift; prop=; unit=
+while [ $# -gt 0 ]; do case "$1" in -p) prop=$2; shift ;; -*) ;; *) unit=$1 ;; esac; shift; done
+if [ $kind = user ]; then
+  file="$U/$unit"; enabled="$U/default.target.wants/$unit"
+else
+  template="\${unit%@*}@.service"; instance="\${unit#*@}"; instance="\${instance%.service}"
+  file="$D/$unit"; [ -f "$file" ] || file="$D/$template"
+  enabled="$D/multi-user.target.wants/$unit"
+fi
+active="$S/$kind-$unit"
+program() { sed -n 's/^ExecStart=\\([^ ]*\\).*/\\1/p' "$file" | head -n 1; }
+start() { p=$(program); [ -x "$p" ] || return 0; : > "$active"; echo "$kind $p" >> "$S/log"; }
+case "$cmd" in
+is-enabled) if [ -e "$enabled" ]; then echo enabled; exit 0; fi; [ -f "$file" ] && echo disabled; exit 1 ;;
+is-active) [ -e "$active" ] ;;
+enable) mkdir -p "\${enabled%/*}"; : > "$enabled"; start ;;
+start) start ;;
+disable) rm -f "$enabled" "$active" ;;
+list-units) cat "$S/loaded" 2>/dev/null; exit 0 ;;
+show)
+  case "$prop" in
+  FragmentPath) [ ! -f "$file" ] || echo "$file" ;;
+  DropInPaths) for f in "$D/$unit.d"/*.conf "$D/$template.d"/*.conf; do [ ! -f "$f" ] || printf '%s ' "$f"; done; echo ;;
+  ExecStart) [ ! -f "$file" ] || echo "{ path=$(program) ; argv[]=$(sed -n 's/^ExecStart=//p' "$file" | head -n 1) ; ignore_errors=no }" ;;
+  User) sed -n 's/^User=//p' "$file" | sed "s/%i/$instance/" ;;
+  esac ;;
+esac`,
+};
+
+/** `files` maps a path on the box to its text, or to true for a program. */
+function linuxBox({ probe = {}, files = {} } = {}) {
+  const real = fs.mkdtempSync(path.join(os.tmpdir(), "apex-box-"));
+  const root = real.replace(/\\/g, "/").replace(/^([A-Za-z]):/, (_, drive) => `/${drive.toLowerCase()}`);
+  const inBox = (text) => text.replace(/\/usr\/local\/bin|\/etc\/systemd|\/run\/systemd|\/home\/demo/g, (found) => `${root}${found}`);
+  const at = (file) => path.join(real, file);
+  const write = (file, text, mode = 0o644) => {
+    fs.mkdirSync(path.dirname(at(file)), { recursive: true });
+    fs.writeFileSync(at(file), text, { mode });
+  };
+  const program = (file) => write(file, "#!/bin/sh\n", 0o755);
+  for (const folder of ["state", "home/demo", "usr/local/bin", "etc/systemd/system", "run/systemd/system"]) fs.mkdirSync(at(folder), { recursive: true });
+  for (const tool of ["sh", "cat", "grep", "sed", "head", "find", "rm", "mkdir"]) {
+    const found = spawnSync(POSIX_SH, ["-c", `PATH=/usr/bin:/bin command -v ${tool}`], { encoding: "utf8" }).stdout.trim();
+    write(`fakes/${tool}`, `#!/bin/sh\nexec ${found} "$@"\n`, 0o755);
+  }
+  for (const [tool, body] of Object.entries({ ...FAKES, true: "exit 0" })) {
+    write(`fakes/${tool}`, `#!/bin/sh\n${body.replaceAll("@ROOT@", root).replaceAll("@STATE@", `${root}/state`)}\n`, 0o755);
+  }
+  for (const [file, text] of Object.entries(files)) {
+    if (text === true) program(file);
+    else write(file, inBox(text));
+  }
+
+  const box = server({ probe: { bwrap: "yes", ...probe } });
+  const mocked = box.session.exec;
+  box.session.exec = async (command, options) => {
+    if (command !== probeBin() && !/systemctl|nohup/.test(command)) {
+      // The install itself is faked: put the program where the script would, however it was quoted for sudo.
+      if (command.includes("setup-new")) program(/target=[^\n]*?(\.?\/[\w./-]+)/.exec(command)[1].replace(/^\./, "/home/demo"));
+      return mocked(command, options);
+    }
+    const prefix = `export PATH='${root}/fakes' HOME='${root}/home/demo'${probe.uid === "0" ? " FAKE_UID=0" : ""}\n`;
+    const result = spawnSync(POSIX_SH, ["-c", prefix + inBox(command)], { encoding: "utf8", input: options?.stdin ?? "" });
+    assert.equal(result.error, undefined);
+    return { code: result.status ?? 1, stdout: (result.stdout ?? "").replaceAll(root, ""), stderr: (result.stderr ?? "").replaceAll(root, "") };
+  };
+
+  const exists = (file) => fs.existsSync(at(file));
+  const read = (file) => exists(file) ? fs.readFileSync(at(file), "utf8").replaceAll(root, "") : null;
+  /** What was started, as "how program". A direct start lands just after its command returns. */
+  const started = async () => {
+    for (let tries = 0; tries < 200; tries += 1) {
+      const lines = (read("state/log") ?? "").split("\n").filter(Boolean);
+      if (lines.length) {
+        for (const line of lines) assert.ok(exists(line.split(" ")[1]), `started a missing file: ${line}`);
+        return lines;
+      }
+      await new Promise((later) => setTimeout(later, 25));
+    }
+    return [];
+  };
+  return { box, read, started, exists, remove: () => fs.rmSync(real, { recursive: true, force: true }) };
+}
+
+const userCopy = { bin: USER_BIN, version: "apex-daemon 0.9.8 (x)" };
+
+async function onBox(setup, check, ask) {
+  const linux = linuxBox(setup);
+  try {
+    await check(linux, await run(linux.box, deps(linux.box), request(ask)));
+  } finally {
+    linux.remove();
+  }
+}
+
+test("a user-only copy with admin rights and nothing running starts a file that exists", BOX, async () => {
+  await onBox({ probe: userCopy, files: { [USER_BIN]: true } }, async (linux, { failed }) => {
+    assert.equal(failed, undefined, failed?.message);
+    assert.deepEqual(await linux.started(), [`user ${USER_BIN}`]);
+    assert.equal(linux.exists(TEMPLATE), false);
+  });
+});
+
+test("root signing in with its own copy gets its own service", BOX, async () => {
+  await onBox({ probe: { ...userCopy, uid: "0", user: "root" }, files: { [USER_BIN]: true } }, async (linux, { failed }) => {
+    assert.equal(failed, undefined, failed?.message);
+    assert.deepEqual(await linux.started(), [`user ${USER_BIN}`]);
+    assert.equal(linux.exists(TEMPLATE), false);
+  }, { user: "root" });
+});
+
+test("a new server and an old everyone copy still use the everyone service", BOX, async () => {
+  for (const [probe, files] of [[{}, {}], [{ bin: SYSTEM_BIN, version: "apex-daemon 0.9.5 (x)" }, { [SYSTEM_BIN]: true }]]) {
+    await onBox({ probe, files }, async (linux, { failed }) => {
+      assert.equal(failed, undefined, failed?.message);
+      assert.deepEqual(await linux.started(), [`system ${SYSTEM_BIN}`]);
+      assert.equal(linux.exists(wants("demo")), true);
+    });
+  }
+});
+
+test("without user services the found copy is started directly and the old boot link goes", BOX, async () => {
+  await onBox({ probe: userCopy, files: { [USER_BIN]: true, [USER_LINK]: "", "/state/no-user-bus": "" } }, async (linux, { failed }) => {
+    assert.equal(failed, undefined, failed?.message);
+    assert.deepEqual(await linux.started(), [`plain ${USER_BIN}`]);
+    assert.equal(linux.exists(USER_LINK), false);
+    assert.match(linux.read("state/cron"), new RegExp(`@reboot ${USER_BIN} serve`));
+  });
+});
+
+test("a user service pointing at a missing file is turned off and Deck starts directly", BOX, async () => {
+  const unit = "[Service]\nExecStart=/home/demo/gone/apex-daemon serve\n";
+  await onBox({ probe: userCopy, files: { [USER_BIN]: true, [USER_UNIT]: unit, [USER_LINK]: "" } }, async (linux, { failed }) => {
+    assert.equal(failed, undefined, failed?.message);
+    assert.deepEqual(await linux.started(), [`plain ${USER_BIN}`]);
+    assert.equal(linux.exists(USER_LINK), false);
+    assert.equal(linux.read(USER_UNIT), unit);
+  });
+});
+
+test("the standard everyone service is turned off, and its file removed only when nothing needs it", BOX, async () => {
+  for (const [label, extra, kept] of [
+    ["program missing", {}, false],
+    ["program present", { [SYSTEM_BIN]: true }, true],
+    ["another account enabled", { [wants("bob")]: "" }, true],
+    ["another account loaded", { "/state/loaded": "apex-daemon@bob.service loaded active running\n" }, true],
+  ]) {
+    await onBox({ probe: userCopy, files: { [USER_BIN]: true, [TEMPLATE]: STANDARD_UNIT, [wants("demo")]: "", ...extra } }, async (linux, { failed }) => {
+      assert.equal(failed, undefined, `${label}: ${failed?.message}`);
+      assert.deepEqual(await linux.started(), [`user ${USER_BIN}`], label);
+      assert.equal(linux.exists(wants("demo")), false, label);
+      assert.equal(linux.exists(TEMPLATE), kept, label);
+      assert.equal(linux.exists(wants("bob")), wants("bob") in extra, label);
+    });
+  }
+});
+
+test("without admin rights the everyone service is left alone and the person is told", BOX, async () => {
+  await onBox({ probe: userCopy, files: { [USER_BIN]: true, [TEMPLATE]: STANDARD_UNIT, [wants("demo")]: "" } }, async (linux, { failed, done }) => {
+    assert.equal(failed, undefined, failed?.message);
+    assert.match(done.message, /sudo systemctl disable apex-daemon@demo\.service/);
+    assert.equal(linux.exists(wants("demo")), true);
+    assert.equal(linux.exists(TEMPLATE), true);
+  }, { password: "" });
+});
+
+test("an edited everyone service is never changed: started if it runs the found copy, else explained", BOX, async () => {
+  const edited = (bin) => STANDARD_UNIT.replace("ExecStart=/usr/local/bin/apex-daemon", `Environment=A=1\nExecStart=${bin}`);
+  await onBox({ probe: userCopy, files: { [USER_BIN]: true, [TEMPLATE]: edited(USER_BIN), [wants("demo")]: "" } }, async (linux, { failed }) => {
+    assert.equal(failed, undefined, failed?.message);
+    assert.deepEqual(await linux.started(), [`system ${USER_BIN}`]);
+    assert.equal(linux.read(TEMPLATE), edited(USER_BIN));
+    assert.equal(linux.exists(wants("demo")), true);
+  });
+  await onBox({ probe: userCopy, files: { [USER_BIN]: true, [TEMPLATE]: edited(SYSTEM_BIN), [wants("demo")]: "" } }, async (linux, { failed }) => {
+    assert.match(failed?.message, /changed by an administrator/);
+    assert.equal(linux.read("state/log"), null);
+    assert.equal(linux.read(TEMPLATE), edited(SYSTEM_BIN));
+    assert.equal(linux.exists(wants("demo")), true);
+  });
+});
+
+test("Deck already running is left as it is", BOX, async () => {
+  const files = { [USER_BIN]: true, [TEMPLATE]: STANDARD_UNIT, [wants("demo")]: "", "/state/user-apex-daemon.service": "" };
+  await onBox({ probe: userCopy, files }, async (linux, { failed }) => {
+    assert.equal(failed, undefined, failed?.message);
+    assert.equal(linux.read("state/log"), null);
+    assert.equal(linux.exists(wants("demo")), true);
+    assert.equal(linux.exists(TEMPLATE), true);
+  });
+});
+
+test("setup stops with a clear message when no copy is found, whatever this machine has installed", BOX, async () => {
+  const decoy = fs.mkdtempSync(path.join(os.tmpdir(), "apex-decoy-"));
+  const before = process.env.PATH;
+  fs.writeFileSync(path.join(decoy, "apex-daemon"), "#!/bin/sh\n", { mode: 0o755 });
+  process.env.PATH = `${decoy}${path.delimiter}${before}`;
+  try {
+    // The probe names a copy that is gone by the time setup goes to start it.
+    await onBox({ probe: userCopy }, async (linux, { failed }) => {
+      assert.match(failed?.message, /wasn't found on this server/);
+      assert.equal(linux.read("state/log"), null);
+    });
+  } finally {
+    process.env.PATH = before;
+    fs.rmSync(decoy, { recursive: true, force: true });
   }
 });

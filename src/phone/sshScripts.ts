@@ -184,12 +184,72 @@ WantedBy=default.target
 export const startSystem = (user: string, channel: HostChannel = "stable"): string => {
   const cfg = hostChannelConfig(channel);
   return `set -e
-unit=${cfg.daemon}@${user}.service
+unit=${shellQuote(`${cfg.daemon}@${user}.service`)}
 [ -f /etc/systemd/system/${cfg.systemUnitTemplate} ] || cat > /etc/systemd/system/${cfg.systemUnitTemplate} <<'UNIT'
 ${systemUnit(cfg)}UNIT
 systemctl daemon-reload
 systemctl enable --now "$unit" >/dev/null 2>&1
 systemctl is-active "$unit" >/dev/null && echo "service=$unit"
+`;
+};
+
+/**
+ * Before Deck starts as the account's own service or process: deals with a
+ * stopped everyone service for this account, so two copies don't start after a
+ * reboot. Changes things only as root, and only Deck's unedited service. An
+ * edited one is started if it runs `bin` as this account, else reported.
+ * Reports `left=on`, `service=`, `boot=no` or `blocked=other|start`.
+ */
+export const oldSystemService = (user: string, bin: string, channel: HostChannel = "stable"): string => {
+  const cfg = hostChannelConfig(channel);
+  const template = cfg.systemUnitTemplate;
+  const unedited = systemUnit(cfg).split("\n").filter((line) => line && !line.startsWith("#")).join("\n");
+  return `unit=${shellQuote(`${cfg.daemon}@${user}.service`)}
+account=${shellQuote(user)}
+bin=${shellQuote(bin)}
+template=/etc/systemd/system/${template}
+state=$(systemctl is-enabled "$unit" 2>/dev/null)
+mine=
+case "$state" in enabled*|linked*|masked*) mine=yes ;; esac
+for own in /etc/systemd/system/"$unit" /etc/systemd/system/"$unit".d /run/systemd/system/"$unit".d; do
+  if [ -e "$own" ] || [ -L "$own" ]; then mine=yes; fi
+done
+standard=
+case "$state" in
+  masked*) ;;
+  *)
+    if [ -f "$template" ] && [ "$(grep -v -E '^[[:space:]]*([#;]|$)' "$template")" = ${shellQuote(unedited)} ] &&
+        [ "$(systemctl show -p FragmentPath --value "$unit" 2>/dev/null)" = "$template" ]; then
+      case "$(systemctl show -p DropInPaths --value "$unit" 2>/dev/null)" in */apex-*) ;; *) standard=yes ;; esac
+    fi
+    ;;
+esac
+if [ "$standard" = yes ]; then
+  case "$state" in
+    enabled*|linked*)
+      if [ "$(id -u)" != 0 ] || ! systemctl disable --now "$unit" >/dev/null 2>&1; then echo "left=on"; exit 0; fi
+      ;;
+  esac
+  # The shared file goes only when its program is missing and nobody else uses it.
+  [ "$(id -u)" = 0 ] && [ ! -e ${shellQuote(cfg.systemBin)} ] || exit 0
+  others=$(find /etc/systemd/system /run/systemd/system -name '${cfg.daemon}@*' ! -name '${template}' ! -name '${template}.d' ! -name "$unit" ! -name "$unit.d" 2>/dev/null)
+  loaded=$(systemctl list-units --all --full --plain --no-legend '${cfg.daemon}@*.service' 2>/dev/null) || exit 0
+  loaded=$(printf '%s\\n' "$loaded" | grep -v -F -- "$unit")
+  if [ -z "$others$loaded" ]; then rm -f "$template" && systemctl daemon-reload; fi
+elif [ "$mine" = yes ]; then
+  runs=$(systemctl show -p ExecStart --value "$unit" 2>/dev/null)
+  as=$(systemctl show -p User --value "$unit" 2>/dev/null)
+  [ -n "$as" ] || as=root
+  case "$runs" in "{ path=$bin ; argv[]=$bin serve "*) ;; *) echo "blocked=other"; exit 0 ;; esac
+  [ "$as" = "$account" ] || [ "$as" = "$(id -u "$account" 2>/dev/null)" ] || { echo "blocked=other"; exit 0; }
+  if [ "$(id -u)" = 0 ] && [ -x "$bin" ] && systemctl start "$unit" >/dev/null 2>&1 && sleep 1 && systemctl is-active "$unit" >/dev/null 2>&1; then
+    echo "service=$unit"
+    case "$state" in enabled*) ;; *) echo "boot=no" ;; esac
+  else
+    echo "blocked=start"
+  fi
+fi
+exit 0
 `;
 };
 
@@ -207,17 +267,23 @@ mkdir -p "$HOME/.config/systemd/user"
 ${userUnit(bin, cfg)}UNIT
 loginctl enable-linger "$(id -un)" >/dev/null 2>&1 || true
 systemctl --user daemon-reload
+# An existing unit is left alone, so check that the program it names is there.
+program=$(systemctl --user show -p ExecStart --value ${cfg.userUnit} | sed -n 's/^{ path=\\(.*\\) ; argv\\[\\]=.*/\\1/p' | head -n 1)
+[ -x "$program" ] || exit 6
 systemctl --user enable --now ${cfg.userUnit} >/dev/null 2>&1
+sleep 1
 systemctl --user is-active ${cfg.userUnit} >/dev/null && echo "service=${cfg.userUnit}"
 [ "$(loginctl show-user "$(id -un)" -p Linger --value 2>/dev/null)" = yes ] && echo "linger=yes" || echo "linger=no"
 `;
 };
 
-/** A user service with no lingering ends at sign-out, so hand over to a plain process. */
+/** Turns off a user service that won't do, before handing over to a plain process. */
 export const stopUserService = (channel: HostChannel = "stable"): string => {
   const cfg = hostChannelConfig(channel);
   return `: "\${XDG_RUNTIME_DIR:=/run/user/$(id -u)}"; export XDG_RUNTIME_DIR
 systemctl --user disable --now ${cfg.userUnit} >/dev/null 2>&1
+# With no user manager to ask, disable can fail; remove the boot link itself.
+rm -f "$HOME/.config/systemd/user/default.target.wants/${cfg.userUnit}"
 exit 0
 `;
 };
