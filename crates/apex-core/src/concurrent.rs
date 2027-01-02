@@ -1899,7 +1899,8 @@ impl ConcurrentRoom {
         if let (Some((_, original, source_seq)), Some(mut retry), Ok(first)) = (direct, retry_request, &outcome) {
             let step = crate::continuation::unfinished_step(original, &first.text);
             if let Some(step) = step.filter(|step| {
-                !saw_operation.load(Ordering::Relaxed)
+                first.cut_off.is_none()
+                    && !saw_operation.load(Ordering::Relaxed)
                     && (!saw_edit.load(Ordering::Relaxed) || step.to_ascii_lowercase().starts_with("run "))
                     && !interacted.load(Ordering::Relaxed)
             }) {
@@ -1923,7 +1924,7 @@ impl ConcurrentRoom {
                     ) });
                     sink(RoomEvent::Activity { id: ticket.id.clone(), text: format!("Continuing: {step}") });
                     outcome = Room::interruptible(participant.as_ref(), retry, request_stop.clone(), &progress, approver).await;
-                    if let Ok(reply) = &mut outcome {
+                    if let Some(reply) = outcome.as_mut().ok().filter(|reply| reply.cut_off.is_none()) {
                         if let Some(remaining) = crate::continuation::unfinished_step(original, &reply.text) {
                             reply.text.push_str(&format!("\n\nApex stopped after one continuation. Still outstanding: {remaining}."));
                         }
@@ -1966,8 +1967,9 @@ impl ConcurrentRoom {
         } else if cancelled {
             desk.reject_for(&ticket.id);
             if let Ok(reply) = outcome {
-                if !reply.text.trim().is_empty() && reply.text.trim() != "[Interrupted]" {
-                    room.push(Speaker::Bot(ticket.id.clone()), reply.text, sink);
+                let text = reply.saved_text();
+                if !text.trim().is_empty() && text.trim() != "[Interrupted]" {
+                    room.push(Speaker::Bot(ticket.id.clone()), text, sink);
                 }
             }
             Vec::new()

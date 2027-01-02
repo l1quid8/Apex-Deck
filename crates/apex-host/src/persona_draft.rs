@@ -90,6 +90,9 @@ pub(crate) async fn draft_with(participant: &dyn Participant, idea: &str, taken:
         .await
         .map_err(|_| "The AI took too long to answer. Try again.".to_string())?
         .map_err(|error| error.to_string())?;
+    if let Some(cut_off) = reply.cut_off {
+        return Err(cut_off.error().into());
+    }
     parse(&reply.text)
 }
 
@@ -216,6 +219,13 @@ mod tests {
     async fn write_rejects_empty_or_huge_idea_before_running_anything() {
         assert!(write(agent(AgentTool::ClaudeCode), "   ".into(), vec![]).await.is_err());
         assert!(write(agent(AgentTool::ClaudeCode), "x".repeat(IDEA_LIMIT + 1), vec![]).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn a_cut_off_draft_is_an_error() {
+        let writer = crate::assistant_inference::tests::cut_off_profile().await;
+        let bot = apex_adapters::OpenAiCompatParticipant::new(writer);
+        assert_eq!(draft_with(&bot, "a reviewer", &[]).await.unwrap_err(), apex_core::CutOff::Length.error());
     }
 
     #[tokio::test]

@@ -3,7 +3,7 @@ use std::sync::{Arc, Mutex};
 
 use apex_core::testing::ScriptedParticipant;
 use apex_core::{
-    Access, ActionKind, AgentTool, Approver, Backend, ContextUse, Decision, DeltaSink, FileChange, Participant, ParticipantConfig,
+    Access, ActionKind, AgentTool, Approver, Backend, ContextUse, CutOff, Decision, DeltaSink, FileChange, Participant, ParticipantConfig,
     ParticipantError, ParticipantId, PlanUsage, PlanWindow, Progress, ProgressSink, ProposedAction, Reply, Role, Room, RoomEvent,
     RoomOptions, Speaker, TokenTotals, TurnPolicy, TurnRequest,
 };
@@ -365,7 +365,7 @@ impl Participant for WorkingBot {
             partial: true,
             reset_credits: None,
         }));
-        Ok(Reply { text: "Done.".into(), input_tokens: Some(120), output_tokens: Some(7), cost_micros: None, cost_estimated: false, cached_input_tokens: None })
+        Ok(Reply { text: "Done.".into(), input_tokens: Some(120), output_tokens: Some(7), cost_micros: None, cost_estimated: false, cached_input_tokens: None, cut_off: None })
     }
 }
 
@@ -949,4 +949,47 @@ fn only_a_full_agent_with_decks_command_line_is_told_about_thread_parent() {
     assert!(!told(agent.clone(), Access::Edits, false));
     assert!(!told(agent, Access::Full, true), "a planning turn is read-only");
     assert!(!told(serde_json::json!({ "kind": "scripted", "lines": [] }), Access::Full, false));
+}
+
+/// A bot whose provider ends every reply early.
+struct CutBot(ParticipantConfig, &'static str);
+
+#[async_trait::async_trait]
+impl Participant for CutBot {
+    fn config(&self) -> &ParticipantConfig {
+        &self.0
+    }
+
+    async fn respond(&self, _: TurnRequest, _: DeltaSink<'_>) -> Result<Reply, ParticipantError> {
+        Ok(Reply { cut_off: Some(CutOff::Length), ..Reply::text(self.1) })
+    }
+}
+
+fn cut_bot(text: &'static str) -> CutBot {
+    CutBot(ScriptedParticipant::new("opus", &[]).config().clone(), text)
+}
+
+#[test]
+fn a_cut_off_reply_is_saved_with_a_note_and_wakes_nobody() {
+    for (text, saved) in [
+        ("@grok run this:\n```sh\nls", format!("@grok run this:\n```sh\nls\n```\n\n{}", CutOff::Length.note())),
+        ("", CutOff::Length.note().to_string()),
+    ] {
+        let grok = bot("grok", &["on it"]);
+        let mut room = Room::new(vec![Arc::new(cut_bot(text)), grok.clone()], RoomOptions::default());
+        say(&mut room, "@opus go");
+        assert_eq!(lines(&room), ["human: @opus go".to_string(), format!("opus: {saved}")]);
+        assert!(grok.requests().is_empty());
+    }
+}
+
+#[test]
+fn a_cut_off_summary_is_refused() {
+    let opus = bot("opus", &["sqlite it is"]);
+    let mut room = room(&[&opus], TurnPolicy::Mention, 3);
+    say(&mut room, "which database?");
+    let events = Mutex::new(Vec::new());
+    let result = block_on(room.compact(&cut_bot("Chose sq"), &|e| events.lock().unwrap().push(e)));
+    assert_eq!(result, Err(CutOff::Length.error().to_string()));
+    assert!(room.snapshot().compaction.is_none());
 }

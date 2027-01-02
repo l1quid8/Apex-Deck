@@ -608,6 +608,7 @@ impl Participant for MeteredCurator {
             cost_micros: Some(7),
             cost_estimated: false,
             cached_input_tokens: None,
+            cut_off: None,
         })
     }
 }
@@ -658,4 +659,23 @@ fn copied_schema_example_leaves_curation_state_and_transcript_unchanged() {
     assert_eq!(room.snapshot().curations, before.curations);
     assert!(!events.iter().any(|event| matches!(event, RoomEvent::CurationsChanged { .. })));
     assert!(events.iter().any(|event| matches!(event, RoomEvent::ParticipantIdle { .. })));
+}
+
+struct CutCurator(ParticipantConfig);
+#[async_trait::async_trait]
+impl Participant for CutCurator {
+    fn config(&self) -> &ParticipantConfig {
+        &self.0
+    }
+    async fn respond(&self, _: TurnRequest, _: DeltaSink<'_>) -> Result<Reply, ParticipantError> {
+        Ok(Reply { cut_off: Some(CutOff::Length), ..Reply::text(r#"{"hide":["1-3"],"reason":"done"}"#) })
+    }
+}
+#[test]
+fn a_cut_off_clean_up_hides_nothing() {
+    let mut room = seed(40).0;
+    let bot = CutCurator(ScriptedParticipant::new("null", &[]).config().clone());
+    let result = block_on(room.curate(&bot, &|_| {}));
+    assert_eq!(result.unwrap_err(), CutOff::Length.error());
+    assert!(room.snapshot().curations.is_empty());
 }

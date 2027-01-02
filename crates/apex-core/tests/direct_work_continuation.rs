@@ -343,3 +343,34 @@ fn ordinary_chat_and_how_to_questions_do_not_trigger_continuation() {
         });
     }
 }
+
+struct CutPromise(ParticipantConfig, Mutex<usize>);
+
+#[async_trait]
+impl Participant for CutPromise {
+    fn config(&self) -> &ParticipantConfig {
+        &self.0
+    }
+
+    async fn respond(&self, _: TurnRequest, _: DeltaSink<'_>) -> Result<Reply, ParticipantError> {
+        *self.1.lock().unwrap() += 1;
+        Ok(Reply { cut_off: Some(apex_core::CutOff::Length), ..Reply::text("I’ll run the build next.") })
+    }
+}
+
+#[test]
+fn a_cut_off_promise_is_not_continued_and_says_it_was_cut_off() {
+    block_on(async {
+        let config = apex_core::testing::ScriptedParticipant::new("worker", &[]).config().clone();
+        let worker = Arc::new(CutPromise(config, Mutex::new(0)));
+        let room = ConcurrentRoom::new(Room::new(vec![worker.clone()], RoomOptions::default()));
+        let batch = room.begin_post("@worker fix the bug and run the build", None, &|_| {}).await.unwrap();
+        room.run(batch, &|_| {}).await;
+        assert_eq!(*worker.1.lock().unwrap(), 1);
+        let room_state = room.room();
+        assert_eq!(
+            transcript(&*room_state.lock().await)[1],
+            format!("I’ll run the build next.\n\n{}", apex_core::CutOff::Length.note())
+        );
+    });
+}

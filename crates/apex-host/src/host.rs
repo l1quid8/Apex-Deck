@@ -15521,6 +15521,7 @@ mod host_tests {
                     cached_input_tokens: None,
                     cost_micros: None,
                     cost_estimated: false,
+                    cut_off: None,
                 })
             }
             async fn cancel_active_turn(&self) -> Result<bool, String> {
@@ -15601,6 +15602,7 @@ mod host_tests {
                     cached_input_tokens: None,
                     cost_micros: None,
                     cost_estimated: false,
+                    cut_off: None,
                 })
             }
             async fn cancel_active_turn(&self) -> Result<bool, String> {
