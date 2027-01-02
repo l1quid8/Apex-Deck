@@ -61,6 +61,19 @@ test('mixed-version host returns its cached tools and explains an unsupported li
   await assert.rejects(offline.refreshToolServers('r', 'a'), error => error === failure);
 });
 
+test('a refused worktree request keeps the wording the host gave', async () => {
+  const transport = recording();
+  const refusal = new Error('That folder already exists.');
+  transport.call = async () => { throw refusal; };
+  const backend = commandBackend(transport, stubShell());
+  for (const attempt of [
+    () => backend.worktreeAdd('/repo', { branch: 'x', newBranch: true, base: 'main', folder: null }),
+    () => backend.worktreeRemove('/repo', '/repo-wt', false),
+    () => backend.worktreeForget('/repo', '/repo-wt', false),
+    () => backend.worktreePrune('/repo'),
+  ]) await assert.rejects(attempt(), error => error === refusal);
+});
+
 const options = { policy: 'mention', max_bot_hops: 3 };
 const participant = { id: 'p', display_name: 'P', backend: { kind: 'scripted', lines: [] } };
 const rule = { kind: 'command', command: 'ls' };

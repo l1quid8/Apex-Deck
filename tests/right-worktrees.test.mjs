@@ -2,6 +2,10 @@ import { useWorktreePreferences } from '../src/worktreePreferences.ts';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs/promises';
+import { execFileSync, spawnSync } from 'node:child_process';
+import os from 'node:os';
+import { mkdtempSync, rmSync } from 'node:fs';
+import path from 'node:path';
 import React from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { transform } from 'sucrase';
@@ -73,6 +77,70 @@ test('empty root and offline states are visible', () => {
 test('old service errors get a plain update message and other errors never expose service text', () => {
   assert.equal(worktreeErrorMessage(new Error("unknown variant `worktree_list`, expected one of `session_load`")), "This machine's Deck service is out of date. Update Deck to manage worktrees.");
   assert.equal(worktreeErrorMessage(new Error('git path /private/repo: permission denied')), "Couldn't manage worktrees. Check the service and try again.");
+});
+
+const GENERIC = "Couldn't manage worktrees. Check the service and try again.";
+
+test("the service's safe refusals are shown as written, and only when they match whole", async () => {
+  const rust = (await Promise.all(['worktrees.rs', 'bot_copies_ui.rs'].map((file) => fs.readFile(new URL('../crates/apex-host/src/' + file, import.meta.url), 'utf8')))).join('\n');
+  const list = source.match(/const SAFE_ERRORS = \[([\s\S]*?)\n\];/)[1].trim().split('\n').map((line) => JSON.parse(line.trim().replace(/,$/, '')));
+  assert.ok(list.includes('Enter a valid branch name.'));
+  for (const message of list) {
+    assert.ok(rust.includes('"' + message + '"'), 'the service still says: ' + message);
+    // The desktop gets an Error; other shells reject with the bare string.
+    assert.equal(worktreeErrorMessage(new Error(message)), message);
+    assert.equal(worktreeErrorMessage(message), message);
+    assert.equal(worktreeErrorMessage(new Error(message + ' /private/repo')), GENERIC);
+    assert.equal(worktreeErrorMessage(new Error('/private/repo: ' + message)), GENERIC);
+  }
+});
+
+test('Git failures get plain wording, from real Git output, without its paths', () => {
+  const temp = mkdtempSync(path.join(os.tmpdir(), 'private-worktree-errors-'));
+  const repo = path.join(temp, 'repo');
+  const env = { ...process.env, LC_ALL: 'C', LANGUAGE: 'C', GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: process.platform === 'win32' ? 'NUL' : '/dev/null' };
+  const git = (...args) => execFileSync('git', ['-C', repo, ...args], { env, stdio: 'pipe' });
+  // What the host passes on: Git's whole stderr, trimmed.
+  const refused = (...args) => {
+    const out = spawnSync('git', ['-C', repo, ...args], { env, encoding: 'utf8' });
+    assert.notEqual(out.status, 0, args.join(' '));
+    return new Error(out.stderr.trim());
+  };
+  const says = (error, expected, request) => {
+    assert.equal(worktreeErrorMessage(error, request), expected, error.message);
+  };
+  try {
+    execFileSync('git', ['init', '-q', '-b', 'main', repo], { env });
+    git('-c', 'user.name=Test', '-c', 'user.email=test@example.com', 'commit', '-q', '--allow-empty', '-m', 'seed');
+    git('branch', 'used');
+    git('branch', 'dir/child');
+    const at = (name) => path.join(temp, name);
+    says(refused('worktree', 'add', '-b', 'used', '--', at('a')), 'That branch already exists. Choose another name, or switch to Existing branch.');
+    const clash = 'That branch name clashes with an existing branch. Choose another name.';
+    says(refused('worktree', 'add', '-b', 'dir', '--', at('b')), clash);
+    says(refused('worktree', 'add', '-b', 'used/more', '--', at('c')), clash);
+    const missing = refused('rev-parse', '--verify', '--end-of-options', 'nope^{commit}');
+    says(missing, 'That starting point wasn’t found. Enter an existing branch, tag or commit.', { newBranch: true });
+    says(missing, 'That branch wasn’t found. Check the name, or switch to New branch.', { newBranch: false });
+    says(missing, GENERIC);
+    const open = 'That branch is open in another worktree. Choose another branch.';
+    says(refused('worktree', 'add', '--', at('d'), 'main'), open);
+    git('worktree', 'add', '-q', at('locked'), 'used');
+    git('worktree', 'lock', '--reason', 'private reason', at('locked'));
+    says(refused('worktree', 'remove', '--force', '--', at('locked')), 'This worktree is locked. Unlock it before removing it.');
+    // Older Git's wording.
+    says(new Error("Preparing worktree (checking out 'main')\nfatal: 'main' is already checked out at '/private/repo'"), open);
+    says(new Error("fatal: A branch named 'used' already exists."), 'That branch already exists. Choose another name, or switch to Existing branch.');
+    says(new Error('Cannot create /private/repo/tree: permission denied'), 'Deck couldn’t create that folder. Choose another folder, or check its permissions.');
+    // Near misses stay general.
+    for (const other of [
+      "fatal: '/private/repo' already exists",
+      "fatal: a remote named 'origin' already exists",
+      "fatal: cannot lock ref 'refs/heads/x': Unable to create '/private/repo/.git/refs/heads/x.lock': File exists.",
+      'fatal: cannot move a locked working tree',
+      'hook said: a branch named x already exists',
+    ]) says(new Error(other), GENERIC, { newBranch: true });
+  } finally { rmSync(temp, { recursive: true, force: true }); }
 });
 
 test('Mount is first, mounted checkout is labeled and cannot be removed or pruned', () => {

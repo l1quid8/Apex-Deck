@@ -118,7 +118,7 @@ export function WorktreeSheet({ backend, state, choices, current, project, query
       void state.load();
       onPick(created);
     } catch (reason) {
-      setProblem(worktreeErrorMessage(reason));
+      setProblem(worktreeErrorMessage(reason, request));
       setBusy(false);
     }
   };
@@ -192,12 +192,12 @@ export function WorktreesPane(props: {
 
   const close = () => { if (!busy) { setAsk(null); setProblem(""); } };
   /** Run one command; a folder with uncommitted changes asks again instead of failing. */
-  const run = async (work: () => Promise<unknown>, onChanges?: () => void) => {
+  const run = async (work: () => Promise<unknown>, onChanges?: () => void, request?: WorktreeAdd) => {
     setBusy(true); setProblem("");
     try { await work(); setAsk(null); await load(); }
     catch (reason) {
       if (onChanges && hasChanges(reason)) onChanges();
-      else setProblem(String(reason).includes("room-busy:") ? "Agents are working in this thread. Mount it when they finish." : worktreeErrorMessage(reason));
+      else setProblem(String(reason).includes("room-busy:") ? "Agents are working in this thread. Mount it when they finish." : worktreeErrorMessage(reason, request));
     } finally { setBusy(false); }
   };
   const mount = (item: Worktree) => run(async () => {
@@ -262,7 +262,7 @@ export function WorktreesPane(props: {
             <h3>Worktrees</h3>
             <p className="ph-context"><span className="ph-context-project">{props.project}</span><span className="ph-context-machine">· {props.machine}</span></p>
           </div>
-          <button type="button" className="ph-icon" aria-label="Refresh" onClick={() => void load()}><RefreshCw size={18} /></button>
+          <button type="button" className="ph-icon" aria-label="Refresh" onClick={() => { setProblem(""); void load(); }}><RefreshCw size={18} /></button>
           <button type="button" className="ph-icon" aria-label="Close Worktrees" onClick={props.onClose}><X size={20} /></button>
         </header>
         {props.feedback}
@@ -283,6 +283,7 @@ export function WorktreesPane(props: {
             {items.some((item) => item.prunable) && (
               <button type="button" className="ph-list-add ph-wt-clean" disabled={busy} onClick={() => void run(() => props.backend.worktreePrune(props.root))}>Clean up missing</button>
             )}
+            {!ask && problem && <p className="ph-wt-error" role="alert">{problem}</p>}
             {copies.length > 0 && <p className="ph-foot">Agent copies come and go by themselves. Deck folds each one back when its agent finishes.</p>}
           </>}
         </div>
@@ -311,7 +312,7 @@ export function WorktreesPane(props: {
           <div className="ph-wt-sheet-list"><SheetRow danger label="Discard copy" disabled={busy} onClick={() => void run(() => props.backend.worktreeRemove(props.root, ask.item.path, true))} /></div>
         </>}
         {ask.kind === "add" && <AddWorktreeForm listing={listing} root={props.root} prefs={prefs} busy={busy}
-          onAdd={(request) => void run(() => props.backend.worktreeAdd(props.root, request))} />}
+          onAdd={(request) => void run(() => props.backend.worktreeAdd(props.root, request), undefined, request)} />}
         {problem && <p className="ph-wt-error" role="alert">{problem}</p>}
         {ask.kind !== "add" && <button type="button" className="ph-wide ph-wt-cancel" disabled={busy} onClick={close}>Cancel</button>}
       </PaneSheet>}

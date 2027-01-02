@@ -6,7 +6,9 @@ test("Settings opens Worktrees and saves the cleanup preference", {timeout: 1800
     name: "worktree-inventory-fixture", enforce: "pre",
     transform(code, id) {
       if (!id.endsWith("/src/backend.ts")) return;
-      return code.replace("worktreeManaged: async () => []", `worktreeManaged: async () => [
+      return code.replace('worktreeRemove: async () => { throw new Error("Worktrees aren\'t available in the browser demo"); }',
+        'worktreeRemove: async () => { throw new Error(window.refusal); }')
+      .replace("worktreeManaged: async () => []", `worktreeManaged: async () => [
         {project: "/projects/deck", path: "/home/user/.deck/worktrees/deck/feature", branch: "feature", managed: true},
         {project: "/projects/deck", path: "/projects/deck-worktrees/existing", branch: "existing", managed: false}
       ]`);
@@ -26,6 +28,16 @@ test("Settings opens Worktrees and saves the cleanup preference", {timeout: 1800
     assert.deepEqual(await run('[...document.querySelectorAll(".wt-settings .mono")].map(el=>[el.textContent,el.closest(".settings-row").innerText.includes("Delete")])'),
       [['/home/user/.deck/worktrees/deck/feature', true], ['/projects/deck-worktrees/existing', false]]);
     await shot("worktree-settings");
+    await run('window.confirm = () => true; 0');
+    const remove = async refusal => {
+      await run('window.refusal = ' + JSON.stringify(refusal) + '; [...document.querySelectorAll(".wt-settings button")].find(b => b.textContent === "Delete").click()');
+    };
+    const status = 'document.querySelector(".wt-settings [role=status]")?.textContent';
+    await remove("Unlock this worktree before pruning it.");
+    await until(status + ' === "Unlock this worktree before pruning it."');
+    await remove("fatal: /private/repo: permission denied");
+    await until(status + '?.startsWith("Couldn’t delete this worktree.")');
+    assert.equal(await run('document.body.innerText.includes("/private/repo")'), false);
     await run('document.querySelectorAll(".wt-settings [role=switch]")[1].click()');
     await until('document.querySelector(".wt-settings input[type=number]").disabled');
     await until('JSON.parse(localStorage.getItem("apex-deck.demo.settings.v1"))?.worktrees?.cleanup === false');
