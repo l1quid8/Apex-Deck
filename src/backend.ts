@@ -171,6 +171,13 @@ export interface Backend extends ArtifactUpdateStore {
   onPtyExit(cb: (id: string, code: number | null) => void): Promise<Unlisten>;
   onPtyRenamed(cb: (id: string, name: string) => void): Promise<Unlisten>;
 
+  /** Code-block runs without a terminal. Only where `supports("code_run_v1")`. */
+  codeRunStart?(o: { id: string; command: string; cwd?: string }): Promise<void>;
+  /** False when the run had already ended. */
+  codeRunStop?(id: string): Promise<boolean>;
+  onCodeRunOutput?(cb: (id: string, data: string) => void): Promise<Unlisten>;
+  onCodeRunExit?(cb: (id: string, code: number | null) => void): Promise<Unlisten>;
+
   /** `cwd` is the workspace folder; command-line participants run there. */
   roomCreate(id: string, participants: ParticipantConfig[], options: RoomOptions, cwd: string): Promise<RoomSnapshot>;
   roomState?(id: string): Promise<import("./types").RoomState>;

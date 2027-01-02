@@ -73,6 +73,12 @@ pub enum HostEvent {
     /// A terminal's display name changed.
     #[serde(rename = "pty-renamed")]
     PtyRenamed { id: String, name: String },
+    /// Output of a code block run, stdout and stderr together.
+    #[serde(rename = "code-run-output")]
+    CodeRunOutput { id: String, data: String },
+    /// A code block run ended. `code` is empty when it was stopped.
+    #[serde(rename = "code-run-exit")]
+    CodeRunExit { id: String, code: Option<i32> },
     /// The app was asked to close; the request number is answered with `quit_heard`.
     #[serde(rename = "quit-requested")]
     QuitRequested(u64),
@@ -111,6 +117,8 @@ impl HostEvent {
             HostEvent::PtyData { .. } => "pty-data",
             HostEvent::PtyExit { .. } => "pty-exit",
             HostEvent::PtyRenamed { .. } => "pty-renamed",
+            HostEvent::CodeRunOutput { .. } => "code-run-output",
+            HostEvent::CodeRunExit { .. } => "code-run-exit",
             HostEvent::QuitRequested(_) => "quit-requested",
             HostEvent::SessionChanged(_) => "session-changed",
             HostEvent::SettingsChanged(_) => "settings-changed",

@@ -117,6 +117,11 @@ export function commandBackend(transport: Transport, shell: Shell): Backend {
     onPtyExit: (cb) => transport.listen<{ id: string; code: number | null }>("pty-exit", (p) => cb(p.id, p.code)),
     onPtyRenamed: (cb) => transport.listen<{ id: string; name: string }>("pty-renamed", (p) => cb(p.id, p.name)),
 
+    codeRunStart: (o) => call("code_run_start", { id: o.id, command: o.command, cwd: o.cwd ?? null }),
+    codeRunStop: (id) => call<boolean>("code_run_stop", { id }),
+    onCodeRunOutput: (cb) => transport.listen<{ id: string; data: string }>("code-run-output", (p) => cb(p.id, p.data)),
+    onCodeRunExit: (cb) => transport.listen<{ id: string; code: number | null }>("code-run-exit", (p) => cb(p.id, p.code)),
+
     roomCreate: (id, participants, options, cwd) => call<RoomSnapshot>("room_create", { id, participants, options, cwd: cwd || null }),
     roomState: (id) => call("room_state", { id }),
     apiModels: async (baseUrl, apiKeyEnv) => apiModelList(await call<unknown>("api_models", { baseUrl, apiKeyEnv })),

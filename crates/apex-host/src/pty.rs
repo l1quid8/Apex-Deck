@@ -238,12 +238,12 @@ fn clean_name(name: &str) -> String {
 
 /// Holds back the bytes of a character that has only partly arrived.
 #[derive(Default)]
-struct Utf8Stream {
+pub(crate) struct Utf8Stream {
     pending: Vec<u8>,
 }
 
 impl Utf8Stream {
-    fn push(&mut self, bytes: &[u8]) -> String {
+    pub(crate) fn push(&mut self, bytes: &[u8]) -> String {
         self.pending.extend_from_slice(bytes);
         match std::str::from_utf8(&self.pending) {
             Ok(_) => String::from_utf8(std::mem::take(&mut self.pending)).unwrap_or_default(),

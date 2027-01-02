@@ -895,6 +895,15 @@ pub enum Command {
     PtyKill {
         id: String,
     },
+    CodeRunStart {
+        id: String,
+        command: String,
+        #[serde(default)]
+        cwd: Option<String>,
+    },
+    CodeRunStop {
+        id: String,
+    },
     RoomDiff {
         id: String,
     },
@@ -2072,7 +2081,9 @@ impl Command {
             | PtyAttach { .. }
             | PtyWrite { .. }
             | PtyResize { .. }
-            | PtyKill { .. } => Policy::OPEN,
+            | PtyKill { .. }
+            | CodeRunStart { .. }
+            | CodeRunStop { .. } => Policy::OPEN,
             // Library
             ExportThread { .. }
             | CopyAttachment { .. }
@@ -3404,6 +3415,8 @@ impl Host {
                 self.pty_kill(id);
                 reply(())
             }
+            CodeRunStart { id, command, cwd } => reply(self.code_run_start(id, command, cwd)?),
+            CodeRunStop { id } => reply(self.code_run_stop(id)),
             RoomDiff { id } => reply(self.room_diff(id).await?),
             RoomGitStatus { id } => reply(self.room_git_status(id).await?),
             RoomReplyDecision { id } => reply(self.room_reply_decision(id).await?),
@@ -4721,8 +4734,10 @@ mod tests {
     #[test]
     fn names_lists_every_command() {
         let names = names();
-        assert_eq!(names.len(), 352);
+        assert_eq!(names.len(), 354);
         for name in [
+            "code_run_start",
+            "code_run_stop",
             "personal_push_info",
             "alfred_selection",
             "deck_viewer_offer",

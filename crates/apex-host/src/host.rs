@@ -290,6 +290,7 @@ pub struct Host {
     quit: QuitGate,
     pub(crate) tool_inventory: crate::tool_inventory::ToolInventoryStore,
     ptys: PtyManager,
+    code_runs: crate::code_run::CodeRuns,
     pub(crate) rooms: Mutex<HashMap<String, RoomHandle>>,
     /// Each thread's event counter, kept in memory across a close. Opened
     /// again, it must not count from zero: a client would take its new events
@@ -654,6 +655,7 @@ impl Host {
             quit: QuitGate::default(),
             tool_inventory,
             ptys: PtyManager::default(),
+            code_runs: Default::default(),
             rooms: Mutex::default(),
             room_recovery: Mutex::default(),
             chains: AtomicUsize::new(0),
@@ -1841,6 +1843,33 @@ impl Host {
 
     pub fn pty_attach(&self, id: String) -> Result<crate::pty::PtySnapshot, String> {
         self.ptys.snapshot(&id)
+    }
+
+    // ------------------------------------------------------------ code runs
+
+    /// Run a code block from a reply, reporting under `id`.
+    pub fn code_run_start(self: &Arc<Self>, id: String, command: String, cwd: Option<String>) -> Result<(), String> {
+        let out_host = Arc::clone(self);
+        let out_id = id.clone();
+        let exit_host = Arc::clone(self);
+        let exit_id = id.clone();
+        self.code_runs.start(
+            &self.runtime,
+            &id,
+            &command,
+            cwd.as_deref(),
+            Box::new(move |data| {
+                out_host.emit(HostEvent::CodeRunOutput { id: out_id.clone(), data: data.to_string() });
+            }),
+            Box::new(move |code| {
+                exit_host.emit(HostEvent::CodeRunExit { id: exit_id, code });
+            }),
+        )
+    }
+
+    /// Stop a code run. False when it had already ended.
+    pub fn code_run_stop(&self, id: String) -> bool {
+        self.code_runs.stop(&id)
     }
 
     // ------------------------------------------------------------ group chats
@@ -9883,6 +9912,9 @@ impl Host {
         if self.ptys.list(None).iter().any(|pty| pty.state != "exited") {
             return Err("busy: a terminal is still running".into());
         }
+        if self.code_runs.running() {
+            return Err("busy: a code block is still running".into());
+        }
         Ok(())
     }
 
@@ -9897,6 +9929,7 @@ impl Host {
         }
         self.logins.cancel_all();
         self.ptys.kill_all();
+        self.code_runs.kill_all();
     }
 
     /// Shut down the shared phone's simulator if an earlier run left it on.
@@ -9927,7 +9960,7 @@ impl Host {
                 tokio::time::sleep(std::time::Duration::from_millis(20)).await;
             }
         };
-        tokio::join!(chains, self.phone.close(limit), self.logins.end_all());
+        tokio::join!(chains, self.phone.close(limit), self.logins.end_all(), self.code_runs.end_all());
         eprintln!(
             "DIAGNOSTIC winding down: closing the assistant browser chains={}",
             self.chains.load(Ordering::SeqCst)

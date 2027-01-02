@@ -129,6 +129,14 @@ test("a long run keeps the tail of its output and says it was cut", () => {
   assert.ok(runs["7:2"].out.output.endsWith("b"), "the newest output is what is left");
 });
 
+test("a run without a terminal shows its output from the first byte, with no marker to wait for", () => {
+  let runs = codeRunsReducer(NO_RUNS, { ...start(), direct: true });
+  runs = codeRunsReducer(runs, output("run:t:7:2:1", "hi\r\n"));
+  runs = codeRunsReducer(runs, exit("run:t:7:2:1", 42));
+  assert.equal(runs["7:2"].out.output, "hi\n");
+  assert.equal(runs["7:2"].code, 42);
+});
+
 // The hook itself, in a real Chromium page, against a backend that records
 // what it is asked to do. This is where the PTY ids, the one typed line and
 // the single event subscription are checked.
@@ -138,7 +146,7 @@ test("the hook spawns, streams, stops and cleans up its shells", { timeout: 2000
     import React from 'react'; import {createRoot} from 'react-dom/client';
     import {useCodeRuns} from '/src/useCodeRuns.ts';
     const h=React.createElement; const root=createRoot(document.getElementById('test-root'));
-    const made={spawns:[],writes:[],kills:[],data:[],exits:[],demo:false,failSpawn:false};
+    const made={spawns:[],writes:[],kills:[],data:[],exits:[],demo:false,failSpawn:false,runner:false,runs:[],stops:[],runData:[],runExits:[],holdStart:false,release:null,gone:false};
     const backend={
       get demo(){return made.demo;},
       onPtyData:async cb=>{made.data.push(cb);return ()=>{made.data=made.data.filter(f=>f!==cb);};},
@@ -146,6 +154,11 @@ test("the hook spawns, streams, stops and cleans up its shells", { timeout: 2000
       ptySpawn:async o=>{made.spawns.push(o);if(made.failSpawn)throw Error('no pty for you');},
       ptyWrite:async (id,text)=>{made.writes.push({id,text});},
       ptyKill:async id=>{made.kills.push(id);},
+      supports:capability=>made.runner&&capability==='code_run_v1',
+      codeRunStart:async o=>{made.runs.push(o);if(made.holdStart)await new Promise(resolve=>{made.release=resolve;});},
+      codeRunStop:async id=>{made.stops.push(id);return !made.gone;},
+      onCodeRunOutput:async cb=>{made.runData.push(cb);return ()=>{made.runData=made.runData.filter(f=>f!==cb);};},
+      onCodeRunExit:async cb=>{made.runExits.push(cb);return ()=>{made.runExits=made.runExits.filter(f=>f!==cb);};},
     };
     function Harness(){
       const [scope,setScope]=React.useState('room-a');
@@ -162,6 +175,8 @@ test("the hook spawns, streams, stops and cleans up its shells", { timeout: 2000
       data(id,chunk){made.data.forEach(fn=>fn(id,chunk,0));},
       exit(id,code){made.exits.forEach(fn=>fn(id,code));},
       thread(next){window.fixture.scope(next);},
+      runData(id,chunk){made.runData.forEach(fn=>fn(id,chunk));},
+      runExit(id,code){made.runExits.forEach(fn=>fn(id,code));},
       state(){return {spawns:made.spawns,writes:made.writes,kills:made.kills,subs:made.data.length+':'+made.exits.length};},
     };
     window.fixture.mount();
@@ -301,6 +316,67 @@ test("the hook spawns, streams, stops and cleans up its shells", { timeout: 2000
         await wait('(Object.values(JSON.parse(document.querySelector("#runs").textContent))[0]||{}).state==="error"');
         assert.match((await box()).error,/desktop app/,'the preview refuses plainly');
         assert.equal((await made()).spawns.length,spawnedBefore,'nothing was spawned in the preview');
+
+        assert.equal((await run('window.fixture.made.runs.length')),0,'a computer without the runner keeps the old method');
+
+        // A computer with the runner: no terminal at all.
+        await run('window.fixture.made.runner=true; window.fixture.mount()');
+        await wait('window.fixture.made.runData.length===1 && document.querySelector("#runs").textContent==="{}"');
+        const runner=()=>run('({runs:window.fixture.made.runs,stops:window.fixture.made.stops})');
+        const state=value=>wait('(Object.values(JSON.parse(document.querySelector("#runs").textContent))[0]||{}).state==='+JSON.stringify(value));
+        const before=await made();
+        await call('start','7:2','echo hi');
+        await wait('window.fixture.made.runs.length===1');
+        const direct=await box();
+        assert.deepEqual((await runner()).runs,[{id:direct.ptyId,command:'echo hi',cwd:'/work'}]);
+        await call('runData',direct.ptyId,'hi\\r\\n');
+        await call('runExit',direct.ptyId,42);
+        await state('exited');
+        assert.equal((await box()).out.output,'hi\\n');
+        assert.equal((await box()).code,42);
+
+        // Stop asks the runner and waits for the exit; a run already gone ends the box.
+        await call('start','7:2','sleep 5');
+        await wait('window.fixture.made.runs.length===2');
+        const stopped=await box();
+        await call('stop');
+        await wait('window.fixture.made.stops.length===1');
+        assert.deepEqual((await runner()).stops,[stopped.ptyId]);
+        assert.equal((await box()).state,'running');
+        await run('window.fixture.made.gone=true');
+        await call('stop');
+        await state('exited');
+        await run('window.fixture.made.gone=false');
+
+        // Stop before the start is answered is sent once it is.
+        await run('window.fixture.made.holdStart=true; window.fixture.made.stops.length=0');
+        await call('start','7:2','sleep 6');
+        await wait('window.fixture.made.runs.length===3');
+        const early=await box();
+        await call('stop');
+        assert.deepEqual((await runner()).stops,[]);
+        await run('window.fixture.made.release()');
+        await wait('window.fixture.made.stops.length===1');
+        assert.deepEqual((await runner()).stops,[early.ptyId]);
+
+        // Closing the chat ends it too, and again after a late start.
+        await run('window.fixture.made.stops.length=0');
+        await call('start','7:3','sleep 7');
+        await wait('window.fixture.made.runs.length===4');
+        const late=(await runner()).runs[3].id;
+        await call('dismiss','7:2');
+        await run('window.fixture.made.stops.length=0');
+        await call('thread','room-c');
+        await wait('document.querySelector("#runs").textContent==="{}"');
+        assert.deepEqual((await runner()).stops,[late]);
+        await run('window.fixture.made.release()');
+        await wait('window.fixture.made.stops.length===2');
+        assert.deepEqual((await runner()).stops,[late,late]);
+
+        const after=await made();
+        assert.equal(after.spawns.length,before.spawns.length,'no terminal was opened');
+        assert.equal(after.writes.length,before.writes.length);
+        assert.equal(after.kills.length,before.kills.length);
 
         console.log('Code run hook checks passed'); app.exit(0);
       }catch(error){console.error(error.stack);app.exit(1);}

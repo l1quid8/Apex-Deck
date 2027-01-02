@@ -21,7 +21,7 @@ const writes = new Set([
   "roomHoldPause", "roomHoldPost", "roomHoldResume", "roomHoldEdit", "roomHoldRemove",
   "refreshToolServers", "roomPost", "roomPostTo", "roomTurn", "roomDecide", "roomAnswer", "roomSetPlan", "roomSetOptions", "roomForgetAllowed", "roomAddParticipant",
   "roomUpdateParticipant", "roomRemoveParticipant", "roomClear", "roomRewind", "roomRevert", "roomPin", "roomUnpin",
-  "roomFork", "roomImport", "roomCompact", "roomCurate", "roomCurateUndo", "roomDelete", "ptySpawn", "ptyWrite", "ptyResize", "saveAttachment", "copyAttachment",
+  "roomFork", "roomImport", "roomCompact", "roomCurate", "roomCurateUndo", "roomDelete", "ptySpawn", "codeRunStart", "ptyWrite", "ptyResize", "saveAttachment", "copyAttachment",
   "generateImage", "importReplyImage", "libraryRemove", "libraryRename", "artifactsSave", "artifactsSaveVersioned", "answerSave",
   "monitorAssign", "monitorMessage", "monitorPause", "monitorCheckNow", "monitorResolve", "monitorSourcesUpdate",
   "botCopiesSetCheck", "worktreeAdd", "worktreeRemove", "worktreeForget", "worktreePrune",
