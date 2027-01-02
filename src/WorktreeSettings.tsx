@@ -4,6 +4,7 @@ import type { AppSettings } from "./settings";
 import { DEFAULT_WORKTREE_ROOT, readWorktrees, type WorktreePreferences } from "./worktreePreferences";
 import { SettingsSwitch } from "./SettingsSwitch";
 import { copyText } from "./copyText";
+import { knownWorktreeError } from "./RightWorktrees";
 
 function Row({ label, children }: { label: string; children: ReactNode }) {
   return <label className="settings-row"><span className="settings-label"><strong>{label}</strong></span>{children}</label>;
@@ -74,7 +75,7 @@ export function WorktreeSettings({ backend, settings, onChange }: {
             if (prefs.ask && !window.confirm("Delete this worktree?\n" + row.path)) return;
             setBusy(true);
             try { await backend.worktreeRemove(row.project, row.path, false); await refresh(); }
-            catch { setMessage("Couldn’t delete this worktree. Check for changes, locks or active chats in the Worktrees panel."); setBusy(false); }
+            catch (reason) { setMessage(knownWorktreeError(reason) ?? "Couldn’t delete this worktree. Check for changes, locks or active chats in the Worktrees panel."); setBusy(false); }
           }}>Delete</button>}
         </div>)}
       </div>

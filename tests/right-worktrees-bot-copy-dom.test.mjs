@@ -7,6 +7,51 @@ import electron from 'electron';
 import { createServer } from 'vite';
 import { runElectronScenario } from './helpers/electron-test.mjs';
 
+test('add and remove errors survive the ten-second reread', {timeout:120000}, async () => {
+  const temp=fs.mkdtempSync(path.join(os.tmpdir(),'apex-worktree-errors-dom-'));
+  const html=`<html><body><div id="root"></div><script type="module">
+    import React from'react';import{createRoot}from'react-dom/client';import{RightWorktreesTab}from'/src/RightWorktrees.tsx';
+    const row=(path,more)=>({path,head:'abcd1234',branch:'main',main:false,locked:false,prunable:false,changes:0,task:false,...more});
+    // A working copy keeps the reread running. Its timer only fires when the test says so.
+    const items=[row('/repo',{main:true}),row('/trees/feature',{branch:'feature'}),row('/copies/work',{copy:{bot:'Forge',thread:'t',threadTitle:'Fix',state:'working',reason:null}})];
+    window.reads=0;
+    const backend={worktreeList:async()=>{window.reads++;return{root:'/repo',items:[...items]}},
+      worktreeAdd:async()=>{throw Error('That folder already exists.')},
+      worktreeRemove:async()=>{throw Error("fatal: cannot remove a locked working tree;\\nuse 'remove -f -f' to override or unlock first")}};
+    const interval=window.setInterval;window.setInterval=(cb,ms,...args)=>{if(ms===10000){window.tick=cb;return 0}return interval(cb,ms,...args)};
+    window.confirm=()=>true;
+    createRoot(document.getElementById('root')).render(React.createElement(RightWorktreesTab,{root:'/repo',backend,visible:true,onOpen(){}}));
+  </script></body></html>`;
+  const server=await createServer({cacheDir:path.join(temp,'cache'),server:{port:0},logLevel:'error',plugins:[{name:'worktree-errors-fixture',configureServer(s){s.middlewares.use('/__worktree_errors',async(_req,res)=>{res.setHeader('Content-Type','text/html');res.end(await s.transformIndexHtml('/__worktree_errors',html));});}}]});
+  try {
+    await server.listen();
+    const url=`http://localhost:${server.httpServer.address().port}/__worktree_errors`;
+    const main=path.join(temp,'main.cjs');
+    fs.writeFileSync(main,`
+      const{app,BrowserWindow}=require('electron');const assert=require('node:assert/strict');
+      app.whenReady().then(async()=>{const win=new BrowserWindow({show:false,webPreferences:{backgroundThrottling:false}});const run=code=>win.webContents.executeJavaScript(code);const wait=async code=>{for(let i=0;i<400;i++){if(await run(code))return;await new Promise(r=>setTimeout(r,25));}throw Error('Timed out '+code);};try{
+        await win.loadURL(${JSON.stringify(url)});await wait('!!window.tick&&document.querySelectorAll(".right-worktrees-row").length===3');
+        const alerts=()=>run('[...document.querySelectorAll("[role=alert]")].map(el=>el.textContent)');
+        const reread=async()=>{const before=await run('window.reads');await run('window.tick()');await wait('window.reads>'+before);await new Promise(r=>setTimeout(r,60));};
+        const click=text=>run('[...document.querySelectorAll("button")].find(b=>b.textContent==='+JSON.stringify(text)+').click()');
+        await click('Remove');await wait('!!document.querySelector("[role=alert]")');
+        await reread();
+        assert.deepEqual(await alerts(),['This worktree is locked. Unlock it before removing it.']);
+        await click('New worktree');await wait('!!document.querySelector("form")');
+        assert.deepEqual(await alerts(),[]);
+        await run('const input=document.querySelector("form input");Object.getOwnPropertyDescriptor(HTMLInputElement.prototype,"value").set.call(input,"feat/kept");input.dispatchEvent(new Event("input",{bubbles:true}))');
+        await wait('!document.querySelector("form button[type=submit]").disabled');
+        await click('Add worktree');await wait('!!document.querySelector("[role=alert]")');
+        await reread();
+        assert.deepEqual(await alerts(),['That folder already exists.']);
+        assert.equal(await run('document.querySelector("form input").value'),'feat/kept');
+        app.exit(0);
+      }catch(e){console.error(e);app.exit(1);}});`);
+    const result=await runElectronScenario(electron,main,temp);
+    assert.equal(result.code,0,result.output);
+  } finally { await server.close();fs.rmSync(temp,{recursive:true,force:true}); }
+});
+
 test('copy tab has no check setup, confirms discard and renders stalled and active rows', {timeout:120000}, async () => {
   const temp=fs.mkdtempSync(path.join(os.tmpdir(),'apex-copy-tab-dom-'));
   const screenshot=process.env.APEX_COPY_TAB_SCREENSHOT;

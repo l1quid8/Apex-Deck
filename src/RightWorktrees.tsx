@@ -9,13 +9,54 @@ const initialRequest = (branch = ""): WorktreeAdd => ({ branch, newBranch: true,
 const OLD_SERVICE = "This machine's Deck service is out of date. Update Deck to manage worktrees.";
 const GENERIC_ERROR = "Couldn't manage worktrees. Check the service and try again.";
 
-export function worktreeErrorMessage(reason: unknown): string {
+// The service's own refusals that name no path or other private detail. Matched whole.
+const SAFE_ERRORS = [
+  "Enter a valid branch name.",
+  "That folder already exists.",
+  "Worktree folder must be an absolute path or start with ~/.",
+  "Worktree root must be an absolute path or start with ~/.",
+  "Cannot locate the project host's home folder.",
+  "This folder isn't a Git repository.",
+  "Git did not report a main worktree.",
+  "Git added the worktree but did not report it.",
+  "That folder is not a worktree for this project.",
+  "The main checkout can't be removed here.",
+  "ApexAgent manages this worktree.",
+  "Unlock this worktree before pruning it.",
+  "The worktree folder was replaced.",
+  "The worktree Git pointer was replaced.",
+  "Could not find the selected worktree registration.",
+  "Deck manages this agent copy. Use Discard copy when it needs you.",
+  "Deck manages this active agent copy. Wait until it needs you.",
+  "Copy metadata is missing; the folder has been kept.",
+  "The copy folder was replaced.",
+];
+
+/** Plain wording for a failure we recognise, or null. `request` is what the New worktree form sent. */
+export function knownWorktreeError(reason: unknown, request?: WorktreeAdd): string | null {
   const message = String((reason as Error)?.message ?? reason);
   if (message.includes("Could not fetch before creating")) return "Couldn’t fetch from the remote. Check the connection and try again.";
   if (message.includes("worktree is mounted")) return "This worktree is mounted in a chat. Mount another worktree before removing it.";
-  return /unknown variant [`'\"]?worktree_(?:list|add|remove|forget|prune)|unknown command.*worktree_(?:list|add|remove|forget|prune)|unsupported.*worktree_(?:list|add|remove|forget|prune)/i.test(message)
-    ? OLD_SERVICE
-    : GENERIC_ERROR;
+  if (/unknown variant [`'\"]?worktree_(?:list|add|remove|forget|prune)|unknown command.*worktree_(?:list|add|remove|forget|prune)|unsupported.*worktree_(?:list|add|remove|forget|prune)/i.test(message)) return OLD_SERVICE;
+  if (SAFE_ERRORS.includes(message)) return message;
+  // Deck's own error for a folder it can't make; it goes on to name the path.
+  if (message.startsWith("Cannot create ")) return "Deck couldn’t create that folder. Choose another folder, or check its permissions.";
+  // Git's failures, matched on its "fatal:" line only.
+  if (/^fatal: a branch named '.+' already exists\.?$/im.test(message)) return "That branch already exists. Choose another name, or switch to Existing branch.";
+  if (/^fatal: cannot lock ref 'refs\/heads\/.+': 'refs\/heads\/.+' exists; cannot create /m.test(message)) return "That branch name clashes with an existing branch. Choose another name.";
+  if (/^fatal: '.+' is already (?:checked out|used by worktree) at /m.test(message)) return "That branch is open in another worktree. Choose another branch.";
+  if (/^fatal: cannot remove a locked working tree\b/m.test(message)) return "This worktree is locked. Unlock it before removing it.";
+  // Git words a missing branch and a missing starting point alike, so the form says which it sent.
+  if (request && /^fatal: Needed a single revision$/m.test(message)) {
+    return request.newBranch
+      ? "That starting point wasn’t found. Enter an existing branch, tag or commit."
+      : "That branch wasn’t found. Check the name, or switch to New branch.";
+  }
+  return null;
+}
+
+export function worktreeErrorMessage(reason: unknown, request?: WorktreeAdd): string {
+  return knownWorktreeError(reason, request) ?? GENERIC_ERROR;
 }
 
 interface MountProps {
@@ -25,7 +66,9 @@ interface MountProps {
 export function RightWorktreesTab({ root, backend, visible, onOpen, mounted, pendingMount, busyTurn, onMount, onCancelMount }: { root: string | null; backend: Backend | null; visible: boolean; onOpen: (path: string) => void } & MountProps) {
   const prefs = useWorktreePreferences(backend, visible);
   const [listing, setListing] = useState<WorktreeList | null>(null);
+  // The list's error and an action's are kept apart, so a background reread can't erase the latter.
   const [error, setError] = useState("");
+  const [actionError, setActionError] = useState("");
   const [copyStatus, setCopyStatus] = useState("");
   const [busy, setBusy] = useState("");
   const [adding, setAdding] = useState(false);
@@ -43,7 +86,7 @@ export function RightWorktreesTab({ root, backend, visible, onOpen, mounted, pen
   };
   useEffect(() => { if (visible) void load(); return () => { loadId.current++; }; }, [visible, root, backend]);
   useEffect(() => {
-    setListing(null); setRequest(initialRequest()); setAdding(false); setConfirm(null); setError(""); setCopyStatus("");
+    setListing(null); setRequest(initialRequest()); setAdding(false); setConfirm(null); setError(""); setActionError(""); setCopyStatus("");
     return () => window.clearTimeout(copyTimer.current);
   }, [root, backend]);
   useEffect(() => {
@@ -60,31 +103,31 @@ export function RightWorktreesTab({ root, backend, visible, onOpen, mounted, pen
   };
   const doAdd = async () => {
     if (!root || !backend) return;
-    setBusy("add"); setError("");
+    setBusy("add"); setActionError("");
     try { await backend.worktreeAdd(root, { ...request, folder: folderOverride(prefs, rootPath, request.branch, request.folder) }); setAdding(false); setRequest(initialRequest()); await load(); }
-    catch (reason) { const message = worktreeErrorMessage(reason); setError(message); if (message === OLD_SERVICE) setAdding(false); }
+    catch (reason) { const message = worktreeErrorMessage(reason, request); setActionError(message); if (message === OLD_SERVICE) setAdding(false); }
     finally { setBusy(""); }
   };
   const doPruneOne = async (path: string, force = false) => {
     if (!root || !backend) return;
-    setBusy(path); setError(""); setConfirm(null);
+    setBusy(path); setActionError(""); setConfirm(null);
     try { await backend.worktreeForget(root, path, force); await load(); }
-    catch (reason) { const message = String((reason as Error)?.message ?? reason); if (message.startsWith("has-changes:")) setConfirm({ path, action: "prune" }); else { const safe = worktreeErrorMessage(reason); setError(safe); if (safe === OLD_SERVICE) setAdding(false); } }
+    catch (reason) { const message = String((reason as Error)?.message ?? reason); if (message.startsWith("has-changes:")) setConfirm({ path, action: "prune" }); else { const safe = worktreeErrorMessage(reason); setActionError(safe); if (safe === OLD_SERVICE) setAdding(false); } }
     finally { setBusy(""); }
   };
   const doRemove = async (path: string, force = false) => {
     if (!root || !backend) return;
     if (!force && prefs.ask && !listing?.items.find(item => item.path === path)?.copy && !window.confirm("Delete this worktree?\n" + path)) return;
-    setBusy(path); setError(""); setConfirm(null);
+    setBusy(path); setActionError(""); setConfirm(null);
     try { await backend.worktreeRemove(root, path, force); await load(); }
-    catch (reason) { const message = String((reason as Error)?.message ?? reason); if (message.startsWith("has-changes:")) setConfirm({ path, action: "remove" }); else { const safe = worktreeErrorMessage(reason); setError(safe); if (safe === OLD_SERVICE) setAdding(false); } }
+    catch (reason) { const message = String((reason as Error)?.message ?? reason); if (message.startsWith("has-changes:")) setConfirm({ path, action: "remove" }); else { const safe = worktreeErrorMessage(reason); setActionError(safe); if (safe === OLD_SERVICE) setAdding(false); } }
     finally { setBusy(""); }
   };
   const doPrune = async () => {
     if (!root || !backend) return;
-    setBusy("prune"); setError("");
+    setBusy("prune"); setActionError("");
     try { await backend.worktreePrune(root); await load(); }
-    catch (reason) { const message = worktreeErrorMessage(reason); setError(message); if (message === OLD_SERVICE) setAdding(false); }
+    catch (reason) { const message = worktreeErrorMessage(reason); setActionError(message); if (message === OLD_SERVICE) setAdding(false); }
     finally { setBusy(""); }
   };
   if (!root) return <p className="muted right-panel-empty">This project has no folder.</p>;
@@ -93,13 +136,14 @@ export function RightWorktreesTab({ root, backend, visible, onOpen, mounted, pen
   const folder = request.folder ?? (request.branch
     ? preferredFolder(prefs, rootPath, request.branch)
     : "");
+  const outdated = error === OLD_SERVICE || actionError === OLD_SERVICE;
   return <section className="right-worktrees" aria-label="Git worktrees">
     <header className="right-worktrees-toolbar">
-      {error !== OLD_SERVICE && <button type="button" onClick={() => { setAdding((value) => !value); setError(""); }} disabled={!!busy}>{adding ? "Cancel" : "New worktree"}</button>}
+      {!outdated && <button type="button" onClick={() => { setAdding((value) => !value); setActionError(""); }} disabled={!!busy}>{adding ? "Cancel" : "New worktree"}</button>}
       <span className="muted right-worktrees-copy-status" role="status">{copyStatus}</span>
-      <button type="button" aria-label="Refresh worktrees" title="Refresh" onClick={() => void load()} disabled={!!busy}>↻</button>
+      <button type="button" aria-label="Refresh worktrees" title="Refresh" onClick={() => { setActionError(""); void load(); }} disabled={!!busy}>↻</button>
     </header>
-    {adding && error !== OLD_SERVICE && <form className="right-worktrees-form" onSubmit={(event) => { event.preventDefault(); void doAdd(); }}>
+    {adding && !outdated && <form className="right-worktrees-form" onSubmit={(event) => { event.preventDefault(); void doAdd(); }}>
       <label>Branch<input autoFocus value={request.branch} onChange={(event) => setRequest({ ...request, branch: event.target.value })} required /></label>
       <div className="right-worktrees-switch" role="group" aria-label="Branch source">
         <button type="button" aria-pressed={request.newBranch} onClick={() => setRequest((value) => ({ ...value, newBranch: true }))}>New branch</button>
@@ -111,15 +155,16 @@ export function RightWorktreesTab({ root, backend, visible, onOpen, mounted, pen
         <div className="right-worktrees-folder-row">
           <input id="right-worktrees-folder" value={folder} onChange={(event) => setRequest((value) => ({ ...value, folder: event.target.value }))} required />
           {typeof backend.pickPath === "function" && (
-            <button type="button" disabled={!!busy} onClick={() => void backend.pickPath("directory", "Choose a worktree folder").then((picked) => { if (picked) setRequest((value) => ({ ...value, folder: picked })); }).catch((cause) => setError(worktreeErrorMessage(cause)))}>Browse…</button>
+            <button type="button" disabled={!!busy} onClick={() => void backend.pickPath("directory", "Choose a worktree folder").then((picked) => { if (picked) setRequest((value) => ({ ...value, folder: picked })); }).catch((cause) => setActionError(worktreeErrorMessage(cause)))}>Browse…</button>
           )}
         </div>
       </div>
       <button type="submit" disabled={!!busy || !request.branch.trim()}>{busy === "add" ? "Adding…" : "Add worktree"}</button>
-      {error && <p className="right-worktrees-error" role="alert">{error}</p>}
+      {(actionError || error) && <p className="right-worktrees-error" role="alert">{actionError || error}</p>}
     </form>}
     {!listing && !error && <p className="muted right-worktrees-empty">Loading worktrees…</p>}
     {error && !adding && <p className="right-worktrees-error" role="alert">{error}</p>}
+    {actionError && actionError !== error && !adding && <p className="right-worktrees-error" role="alert">{actionError}</p>}
     {listing && listing.items.length === 0 && <p className="muted right-worktrees-empty">No worktrees found.</p>}
     {listing && <ul className="right-worktrees-list">{listing.items.map((item) => <WorktreeRow key={item.path} item={item} mounted={item.path === mounted} pending={item.path === pendingMount} busyTurn={busyTurn} onMount={onMount} onCancelMount={onCancelMount} busy={busy === item.path} confirm={confirm?.path === item.path && confirm.action === "remove"} pruneConfirm={confirm?.path === item.path && confirm.action === "prune"} onOpen={onOpen} onCopy={(path) => void copyPathname(path)} onRemove={(force) => void doRemove(item.path, force)} onPrune={(force) => { void doPruneOne(item.path, force); }} onCancel={() => setConfirm(null)} />)}</ul>}
     {listing?.items.some((item) => item.prunable) && <button type="button" className="right-worktrees-prune" onClick={() => void doPrune()} disabled={!!busy}>{busy === "prune" ? "Cleaning…" : "Clean up missing"}</button>}
