@@ -309,7 +309,7 @@ pub(super) fn scan(host: &Host, query: &Query, request: &SearchRequest, cancel: 
 
     // The Library belongs to the machine, not to a project.
     if scope.is_none() && wants(SearchKind::Library) {
-        let found = crate::reply_images::list(&host.data_dir().join("library")).iter()
+        let found = crate::reply_images::list(&host.data_dir().join("library")).unwrap_or_default().iter()
             .filter_map(|item| {
                 let name = item.name.as_deref().filter(|name| !name.trim().is_empty()).unwrap_or(&item.file);
                 let mut found = named(SearchKind::Library, name, &item.file, Some(item.created), None, SearchTarget::Library { file: item.file.clone() })?;

@@ -3504,7 +3504,7 @@ impl Host {
                 }
             }
             ImportReplyImage { room, path, by } => reply(self.import_reply_image(room, path, by)?),
-            LibraryList {} => reply(self.library_list()),
+            LibraryList {} => reply(self.library_list()?),
             LibraryRemove { file } => reply(self.library_remove(file)?),
             LibraryRename { file, name } => reply(self.library_rename(file, name)?),
             RoomMount { id, cwd } => reply(self.room_mount(id, cwd)?),
