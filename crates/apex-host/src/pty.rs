@@ -2,7 +2,7 @@
 
 use std::collections::{HashMap, VecDeque};
 use std::io::{Read, Write};
-use std::sync::{Arc, Mutex, atomic::{AtomicU64, Ordering}};
+use std::sync::{Arc, Condvar, Mutex, atomic::{AtomicU64, Ordering}};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use portable_pty::{native_pty_system, ChildKiller, CommandBuilder, MasterPty, PtySize};
@@ -15,9 +15,149 @@ pub type ExitSink = Box<dyn FnOnce(Option<u32>) + Send>;
 
 struct Session {
     generation: u64,
-    writer: Box<dyn Write + Send>,
-    master: Box<dyn MasterPty + Send>,
+    lane: Arc<Lane>,
     killer: Box<dyn ChildKiller + Send + Sync>,
+}
+
+impl Session {
+    /// Give a terminal its helpers: one sends typing, one resizes. Each owns
+    /// its side of the terminal and drops it when the session is gone, so a
+    /// terminal that blocks holds up nothing but its own helpers.
+    fn open(
+        generation: u64,
+        writer: Box<dyn Write + Send>,
+        resize: impl FnMut(PtySize) + Send + 'static,
+        killer: Box<dyn ChildKiller + Send + Sync>,
+    ) -> Self {
+        let lane = Arc::new(Lane::default());
+        let typing = Arc::clone(&lane);
+        std::thread::spawn(move || typing.send_input(writer));
+        let sizing = Arc::clone(&lane);
+        std::thread::spawn(move || sizing.send_sizes(resize));
+        Session { generation, lane, killer }
+    }
+}
+
+impl Drop for Session {
+    /// Only tells the helpers to finish; never waits for them.
+    fn drop(&mut self) {
+        self.lane.close();
+    }
+}
+
+/// Most bytes of typing one terminal holds, counting what is being sent. The
+/// same as the daemon's largest message, so any paste that arrives fits.
+const INPUT_LIMIT: usize = 32 * 1024 * 1024;
+
+/// What is waiting to reach one terminal.
+#[derive(Default)]
+struct Lane {
+    state: Mutex<LaneState>,
+    changed: Condvar,
+}
+
+#[derive(Default)]
+struct LaneState {
+    /// Typing in order, each with the resize request it has to follow.
+    input: VecDeque<(u64, Vec<u8>)>,
+    /// Bytes waiting or being sent.
+    pending: usize,
+    /// The newest size not yet applied.
+    size: Option<PtySize>,
+    resize_requested: u64,
+    resize_done: u64,
+    /// Why sending failed. Nothing more is accepted afterwards.
+    failed: Option<String>,
+    closed: bool,
+}
+
+impl Lane {
+    /// Queue typing. `false` if the terminal was closed.
+    fn type_in(&self, data: &str) -> Result<bool, String> {
+        let mut state = self.state.lock().unwrap();
+        if state.closed {
+            return Ok(false);
+        }
+        if let Some(why) = &state.failed {
+            return Err(why.clone());
+        }
+        if data.len() > INPUT_LIMIT - state.pending {
+            return Err("the terminal is not accepting input, so this text was not sent".into());
+        }
+        if !data.is_empty() {
+            state.pending += data.len();
+            let after = state.resize_requested;
+            state.input.push_back((after, data.as_bytes().to_vec()));
+            self.changed.notify_all();
+        }
+        Ok(true)
+    }
+
+    /// Ask for a new size. `false` if the terminal was closed.
+    fn resize_to(&self, size: PtySize) -> bool {
+        let mut state = self.state.lock().unwrap();
+        if state.closed {
+            return false;
+        }
+        state.size = Some(size);
+        state.resize_requested += 1;
+        self.changed.notify_all();
+        true
+    }
+
+    /// Discard what is waiting and let the helpers finish.
+    fn close(&self) {
+        let mut state = self.state.lock().unwrap();
+        state.closed = true;
+        state.size = None;
+        state.input.clear();
+        self.changed.notify_all();
+    }
+
+    fn send_input(&self, mut writer: Box<dyn Write + Send>) {
+        let mut state = self.state.lock().unwrap();
+        loop {
+            state = self
+                .changed
+                .wait_while(state, |s| !s.closed && s.input.front().is_none_or(|(after, _)| *after > s.resize_done))
+                .unwrap();
+            if state.closed {
+                break;
+            }
+            let Some((_, data)) = state.input.pop_front() else { continue };
+            drop(state);
+            let sent = writer.write_all(&data).and_then(|()| writer.flush());
+            state = self.state.lock().unwrap();
+            state.pending -= data.len();
+            if let Err(why) = sent {
+                state.failed = Some(format!("the terminal stopped accepting input: {why}"));
+                state.input.clear();
+            }
+        }
+        // Dropping the writer can block, so do it without the lock.
+        drop(state);
+        drop(writer);
+    }
+
+    fn send_sizes(&self, mut resize: impl FnMut(PtySize)) {
+        let mut state = self.state.lock().unwrap();
+        loop {
+            state = self.changed.wait_while(state, |s| !s.closed && s.size.is_none()).unwrap();
+            if state.closed {
+                break;
+            }
+            let Some(size) = state.size.take() else { continue };
+            let request = state.resize_requested;
+            drop(state);
+            resize(size);
+            state = self.state.lock().unwrap();
+            state.resize_done = request;
+            self.changed.notify_all();
+        }
+        // The same for the side of the terminal that `resize` owns.
+        drop(state);
+        drop(resize);
+    }
 }
 
 /// All open terminal sessions, keyed by pane id.
@@ -156,10 +296,12 @@ impl PtyManager {
         let project = options.cwd.as_deref().filter(|c| !c.is_empty()).and_then(|c| {
             std::path::Path::new(c).file_name().map(|name| name.to_string_lossy().into_owned())
         });
-        self.sessions
-            .lock()
-            .unwrap()
-            .insert(id.to_string(), Session { generation, writer, master, killer });
+        let resize = move |size| {
+            let _ = master.resize(size);
+        };
+        let session = Session::open(generation, writer, resize, killer);
+        let previous = self.sessions.lock().unwrap().insert(id.to_string(), session);
+        drop(previous);
 
         {
             let now = now_ms();
@@ -218,10 +360,13 @@ impl PtyManager {
             // background job can keep the terminal open, so don't wait long.
             let _ = drained_rx.recv_timeout(DRAIN_TIMEOUT);
             let mut sessions = sessions.lock().unwrap();
-            if sessions.get(&id).is_some_and(|session| session.generation == exit_generation) {
-                sessions.remove(&id);
-            }
+            let ended = if sessions.get(&id).is_some_and(|session| session.generation == exit_generation) {
+                sessions.remove(&id)
+            } else {
+                None
+            };
             drop(sessions);
+            drop(ended);
             let mut records = records.lock().unwrap();
             if records.get(&id).is_some_and(|record| record.generation != exit_generation) { return; }
             if let Some(record) = records.get_mut(&id) {
@@ -269,31 +414,42 @@ impl PtyManager {
         Ok((pair.master, child, reader, writer))
     }
 
-    /// Send keystrokes to a terminal.
+    /// Queue keystrokes for a terminal. Returns once they are accepted, not
+    /// sent: a failure to send shows on the next call.
     pub fn write(&self, id: &str, data: &str) -> Result<(), String> {
-        let mut sessions = self.sessions.lock().unwrap();
-        let session = sessions.get_mut(id).ok_or_else(|| format!("no terminal with id {id}"))?;
-        session.writer.write_all(data.as_bytes()).map_err(|e| e.to_string())?;
-        session.writer.flush().map_err(|e| e.to_string())
+        match self.lane(id) {
+            Some(lane) if lane.type_in(data)? => Ok(()),
+            _ => Err(format!("no terminal with id {id}")),
+        }
     }
 
+    /// Queue a new size for a terminal. Typing queued after it waits for it.
     pub fn resize(&self, id: &str, cols: u16, rows: u16) -> Result<(), String> {
-        let sessions = self.sessions.lock().unwrap();
-        let session = sessions.get(id).ok_or_else(|| format!("no terminal with id {id}"))?;
-        session.master.resize(size(cols, rows)).map_err(|e| e.to_string())
+        match self.lane(id) {
+            Some(lane) if lane.resize_to(size(cols, rows)) => Ok(()),
+            _ => Err(format!("no terminal with id {id}")),
+        }
+    }
+
+    /// One terminal's queue, without keeping the shared list locked.
+    fn lane(&self, id: &str) -> Option<Arc<Lane>> {
+        self.sessions.lock().unwrap().get(id).map(|session| Arc::clone(&session.lane))
     }
 
     /// Stop the program in a terminal. Does nothing if it already ended.
     pub fn kill(&self, id: &str) {
-        if let Some(mut session) = self.sessions.lock().unwrap().remove(id) {
+        let removed = self.sessions.lock().unwrap().remove(id);
+        if let Some(mut session) = removed {
+            // Stop the program first; dropping the session then discards its typing.
             let _ = session.killer.kill();
         }
     }
 
     pub fn kill_all(&self) {
-        let ids: Vec<String> = self.sessions.lock().unwrap().keys().cloned().collect();
-        for id in ids {
-            self.kill(&id);
+        let mut all: Vec<Session> = self.sessions.lock().unwrap().drain().map(|(_, session)| session).collect();
+        // Signal every program before any cleanup starts.
+        for session in &mut all {
+            let _ = session.killer.kill();
         }
     }
 
@@ -567,6 +723,28 @@ mod tests {
     }
 
     #[test]
+    fn a_program_that_never_reads_does_not_hold_up_other_terminals() {
+        let manager = PtyManager::default();
+        let (stuck_out, stuck_exit) = spawn_sh(&manager, "stuck", "stty raw -echo; echo ready; exec sleep 60");
+        assert!(read_until(&stuck_out, "ready").contains("ready"));
+        let (done_tx, done) = mpsc::channel();
+        let other = manager.clone();
+        std::thread::spawn(move || {
+            // Far more than the kernel holds for a terminal.
+            other.write("stuck", &"x".repeat(4 * 1024 * 1024)).unwrap();
+            let (out, exit) = spawn_sh(&other, "free", "read line; echo \"got:$line\"");
+            other.resize("free", 100, 30).unwrap();
+            other.write("free", "ping\n").unwrap();
+            assert!(read_until(&out, "got:ping").contains("got:ping"));
+            exit.recv_timeout(Duration::from_secs(5)).unwrap();
+            other.kill("stuck");
+            done_tx.send(()).unwrap();
+        });
+        done.recv_timeout(Duration::from_secs(20)).expect("the stuck terminal held up the others");
+        stuck_exit.recv_timeout(Duration::from_secs(5)).expect("the stuck terminal closes");
+    }
+
+    #[test]
     fn the_program_sees_the_size_and_a_resize() {
         let manager = PtyManager::default();
         let (out, _exit) = spawn_sh(&manager, "c", "stty size; read go; stty size; read done");
@@ -609,5 +787,356 @@ mod tests {
             )
             .unwrap();
         assert!(read_until(&out_rx, "/tmp").contains("/tmp"));
+    }
+}
+
+/// Fake terminals that block, so these also run on Windows.
+#[cfg(test)]
+mod stuck_tests {
+    use super::*;
+    use std::sync::atomic::AtomicBool;
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    const WAIT: Duration = Duration::from_secs(5);
+
+    /// Blocks whoever waits on it until opened.
+    #[derive(Clone, Default)]
+    struct Gate(Arc<(Mutex<bool>, Condvar)>);
+
+    impl Gate {
+        fn open(&self) {
+            *self.0 .0.lock().unwrap() = true;
+            self.0 .1.notify_all();
+        }
+
+        fn wait(&self) {
+            let open = self.0 .0.lock().unwrap();
+            // Gives up eventually, so a failing test doesn't leave threads for good.
+            drop(self.0 .1.wait_timeout_while(open, Duration::from_secs(30), |open| !*open).unwrap());
+        }
+    }
+
+    #[derive(Debug, PartialEq)]
+    enum Event {
+        Writing(usize),
+        Wrote(Vec<u8>),
+        Resizing(u16),
+        Resized(u16),
+        Killed,
+        WriterDropped,
+        MasterDropped,
+    }
+
+    #[derive(Clone)]
+    struct Fake {
+        events: mpsc::Sender<Event>,
+        write: Gate,
+        resize: Gate,
+        cleanup: Gate,
+        fail: Arc<AtomicBool>,
+    }
+
+    impl Fake {
+        fn tell(&self, event: Event) {
+            let _ = self.events.send(event);
+        }
+    }
+
+    struct Writer(Fake);
+
+    impl Write for Writer {
+        fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+            self.0.tell(Event::Writing(data.len()));
+            self.0.write.wait();
+            if self.0.fail.load(Ordering::SeqCst) {
+                return Err(std::io::Error::other("broken"));
+            }
+            self.0.tell(Event::Wrote(data.to_vec()));
+            Ok(data.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl Drop for Writer {
+        fn drop(&mut self) {
+            self.0.cleanup.wait();
+            self.0.tell(Event::WriterDropped);
+        }
+    }
+
+    struct Master(Fake);
+
+    impl Master {
+        fn resize(&self, cols: u16) {
+            self.0.tell(Event::Resizing(cols));
+            self.0.resize.wait();
+            self.0.tell(Event::Resized(cols));
+        }
+    }
+
+    impl Drop for Master {
+        fn drop(&mut self) {
+            self.0.cleanup.wait();
+            self.0.tell(Event::MasterDropped);
+        }
+    }
+
+    #[derive(Debug)]
+    struct Killer(mpsc::Sender<Event>);
+
+    impl ChildKiller for Killer {
+        fn kill(&mut self) -> std::io::Result<()> {
+            let _ = self.0.send(Event::Killed);
+            Ok(())
+        }
+
+        fn clone_killer(&self) -> Box<dyn ChildKiller + Send + Sync> {
+            Box::new(Killer(self.0.clone()))
+        }
+    }
+
+    /// A terminal whose typing, resizing and cleanup all block until opened.
+    fn stuck(manager: &PtyManager, id: &str) -> (Fake, mpsc::Receiver<Event>) {
+        let (events, seen) = mpsc::channel();
+        let fake = Fake {
+            events: events.clone(),
+            write: Gate::default(),
+            resize: Gate::default(),
+            cleanup: Gate::default(),
+            fail: Arc::default(),
+        };
+        let master = Master(fake.clone());
+        let session = Session::open(
+            1,
+            Box::new(Writer(fake.clone())),
+            move |size: PtySize| master.resize(size.cols),
+            Box::new(Killer(events)),
+        );
+        let previous = manager.sessions.lock().unwrap().insert(id.into(), session);
+        drop(previous);
+        (fake, seen)
+    }
+
+    /// A terminal that blocks nothing.
+    fn free(manager: &PtyManager, id: &str) -> (Fake, mpsc::Receiver<Event>) {
+        let (fake, seen) = stuck(manager, id);
+        fake.write.open();
+        fake.resize.open();
+        fake.cleanup.open();
+        (fake, seen)
+    }
+
+    fn next(seen: &mpsc::Receiver<Event>) -> Event {
+        seen.recv_timeout(WAIT).expect("nothing happened in time")
+    }
+
+    /// Fail, rather than hang, if `work` blocks.
+    fn within<T: Send + 'static>(work: impl FnOnce() -> T + Send + 'static) -> T {
+        let (tx, rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(work());
+        });
+        rx.recv_timeout(WAIT).expect("blocked by a stuck terminal")
+    }
+
+    /// The events left once both helpers have cleaned up.
+    fn until_cleaned_up(seen: &mpsc::Receiver<Event>) -> Vec<Event> {
+        let mut events = Vec::new();
+        while !(events.contains(&Event::WriterDropped) && events.contains(&Event::MasterDropped)) {
+            events.push(next(seen));
+        }
+        events
+    }
+
+    #[test]
+    fn a_terminal_stuck_on_typing_or_resizing_leaves_the_others_working() {
+        let manager = PtyManager::default();
+        let (typing, typing_seen) = stuck(&manager, "typing");
+        let (sizing, sizing_seen) = stuck(&manager, "sizing");
+        let m = manager.clone();
+        within(move || {
+            m.write("typing", "abc").unwrap();
+            m.resize("sizing", 10, 10).unwrap();
+        });
+        assert_eq!(next(&typing_seen), Event::Writing(3));
+        assert_eq!(next(&sizing_seen), Event::Resizing(10));
+
+        let (_other, other_seen) = free(&manager, "other");
+        let m = manager.clone();
+        within(move || {
+            m.write("other", "hi").unwrap();
+            m.resize("other", 20, 20).unwrap();
+            // The stuck ones still take requests, and can be closed.
+            m.write("typing", "more").unwrap();
+            m.resize("typing", 30, 30).unwrap();
+            m.kill("typing");
+            m.kill("sizing");
+            assert!(m.write("typing", "x").is_err());
+            assert!(m.resize("sizing", 1, 1).is_err());
+        });
+        // The two helpers run independently: wait for both, in either order.
+        let mut events = Vec::new();
+        while !(events.contains(&Event::Wrote(b"hi".to_vec())) && events.contains(&Event::Resized(20))) {
+            events.push(next(&other_seen));
+        }
+        for (fake, seen) in [(typing, typing_seen), (sizing, sizing_seen)] {
+            fake.write.open();
+            fake.resize.open();
+            fake.cleanup.open();
+            let left = until_cleaned_up(&seen);
+            assert!(left.contains(&Event::Killed));
+            assert!(!left.contains(&Event::Writing(4)), "waiting text is discarded");
+        }
+    }
+
+    #[test]
+    fn closing_every_terminal_signals_them_all_without_waiting_for_cleanup() {
+        let manager = PtyManager::default();
+        let terminals: Vec<_> = ["a", "b", "c"].iter().map(|id| stuck(&manager, id)).collect();
+        let m = manager.clone();
+        within(move || {
+            for id in ["a", "b", "c"] {
+                m.write(id, "abc").unwrap();
+            }
+            m.kill_all();
+        });
+        assert!(manager.sessions.lock().unwrap().is_empty());
+        for (fake, seen) in terminals {
+            // Cleanup is still blocked, yet every program has been signalled.
+            while next(&seen) != Event::Killed {}
+            fake.write.open();
+            fake.cleanup.open();
+            until_cleaned_up(&seen);
+        }
+    }
+
+    #[test]
+    fn typing_keeps_its_order_and_follows_the_newest_size() {
+        let manager = PtyManager::default();
+        let (fake, seen) = stuck(&manager, "a");
+        fake.write.open();
+        manager.resize("a", 10, 10).unwrap();
+        assert_eq!(next(&seen), Event::Resizing(10));
+        manager.resize("a", 20, 10).unwrap();
+        manager.resize("a", 30, 10).unwrap();
+        manager.write("a", "one").unwrap();
+        manager.write("a", "two").unwrap();
+        assert!(seen.recv_timeout(Duration::from_millis(100)).is_err(), "typing waits for the resize");
+        fake.resize.open();
+        let events: Vec<_> = (0..7).map(|_| next(&seen)).collect();
+        assert_eq!(
+            events,
+            [
+                Event::Resized(10),
+                Event::Resizing(30),
+                Event::Resized(30),
+                Event::Writing(3),
+                Event::Wrote(b"one".to_vec()),
+                Event::Writing(3),
+                Event::Wrote(b"two".to_vec()),
+            ]
+        );
+        fake.cleanup.open();
+        manager.kill("a");
+    }
+
+    #[test]
+    fn a_full_line_refuses_the_whole_new_paste() {
+        let manager = PtyManager::default();
+        let (fake, seen) = stuck(&manager, "a");
+        assert!(manager.write("a", &"x".repeat(INPUT_LIMIT + 1)).is_err());
+        manager.write("a", &"x".repeat(INPUT_LIMIT - 2)).unwrap();
+        assert_eq!(next(&seen), Event::Writing(INPUT_LIMIT - 2));
+        assert!(manager.write("a", "abc").is_err(), "text being sent counts");
+        manager.write("a", "ab").unwrap();
+        assert!(manager.write("a", "c").is_err());
+        fake.write.open();
+        assert!(matches!(next(&seen), Event::Wrote(data) if data.len() == INPUT_LIMIT - 2));
+        assert_eq!(next(&seen), Event::Writing(2));
+        assert_eq!(next(&seen), Event::Wrote(b"ab".to_vec()));
+        manager.write("a", "c").unwrap();
+        assert_eq!(next(&seen), Event::Writing(1), "nothing of a refused paste was kept");
+        fake.cleanup.open();
+        manager.kill("a");
+    }
+
+    #[test]
+    fn a_failed_send_discards_waiting_text_and_refuses_more() {
+        let manager = PtyManager::default();
+        let (fake, seen) = stuck(&manager, "a");
+        manager.write("a", "abc").unwrap();
+        manager.write("a", "later").unwrap();
+        assert_eq!(next(&seen), Event::Writing(3));
+        fake.fail.store(true, Ordering::SeqCst);
+        fake.write.open();
+        let deadline = std::time::Instant::now() + WAIT;
+        let why = loop {
+            if let Err(why) = manager.write("a", "") {
+                break why;
+            }
+            assert!(std::time::Instant::now() < deadline, "the failure never showed");
+            std::thread::sleep(Duration::from_millis(5));
+        };
+        assert!(why.contains("broken"));
+        assert!(manager.lane("a").unwrap().state.lock().unwrap().input.is_empty());
+        fake.resize.open();
+        fake.cleanup.open();
+        manager.kill("a");
+        assert!(!until_cleaned_up(&seen).iter().any(|event| matches!(event, Event::Writing(_))));
+    }
+
+    #[test]
+    fn repeated_closes_and_restarts_leave_no_helpers_behind() {
+        let manager = PtyManager::default();
+        for _ in 0..50 {
+            let (_first, replaced) = free(&manager, "a");
+            let first = Arc::downgrade(&manager.lane("a").unwrap());
+            // A second session under the same id cleans up the first.
+            let (_second, seen) = free(&manager, "a");
+            let second = Arc::downgrade(&manager.lane("a").unwrap());
+            until_cleaned_up(&replaced);
+            manager.kill("a");
+            manager.kill("a");
+            until_cleaned_up(&seen);
+            let deadline = std::time::Instant::now() + WAIT;
+            while first.strong_count() + second.strong_count() > 0 {
+                assert!(std::time::Instant::now() < deadline, "a helper is still running");
+                std::thread::yield_now();
+            }
+        }
+    }
+
+    #[test]
+    fn other_work_runs_on_one_worker_while_a_terminal_is_stuck() {
+        let manager = PtyManager::default();
+        let (fake, seen) = stuck(&manager, "a");
+        let m = manager.clone();
+        within(move || {
+            let runtime = tokio::runtime::Builder::new_multi_thread().worker_threads(1).build().unwrap();
+            runtime.block_on(async move {
+                let first = m.clone();
+                tokio::spawn(async move {
+                    first.write("a", "abc").unwrap();
+                    first.resize("a", 10, 10).unwrap();
+                    first.write("a", "d").unwrap();
+                })
+                .await
+                .unwrap();
+                tokio::spawn(async move { m.list(None) }).await.unwrap();
+            });
+        });
+        // The two helpers run independently, so these arrive in either order.
+        // Read both before opening a gate, or one could get ahead with more.
+        let first = [next(&seen), next(&seen)];
+        assert!(first.contains(&Event::Writing(3)) && first.contains(&Event::Resizing(10)));
+        fake.write.open();
+        fake.resize.open();
+        fake.cleanup.open();
+        manager.kill("a");
+        until_cleaned_up(&seen);
     }
 }
