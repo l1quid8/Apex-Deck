@@ -179,7 +179,7 @@
 .skills-picker-row.checked .skills-picker-check {
   background: var(--accent, #2563eb);
   border-color: var(--accent, #2563eb);
-  color: #fff;
+  color: var(--accent-ink);
 }
 
 .skills-picker-copy {
@@ -291,7 +291,7 @@
 .ph-srow.checked .ph-skill-check {
   background: var(--accent, #2563eb);
   border-color: var(--accent, #2563eb);
-  color: #fff;
+  color: var(--accent-ink);
 }
 
 .ph-skills-foot {
