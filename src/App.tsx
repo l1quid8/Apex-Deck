@@ -801,7 +801,7 @@ export function App() {
   }, [panel.open, frontRunnerSlot]);
   useEffect(() => {
     if (!detailsOpen || chatShown || section !== "threads" || !overlayDetails || !detailsTargetRef.current) return;
-    const key = (event: KeyboardEvent) => { if (event.key === "Escape") { event.preventDefault(); closeDetails(); } };
+    const key = (event: KeyboardEvent) => { if (event.key === "Escape" && !event.defaultPrevented) { event.preventDefault(); closeDetails(); } };
     window.addEventListener("keydown", key);
     return () => window.removeEventListener("keydown", key);
   }, [detailsOpen, chatShown, section, overlayDetails]);
