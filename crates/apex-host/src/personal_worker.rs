@@ -699,6 +699,7 @@ impl Host {
         self.reconcile_personal_handoff_announcements()?;
         self.use_assistant_browser();
         self.warm_thread_board();
+        self.start_push_retries();
         let owner = Arc::downgrade(self);
         let wake = self.personal_wake.clone();
         *self.personal_health.lock().unwrap() = health::Monitor::default();
@@ -4086,6 +4087,7 @@ pub(crate) mod machine;
 pub(crate) mod notify;
 mod process;
 pub mod push;
+pub(crate) mod push_retry;
 pub(crate) mod rooms;
 
 #[cfg(test)]
