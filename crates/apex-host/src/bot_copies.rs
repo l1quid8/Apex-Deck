@@ -930,10 +930,21 @@ fn end_check(project_data: &Path, copy: &BotCopy) -> Result<(), String> {
     run_git(project_data, &copy.root, &[], &["update-ref", "-d", &checking]).map(|_| ())
 }
 
+/// The ref Git keeps a copy's base in; `BotCopy::base` is the saved record of it.
+pub(crate) fn base_ref(copy: &BotCopy) -> String {
+    format!("refs/apex-copies/{}/{}/base", copy.thread, copy.bot)
+}
+
 pub fn merge_main_into_copy(project_data: &Path, copy: &BotCopy) -> Result<FoldOutcome, String> {
+    merge_and_record(project_data, &mut copy.clone())
+}
+
+/// `merge_main_into_copy`, leaving in `copy` the record as it is now saved,
+/// whatever the outcome: a later save of an older one would put the base back.
+fn merge_and_record(project_data: &Path, copy: &mut BotCopy) -> Result<FoldOutcome, String> {
     let root = verify_git_repo(project_data, &copy.root)?;
-    let work = &copy.work;
-    let base_ref = format!("refs/apex-copies/{}/{}/base", copy.thread, copy.bot);
+    let work = &copy.work.clone();
+    let base_ref = base_ref(copy);
     let base = match run_git(project_data, &root, &[], &["rev-parse", "--verify", &base_ref]) {
         Ok(s) => s,
         Err(_) => copy.base.clone(),
@@ -947,6 +958,11 @@ pub fn merge_main_into_copy(project_data: &Path, copy: &BotCopy) -> Result<FoldO
     end_check(project_data, copy)?;
     let git_dir = copy_git_dir(project_data, copy)?;
     let start = start_of(&git_dir, copy);
+    // A record an earlier Deck saved over a merge has the base from before it.
+    if copy.base != base {
+        copy.base = base.clone();
+        save_state(project_data, copy)?;
+    }
     let left_start = || FoldOutcome::LeftStart { back_to: (base == start).then(|| start.clone()) };
 
     let m_commit = snapshot_tree(project_data, &root)?;
@@ -1099,9 +1115,8 @@ pub fn merge_main_into_copy(project_data: &Path, copy: &BotCopy) -> Result<FoldO
     // Update base ref to M: work has now received M's changes (cleanly or with conflict markers)
     run_git(project_data, &root, &[], &["update-ref", &base_ref, &m_commit])?;
 
-    let mut updated = copy.clone();
-    updated.base = m_commit.clone();
-    save_state(project_data, &updated)?;
+    copy.base = m_commit.clone();
+    save_state(project_data, copy)?;
 
     if !conflicts.is_empty() {
         conflicts.sort();
@@ -1266,13 +1281,19 @@ pub(crate) fn adoptable(state: &CopyState) -> bool {
     matches!(state, CopyState::Working | CopyState::Reconciling { .. })
 }
 
-/// The copy's folder is gone, or it is still exactly its base: HEAD is the
-/// base and nothing but the shortcut links shows in `git status`.
+/// The copy's folder is gone, or it holds none of the agent's work: HEAD is the
+/// base, or the start it went back to, and nothing but the shortcut links shows
+/// in `git status`.
 fn unchanged(data: &Path, copy: &BotCopy) -> bool {
     if std::fs::symlink_metadata(&copy.work).is_err() {
         return true;
     }
-    if run_git(data, &copy.work, &[], &["rev-parse", "HEAD"]).ok().as_deref() != Some(copy.base.as_str()) {
+    let Ok(head) = run_git(data, &copy.work, &[], &["rev-parse", "HEAD"]) else {
+        return false;
+    };
+    // A merge moves the base but not HEAD, so a copy whose edits were all
+    // dropped since is back at its start.
+    if head != copy.base && !copy_git_dir(data, copy).is_ok_and(|dir| start_of(&dir, copy) == head) {
         return false;
     }
     run_git(data, &copy.work, &[], &["status", "--porcelain", "--untracked-files=all"]).is_ok_and(|status| {
@@ -1586,7 +1607,7 @@ impl FoldQueue {
         }
         let _guard = ReleaseGuard(Arc::clone(&task.editor_handle));
 
-        let copy = task.copy.clone();
+        let mut copy = task.copy.clone();
         if std::fs::symlink_metadata(&copy.work).is_err() {
             eprintln!("bot copy {}/{}: its folder is gone, nothing to fold", copy.thread, copy.bot);
             let data = self.data.clone();
@@ -1595,12 +1616,22 @@ impl FoldQueue {
         }
         let mut retries = 0;
         loop {
-            let copy_clone = copy.clone();
-            let merge_outcome = match crate::project_process::spawn_blocking(&self.data, move |data| merge_main_into_copy(data, &copy_clone)).await {
-                Ok(Ok(o)) => o,
-                Ok(Err(e)) => {
-                    self.mark_needs_you(&copy, &task, &e, &[]).await;
-                    break;
+            let mut merging = copy.clone();
+            let merged = crate::project_process::spawn_blocking(&self.data, move |data| {
+                let outcome = merge_and_record(data, &mut merging);
+                (merging, outcome)
+            })
+            .await;
+            let merge_outcome = match merged {
+                Ok((saved, outcome)) => {
+                    copy = saved;
+                    match outcome {
+                        Ok(o) => o,
+                        Err(e) => {
+                            self.mark_needs_you(&copy, &task, &e, &[]).await;
+                            break;
+                        }
+                    }
                 }
                 Err(e) => {
                     self.mark_needs_you(&copy, &task, &e.to_string(), &[]).await;
@@ -3939,6 +3970,80 @@ mod tests {
         let main_seed = fs::read_to_string(root.join("seed.txt")).unwrap();
         assert_eq!(main_seed, "line 1 resolved\nline 2\n");
         assert!(load_copies(&data).is_empty(), "clean fold removes the copy");
+    }
+
+    fn git_base(data: &Path, copy: &BotCopy) -> String {
+        run_git(data, &copy.root, &[], &["rev-parse", &base_ref(copy)]).unwrap()
+    }
+
+    /// Folds the saved record, as the end of a turn does; the agent changes nothing meanwhile.
+    async fn fold_saved(data: &Path) {
+        let fold_queue = Arc::new(FoldQueue::new(data.to_path_buf()));
+        fold_queue.enqueue(FoldTask {
+            thread: "t1".into(),
+            copy: load_copies(data).remove(0),
+            editor_handle: Arc::new(Mutex::new(None)),
+            event_sink: Arc::new(|_| {}),
+            reconcile: Some(Arc::new(|_, _, _| Box::pin(async { Ok(()) }))),
+            room: None,
+        });
+        fold_queue.wait_idle().await;
+    }
+
+    /// An agent and the person edit the same line, and the person adds a file.
+    fn clashing_copy(name: &str) -> (Temp, PathBuf, PathBuf, BotCopy) {
+        let (tmp, root, data) = init_repo(name);
+        let copy = create_copy(&root, &data, "t1", "bot1").unwrap();
+        fs::write(copy.work.join("seed.txt"), "by the agent\n").unwrap();
+        fs::write(root.join("seed.txt"), "by the person\n").unwrap();
+        fs::write(root.join("extra.txt"), "uncommitted\n").unwrap();
+        (tmp, root, data, copy)
+    }
+
+    #[tokio::test]
+    async fn the_merged_base_outlives_a_send_back_a_retry_and_needs_you() {
+        let (_tmp, _root, data, copy) = clashing_copy("base-kept");
+        for attempt in [Some(1), Some(2), None] {
+            fold_saved(&data).await;
+            let saved = load_copies(&data).remove(0);
+            assert_eq!(saved.base, git_base(&data, &saved), "{attempt:?}");
+            assert_ne!(saved.base, copy.base);
+            match (attempt, saved.state) {
+                (Some(want), CopyState::Reconciling { attempt, .. }) => assert_eq!(attempt, want),
+                (None, CopyState::NeedsYou { .. }) => {}
+                (_, state) => panic!("{attempt:?}: {state:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn an_old_wrong_base_is_corrected_at_the_next_merge() {
+        let (_tmp, root, data, copy) = copy_beside_a_review_branch("old-wrong-base");
+        fs::write(root.join("new.txt"), "added meanwhile\n").unwrap();
+        merge_main_into_copy(&data, &copy).unwrap();
+        let merged = git_base(&data, &copy);
+        // Nothing new in main, and then a merge that fails.
+        for fails in [false, true] {
+            save_state(&data, &copy).unwrap();
+            if fails {
+                fs::write(copy_git_dir(&data, &copy).unwrap().join("index.lock"), "").unwrap();
+            }
+            let mut record = copy.clone();
+            assert_eq!(merge_and_record(&data, &mut record).is_err(), fails);
+            assert_eq!(record.base, merged);
+            assert_eq!(load_copies(&data)[0].base, merged);
+        }
+    }
+
+    #[tokio::test]
+    async fn dropping_every_edit_after_a_clash_removes_the_copy_quietly() {
+        let (_tmp, root, data, copy) = clashing_copy("dropped-after-clash");
+        fold_saved(&data).await;
+        switch_copy_hard(&copy, &copy.base);
+        fold_saved(&data).await;
+        assert!(load_copies(&data).is_empty(), "{:?}", load_copies(&data));
+        assert_eq!(fs::read_to_string(root.join("seed.txt")).unwrap(), "by the person\n");
+        assert_eq!(fs::read_to_string(root.join("extra.txt")).unwrap(), "uncommitted\n");
     }
 
     #[tokio::test]

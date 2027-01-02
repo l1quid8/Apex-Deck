@@ -8,10 +8,14 @@ use crate::{
 use std::{collections::HashSet, path::Path, time::Duration};
 
 fn git(project_data: &Path, root: &Path, args: &[&str]) -> Result<Vec<u8>, String> {
+    git_with_input(project_data, root, args, &[])
+}
+fn git_with_input(project_data: &Path, root: &Path, args: &[&str], input: &[u8]) -> Result<Vec<u8>, String> {
     let out = crate::project_process::git_command(project_data, root)?
         .arg("-C")
         .arg(root)
         .args(args)
+        .input(input)
         .output_bounded(Duration::from_secs(3), 8 << 20, 64 << 10)
         .map_err(|e| e.to_string())?;
     if out.stdout_truncated {
@@ -37,17 +41,68 @@ fn valid_copy(data: &Path, copy: &BotCopy) -> bool {
 }
 // Listing is a read. Compare tracked files directly to the hidden base
 // (including agent commits), then union untracked paths without hashing them.
+// Files main gained since the copy was made are in the base but not the copy's
+// index, so only those are hashed (never written) to see if the agent changed them.
 fn change_count(data: &Path, copy: &BotCopy) -> Result<u32, String> {
     let tracked = git(data, &copy.work, &[
-        "diff", "--no-ext-diff", "--no-textconv", "--no-renames", "--name-only", "-z",
+        "diff", "--no-ext-diff", "--no-textconv", "--no-renames", "--raw", "--no-abbrev", "-z",
         &copy.base, "--", ".", ":(exclude)node_modules",
     ])?;
     let other = git(data, &copy.work, &bot_copies::untracked_args(&copy.work))?;
-    let paths: HashSet<_> = [&tracked, &other].into_iter()
-        .flat_map(|bytes| bytes.split(|b| *b == 0))
-        .filter(|path| !path.is_empty())
-        .collect();
+    let mut paths: HashSet<&[u8]> = other.split(|b| *b == 0).filter(|path| !path.is_empty()).collect();
+    let mut unindexed = Vec::new();
+    // `:<old mode> <new mode> <old id> <new id> <status>`, then the path.
+    let mut fields = tracked.split(|b| *b == 0).filter(|field| !field.is_empty());
+    while let (Some(entry), Some(path)) = (fields.next(), fields.next()) {
+        paths.insert(path);
+        let entry = String::from_utf8_lossy(entry);
+        let parts: Vec<&str> = entry.trim_start_matches(':').split(' ').collect();
+        if let [mode, _, id, _, "D"] = parts[..] {
+            unindexed.push((path, mode.to_owned(), id.to_owned()));
+        }
+    }
+    for path in unchanged_files(data, &copy.work, &unindexed)? {
+        paths.remove(path);
+    }
     Ok(paths.len() as u32)
+}
+
+/// Which of these `(path, mode, id)` entries are still on disk as recorded.
+fn unchanged_files<'a>(data: &Path, work: &Path, entries: &[(&'a [u8], String, String)]) -> Result<Vec<&'a [u8]>, String> {
+    let mut same = Vec::new();
+    let mut files = Vec::new();
+    let mut names = Vec::new();
+    for (path, mode, id) in entries {
+        let Ok(name) = std::str::from_utf8(path) else { continue };
+        let Ok(meta) = std::fs::symlink_metadata(work.join(name)) else { continue };
+        if meta.is_symlink() {
+            let Ok(target) = std::fs::read_link(work.join(name)) else { continue };
+            let found = git_with_input(data, work, &["hash-object", "--stdin"], target.as_os_str().as_encoded_bytes())?;
+            if mode == "120000" && String::from_utf8_lossy(&found).trim() == id {
+                same.push(*path);
+            }
+            continue;
+        }
+        #[cfg(unix)]
+        let mode_kept = {
+            use std::os::unix::fs::PermissionsExt;
+            (mode == "100755") == (meta.permissions().mode() & 0o100 != 0)
+        };
+        #[cfg(not(unix))]
+        let mode_kept = true;
+        // One name a line; Git reads a leading quote as a quoted name.
+        if meta.is_file() && mode != "120000" && mode_kept && !name.contains(['\n', '\r']) && !name.starts_with('"') {
+            names.extend_from_slice(path);
+            names.push(b'\n');
+            files.push((*path, id));
+        }
+    }
+    if !files.is_empty() {
+        let found = git_with_input(data, work, &["hash-object", "--stdin-paths"], &names)?;
+        let found = String::from_utf8_lossy(&found);
+        same.extend(files.iter().zip(found.lines()).filter(|((_, id), found)| id.as_str() == *found).map(|((path, _), _)| *path));
+    }
+    Ok(same)
 }
 
 pub fn list(root: &Path, data: &Path) -> Result<WorktreeList, String> {
@@ -218,6 +273,35 @@ mod tests {
         let info = rows.items.iter().find_map(|r| r.copy.as_ref()).unwrap();
         assert_eq!(info.thread, "thread");
         assert_eq!(info.thread_title, "Fix search");
+        fs::remove_dir_all(tmp).unwrap();
+    }
+    #[test]
+    fn count_leaves_out_what_main_gained_and_the_agent_left_alone() {
+        let (tmp, root, data) = fixture();
+        for name in ["edited-by-main", "edited-by-both", "deleted-by-main"] {
+            fs::write(root.join(name), "old\n").unwrap();
+            for args in [vec!["add", name], vec!["commit", "-m", name]] {
+                let run = crate::project_process::fixture_git_command().arg("-C").arg(&root).args(args).output().unwrap();
+                assert!(run.status.success());
+            }
+        }
+        let copy = create_copy(&root, &data, "thread", "forge").unwrap();
+        for name in ["edited-by-main", "edited-by-both", "new-kept", "new-edited", "new-deleted", "new spaced é"] {
+            fs::write(root.join(name), "from main\n").unwrap();
+        }
+        fs::remove_file(root.join("deleted-by-main")).unwrap();
+        crate::bot_copies::merge_main_into_copy(&data, &copy).unwrap();
+        let copy = crate::bot_copies::load_copies(&data).remove(0);
+        assert_eq!(change_count(&data, &copy).unwrap(), 0);
+
+        fs::write(copy.work.join("edited-by-both"), "agent\n").unwrap();
+        fs::write(copy.work.join("new-edited"), "agent\n").unwrap();
+        fs::remove_file(copy.work.join("new-deleted")).unwrap();
+        fs::write(copy.work.join("agents-own"), "agent\n").unwrap();
+        let objects = || git(&data, &root, &["count-objects", "-v"]).unwrap();
+        let before = objects();
+        assert_eq!(change_count(&data, &copy).unwrap(), 4);
+        assert_eq!(objects(), before, "listing copies must not write Git objects");
         fs::remove_dir_all(tmp).unwrap();
     }
     #[test]
