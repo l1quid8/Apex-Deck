@@ -11,10 +11,13 @@
 //! By default (`privacy.push_previews == false`), alerts are generic and opaque so
 //! message text and question choices stay off Apex Cloud and Apple APNs unless the
 //! user opts into previews. `privacy.local_only == true` always forces opaque alerts.
+//!
+//! Dropped connections, timeouts, 429 and 5xx are tried again: see `push_retry.rs`.
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::Mutex;
+use std::time::Duration;
 
 use base64::Engine;
 use ring::rand::SecureRandom;
@@ -23,7 +26,9 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 use sha2::{Digest, Sha256};
 
-use crate::personal::Notice;
+use super::push_retry::{Missed, Via};
+use crate::alfred::interruptions::{self, Quiet};
+use crate::personal::{Notice, PushDevice};
 use crate::Host;
 
 /// Default stateless APNs push gateway for Local Core iOS builds.
@@ -382,6 +387,118 @@ fn grouped_payloads(
     payloads
 }
 
+/// How long one request to Apple or the gateway may take.
+const SEND_TIMEOUT: Duration = Duration::from_secs(15);
+/// Apple refuses sign-ins over an hour old, and new ones made too often.
+const APNS_TOKEN_MS: u64 = 40 * 60 * 1000;
+
+pub(crate) struct ApnsToken {
+    /// Key path, key id and team id it was signed with.
+    signed_with: (String, String, String),
+    signed_at: u64,
+    jwt: String,
+}
+
+/// Where alerts go, with what it takes to send one.
+enum Route {
+    Apple { client: reqwest::Client, config: Apns, jwt: String, base: String },
+    Gateway { client: reqwest::Client, endpoint: String, keypair: Ed25519KeyPair, host_key: String },
+}
+
+/// What came of one try at one phone.
+enum Outcome {
+    /// Accepted, or failed in a way another try won't fix.
+    Done,
+    /// A passing failure, with the wait the service asked for.
+    Later(Option<Duration>),
+    /// The gateway no longer takes this phone's receipt (403).
+    Rejected,
+    /// The gateway says this phone is unregistered (410).
+    Gone,
+}
+
+/// `Retry-After`, as seconds or as a date.
+fn retry_after(response: &reqwest::Response) -> Option<Duration> {
+    let value = response.headers().get("retry-after")?.to_str().ok()?.trim();
+    if let Ok(seconds) = value.parse() {
+        return Some(Duration::from_secs(seconds));
+    }
+    let until = jiff::fmt::rfc2822::parse(value).ok()?.timestamp().as_millisecond();
+    Some(Duration::from_millis(u64::try_from(until).ok()?.saturating_sub(crate::personal::now())))
+}
+
+fn passing(status: reqwest::StatusCode) -> bool {
+    status.as_u16() == 429 || status.is_server_error()
+}
+
+impl Route {
+    async fn send(&self, device: &PushDevice, payload: &serde_json::Value) -> Outcome {
+        match self {
+            Route::Apple { client, config, jwt, base } => {
+                let Some(topic) = device_topic(device, config) else { return Outcome::Done };
+                let sent = client.post(format!("{base}/3/device/{}", device.token))
+                    .header("authorization", format!("bearer {jwt}"))
+                    .header("apns-topic", topic)
+                    .header("apns-push-type", "alert")
+                    .json(payload).send().await;
+                match sent {
+                    Ok(response) if response.status().is_success() => Outcome::Done,
+                    Ok(response) => {
+                        eprintln!("Personal assistant push: APNs answered {}", response.status());
+                        if passing(response.status()) { Outcome::Later(retry_after(&response)) } else { Outcome::Done }
+                    }
+                    // The URL holds the device token, so it stays out of the log.
+                    Err(error) => {
+                        eprintln!("Personal assistant push: {}", error.without_url());
+                        Outcome::Later(None)
+                    }
+                }
+            }
+            Route::Gateway { client, endpoint, keypair, host_key } => {
+                let Some(receipt) = device.receipt.as_deref() else { return Outcome::Done };
+                let now_secs = crate::personal::now() / 1000;
+                if device.receipt_expires_at.is_some_and(|exp| exp <= now_secs) {
+                    return Outcome::Rejected;
+                }
+                let Ok(body_bytes) = serde_json::to_vec(&json!({ "receipt": receipt, "payload": payload })) else {
+                    return Outcome::Done;
+                };
+                let Ok(nonce) = random_nonce() else { return Outcome::Done };
+                let signature = sign_gateway_notify(keypair, now_secs, &nonce, &body_bytes);
+                let sent = client
+                    .post(endpoint)
+                    .header("content-type", "application/json")
+                    .header("x-apex-host-key", host_key)
+                    .header("x-apex-timestamp", now_secs.to_string())
+                    .header("x-apex-nonce", &nonce)
+                    .header("x-apex-signature", &signature)
+                    .body(body_bytes)
+                    .send()
+                    .await;
+                match sent {
+                    Ok(response) if response.status().is_success() => Outcome::Done,
+                    Ok(response) if response.status().as_u16() == 410 => {
+                        eprintln!("Personal assistant push: gateway reported unregistered device (410); pruning");
+                        Outcome::Gone
+                    }
+                    Ok(response) if response.status().as_u16() == 403 => {
+                        eprintln!("Personal assistant push: gateway rejected receipt (403); clearing for refresh");
+                        Outcome::Rejected
+                    }
+                    Ok(response) => {
+                        eprintln!("Personal assistant push: gateway answered {}", response.status());
+                        if passing(response.status()) { Outcome::Later(retry_after(&response)) } else { Outcome::Done }
+                    }
+                    Err(error) => {
+                        eprintln!("Personal assistant push: gateway request failed: {error}");
+                        Outcome::Later(None)
+                    }
+                }
+            }
+        }
+    }
+}
+
 impl Host {
     /// Return this host's public push signing key and gateway configuration.
     pub fn personal_push_info(&self) -> Result<PushInfo, String> {
@@ -404,176 +521,205 @@ impl Host {
             by_assistant.entry(id).or_default().push(notice);
         }
         let assistants = self.personal_list().unwrap_or_default();
-        match std::fs::read_to_string(self.data_dir().join("apns.json")) {
-            Ok(text) => self.send_direct_apns(&text, by_assistant, &assistants).await,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                let base = gateway_url();
-                self.send_via_gateway(by_assistant, &assistants, &base).await;
-            }
+        match self.data_dir().join("apns.json").try_exists() {
+            Ok(true) => self.send_alerts(Via::Apple, by_assistant, &assistants).await,
+            Ok(false) => self.send_alerts(Via::Gateway(gateway_url()), by_assistant, &assistants).await,
             Err(error) => eprintln!("Personal assistant push: could not read apns.json: {error}"),
         }
     }
 
-    async fn send_direct_apns(
-        &self,
-        text: &str,
-        by_assistant: BTreeMap<String, Vec<Notice>>,
-        assistants: &[crate::personal::PersonalAssistant],
-    ) {
-        let config: Apns = match serde_json::from_str(text) {
-            Ok(config) => config,
-            Err(error) => { eprintln!("Personal assistant push: apns.json is invalid: {error}"); return; }
-        };
-        if !supported_topic(&config.topic) {
-            eprintln!("Personal assistant push: apns.json names an unsupported APNs topic");
-            return;
-        }
-        let jwt = match token(&config, crate::personal::now() / 1000) {
-            Ok(jwt) => jwt,
-            Err(error) => { eprintln!("Personal assistant push: {error}"); return; }
-        };
-        let client = match reqwest::Client::builder().http2_prior_knowledge().timeout(std::time::Duration::from_secs(15)).build() {
-            Ok(client) => client,
-            Err(error) => { eprintln!("Personal assistant push: {error}"); return; }
-        };
-
-        for (id, notices) in by_assistant {
-            let Some(assistant) = assistants.iter().find(|a| a.id == id) else { continue };
-            let preview = include_push_preview(&assistant.privacy);
-            let payloads = grouped_payloads(&assistant.host_id, &id, &assistant.name, preview, &notices,
-                |target| self.pending_worker_question(&assistant.host_id, &id, target));
-            for payload in payloads {
-                for device in &assistant.push_devices {
-                    let Some(topic) = device_topic(device, &config) else { continue };
-                    let base = if config.sandbox {
-                        "https://api.sandbox.push.apple.com"
-                    } else {
-                        "https://api.push.apple.com"
-                    };
-                    let sent = client.post(format!("{base}/3/device/{}", device.token))
-                        .header("authorization", format!("bearer {jwt}"))
-                        .header("apns-topic", topic)
-                        .header("apns-push-type", "alert")
-                        .json(&payload).send().await;
-                    match sent {
-                        Ok(response) if response.status().is_success() => {}
-                        Ok(response) => eprintln!("Personal assistant push: APNs answered {}", response.status()),
-                        Err(error) => eprintln!("Personal assistant push: {error}"),
-                    }
-                }
-            }
-        }
-    }
-
+    #[cfg(test)]
     pub(crate) async fn send_via_gateway(
         &self,
         by_assistant: BTreeMap<String, Vec<Notice>>,
         assistants: &[crate::personal::PersonalAssistant],
         gateway_base: &str,
     ) {
-        let has_receipt_device = by_assistant.keys().any(|id| {
-            assistants
-                .iter()
-                .find(|a| a.id == *id)
-                .is_some_and(|a| a.push_devices.iter().any(|d| d.receipt.is_some()))
-        });
-        if !has_receipt_device {
-            return;
-        }
-        let (keypair, host_key) = match load_or_create_host_key(self.data_dir()) {
-            Ok(loaded) => loaded,
-            Err(error) => { eprintln!("Personal assistant push: {error}"); return; }
-        };
-        let client = match reqwest::Client::builder().timeout(std::time::Duration::from_secs(15)).build() {
-            Ok(client) => client,
-            Err(error) => { eprintln!("Personal assistant push: {error}"); return; }
-        };
-        let endpoint = format!("{}/v1/notify", gateway_base.trim_end_matches('/'));
+        self.send_alerts(Via::Gateway(gateway_base.to_owned()), by_assistant, assistants).await;
+    }
 
-        for (id, notices) in by_assistant {
-            let Some(assistant) = assistants.iter().find(|a| a.id == id) else { continue };
-            if !assistant.push_devices.iter().any(|d| d.receipt.is_some()) {
-                continue;
+    fn push_route(&self, via: &Via) -> Result<Route, String> {
+        let timeout = SEND_TIMEOUT;
+        #[cfg(test)]
+        let timeout = self.push_retries.test_timeout.lock().unwrap().unwrap_or(timeout);
+        let client = reqwest::Client::builder().timeout(timeout);
+        match via {
+            Via::Gateway(base) => {
+                let (keypair, host_key) = load_or_create_host_key(self.data_dir())?;
+                let client = client.build().map_err(|e| e.to_string())?;
+                let endpoint = format!("{}/v1/notify", base.trim_end_matches('/'));
+                Ok(Route::Gateway { client, endpoint, keypair, host_key })
             }
-            let preview = include_push_preview(&assistant.privacy);
-            let payloads = grouped_payloads(&assistant.host_id, &id, &assistant.name, preview, &notices,
-                |target| self.pending_worker_question(&assistant.host_id, &id, target));
-            if payloads.is_empty() {
-                continue;
-            }
-
-            let mut removed: Vec<(String, String)> = Vec::new();
-            let mut cleared: Vec<(String, String)> = Vec::new();
-            let mut skip_tokens: HashSet<String> = HashSet::new();
-
-            for payload in payloads {
-                for device in &assistant.push_devices {
-                    let Some(receipt) = device.receipt.as_deref() else { continue };
-                    if skip_tokens.contains(&device.token) {
-                        continue;
-                    }
-                    let now_secs = crate::personal::now() / 1000;
-                    if device.receipt_expires_at.is_some_and(|exp| exp <= now_secs) {
-                        cleared.push((device.token.clone(), receipt.to_owned()));
-                        skip_tokens.insert(device.token.clone());
-                        continue;
-                    }
-                    let Ok(body_bytes) = serde_json::to_vec(&json!({ "receipt": receipt, "payload": payload })) else {
-                        continue;
-                    };
-                    let Ok(nonce) = random_nonce() else { continue };
-                    let signature = sign_gateway_notify(&keypair, now_secs, &nonce, &body_bytes);
-                    let sent = client
-                        .post(&endpoint)
-                        .header("content-type", "application/json")
-                        .header("x-apex-host-key", &host_key)
-                        .header("x-apex-timestamp", now_secs.to_string())
-                        .header("x-apex-nonce", &nonce)
-                        .header("x-apex-signature", &signature)
-                        .body(body_bytes)
-                        .send()
-                        .await;
-                    match sent {
-                        Ok(response) if response.status().is_success() => {}
-                        Ok(response) if response.status().as_u16() == 410 => {
-                            eprintln!("Personal assistant push: gateway reported unregistered device (410); pruning");
-                            removed.push((device.token.clone(), receipt.to_owned()));
-                            skip_tokens.insert(device.token.clone());
-                        }
-                        Ok(response) if response.status().as_u16() == 403 => {
-                            eprintln!("Personal assistant push: gateway rejected receipt (403); clearing for refresh");
-                            cleared.push((device.token.clone(), receipt.to_owned()));
-                            skip_tokens.insert(device.token.clone());
-                        }
-                        Ok(response) => eprintln!("Personal assistant push: gateway answered {}", response.status()),
-                        Err(error) => eprintln!("Personal assistant push: gateway request failed: {error}"),
-                    }
+            Via::Apple => {
+                let text = std::fs::read_to_string(self.data_dir().join("apns.json"))
+                    .map_err(|e| format!("could not read apns.json: {e}"))?;
+                let config: Apns = serde_json::from_str(&text).map_err(|e| format!("apns.json is invalid: {e}"))?;
+                if !supported_topic(&config.topic) {
+                    return Err("apns.json names an unsupported APNs topic".into());
                 }
-            }
-
-            if !removed.is_empty() || !cleared.is_empty() {
-                let _ = self.change_assistant(&id, |saved| {
-                    // Only remove or clear a device if its saved receipt still matches the
-                    // failed attempt, so a concurrent fresh registration from the phone survives.
-                    saved.push_devices.retain(|d| {
-                        !removed.iter().any(|(tok, rcpt)| {
-                            d.token.eq_ignore_ascii_case(tok) && d.receipt.as_deref() == Some(rcpt.as_str())
-                        })
-                    });
-                    for d in &mut saved.push_devices {
-                        if cleared.iter().any(|(tok, rcpt)| {
-                            d.token.eq_ignore_ascii_case(tok) && d.receipt.as_deref() == Some(rcpt.as_str())
-                        }) {
-                            d.receipt = None;
-                            d.receipt_expires_at = None;
-                        }
-                    }
-                    Ok(())
-                });
+                let jwt = self.apns_jwt(&config)?;
+                let base = if config.sandbox {
+                    "https://api.sandbox.push.apple.com"
+                } else {
+                    "https://api.push.apple.com"
+                }.to_owned();
+                // The fake server in tests speaks HTTP/1 only.
+                #[cfg(test)]
+                if let Some(base) = self.push_retries.test_apns_base.lock().unwrap().clone() {
+                    let client = client.build().map_err(|e| e.to_string())?;
+                    return Ok(Route::Apple { client, config, jwt, base });
+                }
+                let client = client.http2_prior_knowledge().build().map_err(|e| e.to_string())?;
+                Ok(Route::Apple { client, config, jwt, base })
             }
         }
     }
+
+    fn apns_jwt(&self, config: &Apns) -> Result<String, String> {
+        let now = crate::personal::now();
+        let signed_with = (config.key_path.clone(), config.key_id.clone(), config.team_id.clone());
+        let mut saved = self.push_retries.apns_token.lock().unwrap();
+        if let Some(token) = saved.as_ref() {
+            if token.signed_with == signed_with && now.saturating_sub(token.signed_at) < APNS_TOKEN_MS {
+                return Ok(token.jwt.clone());
+            }
+        }
+        let jwt = token(config, now / 1000)?;
+        *saved = Some(ApnsToken { signed_with, signed_at: now, jwt: jwt.clone() });
+        Ok(jwt)
+    }
+
+    /// Send to all phones side by side, so one slow phone doesn't delay others.
+    async fn send_alerts(
+        &self,
+        via: Via,
+        by_assistant: BTreeMap<String, Vec<Notice>>,
+        assistants: &[crate::personal::PersonalAssistant],
+    ) {
+        let mut phones = Vec::new();
+        for (id, notices) in by_assistant {
+            let Some(assistant) = assistants.iter().find(|a| a.id == id) else { continue };
+            let devices: Vec<&PushDevice> = assistant.push_devices.iter()
+                .filter(|device| matches!(via, Via::Apple) || device.receipt.is_some())
+                .collect();
+            if devices.is_empty() {
+                continue;
+            }
+            // Updates share one alert; each question has its own.
+            let (questions, updates): (Vec<Notice>, Vec<Notice>) =
+                notices.into_iter().partition(|notice| notice.question.is_some());
+            let alerts: Vec<(Vec<String>, serde_json::Value)> = questions.into_iter().map(|notice| vec![notice])
+                .chain([updates])
+                .flat_map(|group| {
+                    let ids: Vec<String> = group.iter().map(|notice| notice.id.clone()).collect();
+                    self.alert_payloads(assistant, &group).into_iter().map(move |payload| (ids.clone(), payload))
+                })
+                .collect();
+            if alerts.is_empty() {
+                continue;
+            }
+            phones.extend(devices.into_iter().map(|device| (id.clone(), device, alerts.clone())));
+        }
+        if phones.is_empty() {
+            return;
+        }
+        let route = match self.push_route(&via) {
+            Ok(route) => route,
+            Err(error) => { eprintln!("Personal assistant push: {error}"); return; }
+        };
+        let (route, via) = (&route, &via);
+        futures::future::join_all(phones.into_iter().map(|(id, device, alerts)| async move {
+            for (notices, payload) in alerts {
+                let missed = Missed {
+                    assistant: id.clone(), token: device.token.clone(), notices, via: via.clone(), retries: 0, due: 0,
+                };
+                if !self.try_push(route, device, missed, &payload).await {
+                    break;
+                }
+            }
+        })).await;
+    }
+
+    fn alert_payloads(&self, assistant: &crate::personal::PersonalAssistant, notices: &[Notice]) -> Vec<serde_json::Value> {
+        let preview = include_push_preview(&assistant.privacy);
+        grouped_payloads(&assistant.host_id, &assistant.id, &assistant.name, preview, notices,
+            |target| self.pending_worker_question(&assistant.host_id, &assistant.id, target))
+    }
+
+    /// One try at one phone. False when nothing more should be sent to it.
+    async fn try_push(&self, route: &Route, device: &PushDevice, missed: Missed, payload: &serde_json::Value) -> bool {
+        let gone = match route.send(device, payload).await {
+            Outcome::Done => return true,
+            Outcome::Later(asked) => {
+                self.push_retries.missed(missed, asked);
+                return true;
+            }
+            Outcome::Gone => true,
+            Outcome::Rejected => false,
+        };
+        // Only remove or clear a device if its saved receipt still matches the
+        // failed attempt, so a concurrent fresh registration from the phone survives.
+        let failed = |saved: &PushDevice| {
+            saved.token.eq_ignore_ascii_case(&device.token) && saved.receipt == device.receipt
+        };
+        let _ = self.change_assistant(&missed.assistant, |saved| {
+            if gone {
+                saved.push_devices.retain(|d| !failed(d));
+            } else {
+                for d in saved.push_devices.iter_mut().filter(|d| failed(d)) {
+                    d.receipt = None;
+                    d.receipt_expires_at = None;
+                }
+            }
+            Ok(())
+        });
+        false
+    }
+
+    /// Send one phone the alerts it missed, if they are still worth sending at `at`.
+    pub(crate) async fn retry_pushes(&self, phone: Vec<Missed>, at: u64) {
+        for missed in phone {
+            let assistants = match self.personal_list() {
+                Ok(assistants) => assistants,
+                Err(error) => {
+                    eprintln!("Personal assistant push: {error}");
+                    self.push_retries.missed(missed, None);
+                    continue;
+                }
+            };
+            let Some(assistant) = assistants.iter().find(|a| a.id == missed.assistant) else { continue };
+            let Some(device) = assistant.push_devices.iter().find(|d| d.token == missed.token) else { continue };
+            let (policy, quiet) = (interruptions::policy_of(assistant), Quiet::of(assistant));
+            let mut ready = Vec::new();
+            let mut held: BTreeMap<u64, Vec<String>> = BTreeMap::new();
+            for notice in assistant.notices.iter().filter(|n| missed.notices.contains(&n.id)) {
+                if !self.notice_still_needed(assistant, notice) {
+                    continue;
+                }
+                let kind = interruptions::kind_of(assistant, &notice.fingerprint, notice.urgent);
+                match interruptions::held_until(&policy, &quiet, kind, notice.urgent, at) {
+                    Some(end) => held.entry(end).or_default().push(notice.id.clone()),
+                    None => ready.push(notice.clone()),
+                }
+            }
+            for (end, notices) in held {
+                self.push_retries.hold(Missed { notices, ..missed.clone() }, end);
+            }
+            // One missed alert makes at most one payload again.
+            let Some(payload) = self.alert_payloads(assistant, &ready).pop() else { continue };
+            let route = match self.push_route(&missed.via) {
+                Ok(route) => route,
+                Err(error) => { eprintln!("Personal assistant push: {error}"); continue; }
+            };
+            let notices = ready.into_iter().map(|notice| notice.id).collect();
+            self.try_push(&route, device, Missed { notices, ..missed }, &payload).await;
+        }
+    }
 }
+
+#[cfg(test)]
+#[path = "push_retry_tests.rs"]
+mod retry_tests;
 
 #[cfg(test)]
 mod tests {
@@ -768,8 +914,7 @@ mod tests {
 
         let captured: Arc<StdMutex<Vec<Captured>>> = Arc::new(StdMutex::new(Vec::new()));
         let captured_srv = Arc::clone(&captured);
-        let statuses = Arc::new(StdMutex::new(std::collections::VecDeque::from([200u16, 403u16, 410u16, 200u16])));
-        let statuses_srv = Arc::clone(&statuses);
+        let statuses = [(rej_rcpt.clone(), 403u16), (dead_rcpt.clone(), 410u16)];
 
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let base_url = format!("http://{}", listener.local_addr().unwrap());
@@ -809,8 +954,9 @@ mod tests {
                     }
                 }
                 let body = raw[end..raw.len().min(end + content_len)].to_vec();
+                let sent: serde_json::Value = serde_json::from_slice(&body).unwrap();
+                let status = statuses.iter().find(|(receipt, _)| sent["receipt"] == receipt.as_str()).map_or(200, |(_, status)| *status);
                 captured_srv.lock().unwrap().push(Captured { headers, body });
-                let status = statuses_srv.lock().unwrap().pop_front().unwrap_or(200);
                 let resp_body = match status {
                     200 => r#"{"ok":true,"status":200}"#,
                     403 => r#"{"ok":false,"error":"Invalid or expired push receipt"}"#,

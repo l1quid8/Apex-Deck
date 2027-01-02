@@ -255,6 +255,12 @@ impl crate::Host {
         }
     }
 
+    /// Whether a notice is still worth bringing to the user: its assistant is
+    /// in use, and it is neither seen nor answered.
+    pub(crate) fn notice_still_needed(&self, assistant: &PersonalAssistant, notice: &Notice) -> bool {
+        assistant.archived_at.is_none() && notice.seen_at.is_none() && !self.notice_answered(assistant, notice)
+    }
+
     /// Answered anywhere means cleared everywhere: nothing more is sent or counted.
     pub(crate) fn settle_notices(&self, assistant: &mut PersonalAssistant, at: u64) {
         let answered: Vec<String> = assistant.notices.iter()

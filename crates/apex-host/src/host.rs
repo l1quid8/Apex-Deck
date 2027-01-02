@@ -330,6 +330,8 @@ pub struct Host {
     pub(crate) monitor_clock: Mutex<Option<tokio::task::JoinHandle<()>>>,
     pub(crate) owner_transfer: std::sync::OnceLock<crate::owner_transfer::Mode>,
     pub(crate) personal_wake: Arc<tokio::sync::Notify>,
+    /// Phone alerts waiting to be sent again.
+    pub(crate) push_retries: crate::personal_worker::push_retry::Queue,
     pub(crate) responsibility_clock: Mutex<crate::personal_responsibilities::ResponsibilityClock>,
     pub(crate) personal_worker: Mutex<Option<tokio::task::JoinHandle<()>>>,
     pub(crate) shared_reply: tokio::sync::Mutex<()>,
@@ -682,6 +684,7 @@ impl Host {
             monitor_clock: Mutex::new(None),
             owner_transfer: std::sync::OnceLock::new(),
             personal_wake: Arc::new(tokio::sync::Notify::new()),
+            push_retries: Default::default(),
             personal_worker: Mutex::new(None),
             shared_reply: Default::default(),
             personal_health: Mutex::default(),
@@ -9921,6 +9924,7 @@ impl Host {
     /// End every terminal. Called on the way out.
     pub fn shutdown(&self) {
         self.alfred_turns.shutdown();
+        self.push_retries.stop();
         for handle in self.rooms.lock().unwrap().values() {
             handle.context.retire_sessions(None);
         }
