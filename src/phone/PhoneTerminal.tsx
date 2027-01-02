@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState, type FormEvent, type PointerEvent as ReactPointerEvent, type SetStateAction } from "react";
+import { useEffect, useLayoutEffect, useMemo, useRef, useState, type FormEvent, type PointerEvent as ReactPointerEvent, type SetStateAction } from "react";
 import { createPortal } from "react-dom";
 import { Terminal as XTerminal } from "@xterm/xterm";
 import { FitAddon } from "@xterm/addon-fit";
@@ -9,7 +9,7 @@ import { nextTitle } from "../terminalTitle";
 import { copyText } from "../copyText";
 import { useBackLayer } from "../backLayers";
 import { age, appendTail, askLine, arrowCode, controlCode, dotState, fromPhone, groupForSheet, isYesNo, lastLine, nextDotChange, questionText, closedKey, readClosed, readTerminalCache, stripAnsi, stripOrder, swipeIntent, writeTerminalCache, type PhoneTerminal as PhoneTerminalInfo } from "./phoneTerminals";
-import { copyLastOutput, endTerminal, renameTerminal, resizePhoneTerminal } from "./terminalActions";
+import { copyLastOutput, endingState, endTerminalOnce, listingTerminals, mayHaveEnded, onEndingChange, renameTerminal, resizePhoneTerminal } from "./terminalActions";
 import { Check, ChevronDown, Plus, X } from "./icons";
 
 type View = { kind: "home" } | { kind: "terminal"; machineId: string; id: string };
@@ -45,6 +45,11 @@ export function PhoneTerminal({ machineId, onMachineChange, hosts, cwdForMachine
   const [rename, setRename] = useState<string | null>(null);
   const [renameValue, setRenameValue] = useState("");
   const [notice, setNotice] = useState("");
+  const [askingEnd, setAskingEnd] = useState(false);
+  const [endProblem, setEndProblem] = useState("");
+  const [, setEndingTick] = useState(0);
+  /** Counts menus, so a late reply can tell whether the one that asked is still up. */
+  const menu = useRef(0);
   const [input, setInput] = useState("");
   const [ctrl, setCtrl] = useState(false);
   const [dragX, setDragX] = useState(0);
@@ -91,7 +96,7 @@ export function PhoneTerminal({ machineId, onMachineChange, hosts, cwdForMachine
 
   useEffect(() => { if (openSwitcher) { setQuery(""); setSheet("list"); onSwitcherOpened?.(); } }, [openSwitcher]);
   useEffect(() => { setSheetPortal(termRoot.current?.closest(".phone-frame") ?? null); }, []);
-  useEffect(() => { sheetDialog.current?.focus(); }, [sheet, sheetPortal]);
+  useEffect(() => { sheetDialog.current?.focus(); }, [sheet, sheetPortal, askingEnd]);
   useBackLayer(() => setSheet(null), sheet === "list" || (sheet === "menu" && target !== null));
   useEffect(() => { if (resumeSignal && view.kind === "home" && lastTerminal) setView(lastTerminal); }, [resumeSignal]);
   useEffect(() => { if (homeSignal) setView({ kind: "home" }); }, [homeSignal]);
@@ -106,6 +111,18 @@ export function PhoneTerminal({ machineId, onMachineChange, hosts, cwdForMachine
     const timer = setTimeout(() => setClock((n) => n + 1), Math.max(0, dotDue - Date.now()) + 50);
     return () => clearTimeout(timer);
   }, [dotDue]);
+  const ending = target ? endingState(target.machineId, target.id) : undefined;
+  const menuKey = sheet === "menu" && target && !hidden ? JSON.stringify([target.machineId, target.id]) : null;
+  const targetOnline = infos.some((info) => info.id === target?.machineId && info.online);
+  /** A finished program needs no question, but one being ended keeps its question until the reply. */
+  const confirmingEnd = askingEnd && (ending === "sending" || target?.state !== "exited");
+  useEffect(() => onEndingChange(() => setEndingTick((n) => n + 1)), []);
+  useLayoutEffect(() => { menu.current += 1; setAskingEnd(false); setEndProblem(""); }, [menuKey]);
+  useEffect(() => { if (askingEnd && !confirmingEnd) setAskingEnd(false); }, [askingEnd, confirmingEnd]);
+  useEffect(() => {
+    const info = infos.find((item) => item.id === target?.machineId);
+    if (menuKey && ending === "unsure" && info?.online) void refreshHost(info);
+  }, [menuKey, ending, targetOnline]);
   useEffect(() => { selectedStrip.current?.scrollIntoView({ block: "nearest", inline: "center", behavior: matchMedia("(prefers-reduced-motion: reduce)").matches ? "auto" : "smooth" }); }, [terminal?.id]);
 
   function closeLocally(item: PhoneTerminalInfo) {
@@ -120,8 +137,14 @@ export function PhoneTerminal({ machineId, onMachineChange, hosts, cwdForMachine
     closeLocally(item);
     if (neighbor) open(neighbor); else setView({ kind: "home" });
   };
+  /** Keeps what the menu and the search results show in step with the machine. */
+  const updateFound = (machineId: string, change: (item: PhoneTerminalInfo) => PhoneTerminalInfo) => {
+    setSearchResults((current) => current && current.map((item) => item.machineId === machineId ? change(item) : item));
+    setTarget((current) => current?.machineId === machineId ? change(current) : current);
+  };
   const refreshHost = async (info: HostInfo, search?: string) => {
     if (!info.online) { setHostState((s) => ({ ...s, [info.id]: "offline" })); return; }
+    const listed = search ? null : listingTerminals(info.id);
     try {
       const items = await info.host.backend.ptyList(search);
       const prior = new Map((readTerminalCache()[info.id] ?? []).map((item) => [item.id, item]));
@@ -130,6 +153,13 @@ export function PhoneTerminal({ machineId, onMachineChange, hosts, cwdForMachine
       const enriched = items.map((item: PtySummary) => { const before = prior.get(item.id); return { ...item, tail: item.tail ?? "", machineId: info.id, machineName: info.name, firstSeen: before?.firstSeen ?? Date.now(), answerTail: before?.cursor === item.cursor ? before.answerTail : undefined }; });
       if (search) setSearchResults((current) => [...(current ?? []).filter((item) => item.machineId !== info.id), ...enriched]);
       else setSummaries((current) => ({ ...current, [info.id]: enriched }));
+      // One that has left the full list is no longer running.
+      updateFound(info.id, (item) => {
+        const fresh = enriched.find((entry) => entry.id === item.id);
+        if (fresh) return { ...item, name: fresh.name, state: fresh.state, exitCode: fresh.exitCode };
+        return !search && prior.has(item.id) ? { ...item, state: "exited" } : item;
+      });
+      listed?.();
       for (const item of items) { const key = `${info.id}:${item.id}`; const pending = discoveryTimers.current.get(key); if (pending) clearTimeout(pending); discoveryTimers.current.delete(key); }
       setHostState((s) => ({ ...s, [info.id]: "ready" }));
       setHostErrors((s) => ({ ...s, [info.id]: "" }));
@@ -158,8 +188,8 @@ export function PhoneTerminal({ machineId, onMachineChange, hosts, cwdForMachine
           return { ...current, [info.id]: items.map((item) => item.id === id ? { ...item, tail: appendTail(item.tail, data), answerTail: item.answerTail === undefined ? undefined : appendTail(item.answerTail, data), cursor: eventCursor, lastActivity: Date.now() } : item) };
         });
       }).then((off) => { if (live) offs.push(off); else off(); }).catch(() => {});
-      info.host.backend.onPtyExit((id, code) => { if (!live) return; setSummaries((current) => ({ ...current, [info.id]: (current[info.id] ?? []).map((item) => item.id === id ? { ...item, state: "exited", exitCode: code, lastActivity: Date.now() } : item) })); }).then((off) => { if (live) offs.push(off); else off(); }).catch(() => {});
-      info.host.backend.onPtyRenamed((id, newName) => { if (!live) return; setSummaries((current) => ({ ...current, [info.id]: (current[info.id] ?? []).map((item) => item.id === id ? { ...item, name: newName } : item) })); }).then((off) => { if (live) offs.push(off); else off(); }).catch(() => {});
+      info.host.backend.onPtyExit((id, code) => { if (!live) return; updateFound(info.id, (item) => item.id === id ? { ...item, state: "exited", exitCode: code } : item); setSummaries((current) => ({ ...current, [info.id]: (current[info.id] ?? []).map((item) => item.id === id ? { ...item, state: "exited", exitCode: code, lastActivity: Date.now() } : item) })); }).then((off) => { if (live) offs.push(off); else off(); }).catch(() => {});
+      info.host.backend.onPtyRenamed((id, newName) => { if (!live) return; updateFound(info.id, (item) => item.id === id ? { ...item, name: newName } : item); setSummaries((current) => ({ ...current, [info.id]: (current[info.id] ?? []).map((item) => item.id === id ? { ...item, name: newName } : item) })); }).then((off) => { if (live) offs.push(off); else off(); }).catch(() => {});
     }
     const foreground = () => { if (document.visibilityState === "visible") eligible.forEach((info) => void refreshHost(info)); };
     document.addEventListener("visibilitychange", foreground);
@@ -241,6 +271,20 @@ export function PhoneTerminal({ machineId, onMachineChange, hosts, cwdForMachine
       if (machineChoice.current === choice) setNotice(String(error));
     }
   };
+  const confirmEnd = (item: PhoneTerminalInfo) => {
+    const asked = menu.current;
+    const report = (text: string) => { if (menu.current === asked) setEndProblem(text); else setNotice(text); };
+    const targetHost = infos.find((info) => info.id === item.machineId);
+    // Read now: the connection may have gone since this menu was drawn.
+    if (targetHost?.host.connection.get().status.kind !== "connected") { report(`${item.machineName} isn't connected. Nothing was sent.`); return; }
+    const request = endTerminalOnce(targetHost.host.backend, item.machineId, item.id);
+    if (!request) return;
+    setEndProblem("");
+    void request.then(() => {
+      setNotice(`Ended ${item.name}`);
+      if (menu.current === asked) setSheet(null);
+    }).catch((error) => report(mayHaveEnded(error) ? `The connection dropped, so ${item.name} may have ended.` : `Couldn't end ${item.name}: ${error instanceof Error ? error.message : String(error)}`));
+  };
   const sendText = async (text: string) => {
     if (!machine || !terminal || terminal.state !== "running") return;
     // Whatever it asked before this has been answered; only output from here on can ask again.
@@ -272,6 +316,9 @@ export function PhoneTerminal({ machineId, onMachineChange, hosts, cwdForMachine
       <i className={`ph-term-dot ${dotState(item)}`} /><span className="ph-term-row-main"><b>{item.name}{fromPhone(item.id) && <small> · from this phone</small>}</b><small>{dotText[dotState(item)]}{snippet ? <> · {snippetContent}</> : ""}</small></span><span className="ph-term-age">{current ? <Check size={16} /> : age(item.lastActivity)}</span>
     </button>;
   };
+  const endShown = endProblem || (target && ending === "unsure" ? `The connection dropped, so ${target.name} may have ended.` : "");
+  const endLabel = ending === "sending" ? "Ending…" : "End terminal";
+  const endProblemLine = endShown && <p className="ph-term-problem" role="alert">{endShown}</p>;
   const sheetContent = <>
     {sheet === "list" && <div className="ph-sheet-back" onClick={() => setSheet(null)}><div className="ph-sheet" role="dialog" aria-modal="true" aria-label="Terminals" tabIndex={-1} ref={sheetDialog} onClick={(event) => event.stopPropagation()} onKeyDown={(event) => { if (event.key === "Escape") setSheet(null); }}><div className="ph-handle" /><div className="ph-sheet-title"><h3>Terminals</h3><button type="button" className="ph-icon" aria-label="Close" onClick={() => setSheet(null)}><X size={20} /></button></div><div className="ph-sheet-body"><div className="ph-term-sheet"><input className="ph-term-search" value={query} onChange={(event) => setQuery(event.target.value)} placeholder="Search names and output" />
       {(query ? searchResults ?? [] : visible).length === 0 && query && <p className="ph-term-muted">No terminal name or recent output matches “{query}”.</p>}
@@ -280,9 +327,18 @@ export function PhoneTerminal({ machineId, onMachineChange, hosts, cwdForMachine
       {!query && machine?.online && <button type="button" className="ph-list-add" onClick={() => void newShell(machine)}>New shell in {project}</button>}
       <p className="ph-term-foot">Shows terminals opened in Apex Deck. Terminal.app and iTerm windows aren't listed.</p></div></div></div></div>}
     {sheet === "menu" && target && <div className="ph-sheet-back" onClick={() => setSheet(null)}><div className="ph-sheet" role="dialog" aria-modal="true" aria-label={`${target.name} actions`} tabIndex={-1} ref={sheetDialog} onClick={(event) => event.stopPropagation()} onKeyDown={(event) => { if (event.key === "Escape") setSheet(null); }}><div className="ph-handle" /><div className="ph-sheet-title"><h3><i className={`ph-term-dot ${dotState(target)}`} /> {target.name}</h3><button type="button" className="ph-icon" aria-label="Close" onClick={() => { setSheet(null); setTarget(null); }}><X size={20} /></button></div><div className="ph-sheet-body"><div className="ph-term-sheet"><p className="ph-term-muted">{target.project} · {target.machineName} · {dotText[dotState(target)]}</p>
+      {confirmingEnd ? <>
+        <p className="ph-term-ask">End {target.name} on {target.machineName}? Whatever is running in it will stop.</p>
+        {endProblemLine}
+        <button key="confirm-end" type="button" className="ph-term-action danger" disabled={!!ending} onClick={() => confirmEnd(target)}>{endLabel}</button>
+        {/* Last, where End terminal just was, so a double tap keeps the terminal. */}
+        <button key="keep" type="button" className="ph-term-action" disabled={ending === "sending"} onClick={() => { setAskingEnd(false); setEndProblem(""); }}>Keep it running</button>
+      </> : <>
       {rename === target.id ? <form onSubmit={(event) => { event.preventDefault(); const targetHost = infos.find((info) => info.id === target.machineId); if (!targetHost) return; void renameTerminal(targetHost.host.backend, target.id, renameValue).then(() => { setSummaries((s) => ({ ...s, [target.machineId]: (s[target.machineId] ?? []).map((item) => item.id === target.id ? { ...item, name: renameValue } : item) })); setRename(null); setSheet(null); }).catch((error) => setNotice(String(error))); }}><input autoFocus value={renameValue} onChange={(event) => setRenameValue(event.target.value)} /><button type="submit">Save</button></form> : <button className="ph-term-action" onClick={() => { setRenameValue(target.name); setRename(target.id); }}>Rename</button>}
       <button className="ph-term-action" onClick={() => { const buffer = xterm.current?.buffer.active; const count = Math.min(200, buffer?.length ?? 0); const text = terminal?.id === target.id && buffer ? Array.from({ length: count }, (_, index) => buffer.getLine(buffer.length - count + index)?.translateToString(true) ?? "").join("\n") : stripAnsi(target.tail); const copy = canWriteClipboard ?? ((value: string) => copyText(value)); void copyLastOutput(text, copy).then((ok) => setNotice(ok ? "Copied" : "Couldn't copy output")); setSheet(null); }}>Copy last output</button>
-      <button className="ph-term-action danger" onClick={() => { const targetHost = infos.find((info) => info.id === target.machineId); if (!targetHost) return; void endTerminal(targetHost.host.backend, target.id).then(() => { setNotice(`Ended ${target.name}`); setSheet(null); }).catch((error) => setNotice(String(error))); }}>End terminal</button>
+      {endProblemLine}
+      <button key="end" type="button" className="ph-term-action danger" disabled={!!ending} onClick={() => { if (target.state === "exited") confirmEnd(target); else setAskingEnd(true); }}>{endLabel}</button>
+      </>}
     </div></div></div></div>}
   </>;
 

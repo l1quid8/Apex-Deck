@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { copyLastOutput, endTerminal, renameTerminal, resizePhoneTerminal } from '../src/phone/terminalActions.ts';
+import { copyLastOutput, endingState, endTerminal, endTerminalOnce, listingTerminals, mayHaveEnded, onEndingChange, renameTerminal, resizePhoneTerminal } from '../src/phone/terminalActions.ts';
+import { LOST } from '../src/daemon/client.ts';
 
 test('rename and End call their backend commands', async () => {
   const calls = [];
@@ -24,4 +25,41 @@ test('terminal resize never changes a Mac-owned pane', async () => {
   assert.deepEqual(calls, []);
   assert.equal(await resizePhoneTerminal(backend, 'phone-1', 80, 24), true);
   assert.deepEqual(calls, [['phone-1', 80, 24]]);
+});
+
+const deferred = () => { let resolve, reject; const promise = new Promise((a, b) => { resolve = a; reject = b; }); return { promise, resolve, reject }; };
+
+test('one end request at a time for each computer and terminal', async () => {
+  const calls = [], replies = [];
+  const backend = { ptyKill: (id) => { calls.push(id); const reply = deferred(); replies.push(reply); return reply.promise; } };
+  let changes = 0;
+  const off = onEndingChange(() => changes++);
+  const first = endTerminalOnce(backend, 'pc', 'one');
+  assert.equal(endTerminalOnce(backend, 'pc', 'one'), null);
+  const other = endTerminalOnce(backend, 'mac', 'one');
+  assert.deepEqual(calls, ['one', 'one']);
+  assert.equal(endingState('pc', 'one'), 'sending');
+  replies[0].resolve(); replies[1].reject(new Error('refused'));
+  await first;
+  await assert.rejects(other, /refused/);
+  assert.equal(endingState('pc', 'one'), undefined);
+  assert.equal(endingState('mac', 'one'), undefined, 'an ordinary failure can be tried again');
+  assert.equal(changes, 4);
+  off();
+});
+
+test('a dropped connection blocks another try until a list asked for afterwards arrives', async () => {
+  const reply = deferred();
+  const backend = { ptyKill: () => reply.promise };
+  const request = endTerminalOnce(backend, 'pc', 'two');
+  const earlier = listingTerminals('pc');
+  reply.reject(new Error(LOST));
+  await assert.rejects(request, (error) => mayHaveEnded(error));
+  assert.equal(endingState('pc', 'two'), 'unsure');
+  assert.equal(endTerminalOnce(backend, 'pc', 'two'), null);
+  earlier();
+  listingTerminals('mac')();
+  assert.equal(endingState('pc', 'two'), 'unsure');
+  listingTerminals('pc')();
+  assert.equal(endingState('pc', 'two'), undefined);
 });
