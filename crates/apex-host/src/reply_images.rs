@@ -55,19 +55,37 @@ pub fn import(dir: &Path, source: &Path, room: &str, by: Option<&str>) -> Result
         // On APFS this is a clone: no extra space until one copy changes.
         std::fs::copy(source, &saved).map_err(|e| format!("could not save the picture: {e}"))?;
     }
+    // A record about to be replaced may hold its picture's only name, so pass that on first.
+    let name = display_name(&items, &file);
+    if let Some(old) = items.iter().find(|i| i.source == seen).map(|i| i.file.clone()) {
+        let kept = display_name(&items, &old);
+        items.iter_mut().filter(|i| i.file == old).for_each(|i| i.name = kept.clone());
+    }
     items.retain(|i| i.source != seen);
-    items.push(Item { file, name: None, kind: media.into(), source: seen.into_owned(), room: room.into(), by: by.map(str::to_string), created: now() });
+    items.push(Item { file, name,kind: media.into(), source: seen.into_owned(), room: room.into(), by: by.map(str::to_string), created: now() });
     write_index(dir, &items)?;
     Ok(saved)
 }
 
 /// Every picture in the library, newest first, each once.
 pub fn list(dir: &Path) -> Result<Vec<Item>, String> {
-    let mut items = read_index(dir)?;
+    let all = read_index(dir)?;
+    let mut items = all.clone();
     items.sort_by_key(|item| std::cmp::Reverse(item.created));
     let mut shown = std::collections::HashSet::new();
     items.retain(|i| dir.join(&i.file).exists() && shown.insert(i.file.clone()));
+    items.iter_mut().for_each(|i| i.name = display_name(&all, &i.file));
     Ok(items)
+}
+
+/// One picture can have several records: its name is the one on the newest record that has one.
+fn display_name(items: &[Item], file: &str) -> Option<String> {
+    items
+        .iter()
+        .filter(|i| i.file == file && i.name.as_deref().is_some_and(|name| !name.trim().is_empty()))
+        // At equal times this takes the record saved last.
+        .max_by_key(|i| i.created)
+        .and_then(|i| i.name.clone())
 }
 
 /// Delete a picture from the library. The tool's original is left alone.
@@ -96,9 +114,10 @@ pub fn rename(dir: &Path, file: &str, name: &str) -> Result<(), String> {
     if name.chars().any(char::is_control) { return Err("Names cannot contain control characters.".into()); }
     let _guard = INDEX.lock().unwrap_or_else(|e| e.into_inner());
     let mut items = read_index(dir)?;
-    let item = items.iter_mut().find(|item| item.file == file && dir.join(&item.file).is_file())
-        .ok_or_else(|| "This picture is no longer in the Library.".to_string())?;
-    item.name = Some(name.to_string());
+    if !dir.join(file).is_file() || !items.iter().any(|i| i.file == file) {
+        return Err("This picture is no longer in the Library.".to_string());
+    }
+    items.iter_mut().filter(|i| i.file == file).for_each(|i| i.name = Some(name.to_string()));
     write_index(dir, &items)
 }
 
@@ -332,6 +351,129 @@ mod tests {
         assert_eq!(item.source, source.to_string_lossy());
         assert_eq!(std::fs::read(&saved).unwrap(), b"\x89PNG\r\n\x1a\nexample");
         assert!(rename(&dir, &file, "  ").is_err());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    const PICTURE: &[u8] = b"GIF89a....";
+
+    fn import_bytes(root: &Path, source: &str, bytes: &[u8]) -> PathBuf {
+        std::fs::write(root.join(source), bytes).unwrap();
+        import(&root.join("library"), &root.join(source), "pane-1", None).unwrap()
+    }
+
+    /// Give each record, in file order, a fixed time and name: quick imports can share a time.
+    fn set_records(dir: &Path, records: &[(u64, Option<&str>)]) {
+        let mut items = read_index(dir).unwrap();
+        assert_eq!(items.len(), records.len());
+        for (item, (created, name)) in items.iter_mut().zip(records) {
+            item.created = *created;
+            item.name = name.map(str::to_string);
+        }
+        write_index(dir, &items).unwrap();
+    }
+
+    fn names(items: Vec<Item>) -> Vec<Option<String>> {
+        items.into_iter().map(|i| i.name).collect()
+    }
+
+    /// One picture imported from `a.gif` and then `b.gif`, with these times and names.
+    fn two_records(root: &Path, records: [(u64, Option<&str>); 2]) -> (PathBuf, String) {
+        let dir = root.join("library");
+        let saved = import_bytes(root, "a.gif", PICTURE);
+        import_bytes(root, "b.gif", PICTURE);
+        set_records(&dir, &records);
+        (dir, saved.file_name().unwrap().to_str().unwrap().to_string())
+    }
+
+    #[test]
+    fn rename_reaches_every_record_of_the_picture() {
+        let root = scratch("rename-all");
+        let (dir, file) = two_records(&root, [(1, None), (2, None)]);
+        rename(&dir, &file, "Apple").unwrap();
+        assert_eq!(names(list(&dir).unwrap()), [Some("Apple".into())]);
+        assert_eq!(names(read_index(&dir).unwrap()), [Some("Apple".into()), Some("Apple".into())]);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn a_picture_that_arrives_again_keeps_its_name() {
+        let root = scratch("again");
+        let (dir, file) = one_picture(&root);
+        rename(&dir, &file, "Apple").unwrap();
+        set_records(&dir, &[(1, Some("Apple"))]);
+        import_bytes(&root, "again.gif", PICTURE);
+        assert_eq!(names(list(&dir).unwrap()), [Some("Apple".into())]);
+        assert_eq!(names(read_index(&dir).unwrap()), [Some("Apple".into()), Some("Apple".into())]);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn a_hidden_old_name_is_shown_again() {
+        for (test, blank) in [("hidden-none", None), ("hidden-blank", Some("  "))] {
+            let root = scratch(test);
+            let (dir, _) = two_records(&root, [(1, Some("Apple")), (2, blank)]);
+            assert_eq!(names(list(&dir).unwrap()), [Some("Apple".into())]);
+            std::fs::remove_dir_all(root).unwrap();
+        }
+    }
+
+    #[test]
+    fn the_newest_of_two_names_wins() {
+        let root = scratch("two-names");
+        // The newer record comes first, so file order alone would pick the wrong one.
+        let (dir, _) = two_records(&root, [(2, Some("Newer")), (1, Some("Older"))]);
+        assert_eq!(names(list(&dir).unwrap()), [Some("Newer".into())]);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn at_equal_times_the_last_saved_record_names_the_picture() {
+        let root = scratch("equal-times");
+        let (dir, _) = two_records(&root, [(1, Some("First")), (1, Some("Last"))]);
+        assert_eq!(names(list(&dir).unwrap()), [Some("Last".into())]);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn reimporting_a_missing_copy_keeps_its_only_name() {
+        let root = scratch("missing-copy");
+        let (dir, file) = one_picture(&root);
+        set_records(&dir, &[(1, Some("Apple"))]);
+        std::fs::remove_file(dir.join(file)).unwrap();
+        import(&dir, &root.join("pic.gif"), "pane-1", None).unwrap();
+        assert_eq!(names(list(&dir).unwrap()), [Some("Apple".into())]);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn a_changed_source_leaves_the_name_with_the_old_picture() {
+        let root = scratch("changed");
+        // Only the record about to be replaced has the name.
+        let (dir, file) = two_records(&root, [(1, Some("Apple")), (2, None)]);
+        std::fs::remove_file(dir.join(&file)).unwrap();
+        let changed = import_bytes(&root, "a.gif", b"GIF89a changed");
+        assert_ne!(changed, dir.join(&file));
+        assert_eq!(names(list(&dir).unwrap()), [None], "the new picture has no name");
+        import(&dir, &root.join("b.gif"), "pane-1", None).unwrap();
+        assert_eq!(import_bytes(&root, "c.gif", PICTURE), dir.join(&file));
+        let old = list(&dir).unwrap().into_iter().find(|i| i.file == file).unwrap();
+        assert_eq!(old.name.as_deref(), Some("Apple"));
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn names_never_move_between_pictures() {
+        let root = scratch("separate");
+        let (dir, file) = one_picture(&root);
+        let other = import_bytes(&root, "other.gif", b"GIF89a other");
+        set_records(&dir, &[(1, None), (2, None)]);
+        rename(&dir, &file, "Apple").unwrap();
+        import_bytes(&root, "other-again.gif", b"GIF89a other");
+        for item in list(&dir).unwrap() {
+            let expected = (item.file == file).then_some("Apple");
+            assert_eq!(item.name.as_deref(), expected);
+        }
+        assert!(read_index(&dir).unwrap().iter().all(|i| i.name.is_some() == (dir.join(&i.file) != other)));
         std::fs::remove_dir_all(root).unwrap();
     }
 
