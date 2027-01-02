@@ -23,7 +23,7 @@
 - **Production `.dmg` release checkout:** `$HOME/Downloads/apex-deck/release`
   - Treat this as a separate checkout used only for `.dmg` release builds, never as a subfolder of the dev repository.
 - **Windows PC paths:** The commands in this file use the Mac paths. On the Windows PC, use these instead (Git Bash syntax; quote them, because some contain spaces):
-  - Main clone: `"$HOME/OneDrive/Desktop/Apex Deck"`. Use it for branch commands, not for development.
+  - Main clone: `"$HOME/OneDrive/Desktop/Apex Deck"`. It owns the task worktrees and their branches. Use it for `git worktree` and branch commands (cleanup step 3), not for development.
   - Dev checkout: `"D:/apex-deck-dev"`, on branch `dev/windows-hmr`. Start the dev app there with `npm run desktop:dev` and leave `APEX_DECK_DATA_DIR` unset, so it uses the separate Dev-HMR data.
   - After a merge, replace cleanup step 4 with: confirm the dev checkout is on `dev/windows-hmr` with no modified tracked files (stop and report otherwise), then run `git -C "D:/apex-deck-dev" fetch origin` and `git -C "D:/apex-deck-dev" merge --ff-only origin/main`.
   - The `.dmg` release checkout is Mac-only.
@@ -31,14 +31,14 @@
 - **Task isolation (default):** Deck makes and places every task worktree. Never pick a worktree folder yourself or run `git worktree add` by hand.
   1. Run `"$APEX_DECK_BIN" task start <type>/<name>`. It fetches, branches from `origin/main`, and prints the folder to work in. Deck uses the worktree folder chosen in its settings (`~/.deck/worktrees` by default).
   2. Work only in the folder it prints. `"$APEX_DECK_BIN" task status` shows it again.
-  3. `node_modules` there is normally a link to the main checkout's copy. Never run `npm ci` or `npm install` through that link. If the task needs its own packages, delete only the link (`rm node_modules`, no trailing slash), then run `npm ci`.
+  3. `node_modules` there is normally a link to the main checkout's copy. Never run `npm ci` or `npm install` through that link. If the task needs its own packages, delete only the link, then run `npm ci`. On Mac and Linux: `rm node_modules` (no trailing slash). On Windows: `cmd //c rmdir node_modules`. Never use `rm -rf` or `rmdir /s` on it.
   4. If `APEX_DECK_BIN` is not set (an agent running outside Deck), use that tool's own worktree feature, or ask the user where to work.
 - **Required typecheck gate:** `npx tsc --noEmit` must pass before merging or reporting a change as merged.
 - **Merge authorization:** Ask the user before every merge.
-- **Merge and cleanup (after authorization and checks pass):** Run steps 3 and 4 from the dev checkout, not from inside the task worktree.
+- **Merge and cleanup (after authorization and checks pass):** Never run step 3 from inside the task worktree. On Windows, step 3 uses the main clone path and step 4 uses the dev checkout.
   1. Merge: `gh pr merge <number> --squash` (do not use `--delete-branch`, which can fail in a worktree setup). Skip this when Deck is doing the merge.
   2. Confirm `gh pr view <number> --json state` shows `MERGED`.
-  3. Deck removes its own task worktree and local branch after it merges. If either is still there, run `git worktree remove <folder>` without `--force`, then `git branch -D <type>/<name>`. If the remove refuses because of modified or untracked files, stop and report. Then delete the GitHub branch: `git push origin --delete <type>/<name>`. A "remote ref does not exist" error means it was already deleted and is fine.
+  3. Deck removes its own task worktree and local branch after it merges. If the folder is still there and its `node_modules` is a link, delete only that link first (see Task isolation step 3), then run `git -C "$HOME/Downloads/apex-deck" worktree remove <folder>`. Never add `--force`. If it refuses because of modified or untracked files, stop and report. If the local branch is still there, run `git -C "$HOME/Downloads/apex-deck" branch -D <type>/<name>`. Then delete the GitHub branch: `git -C "$HOME/Downloads/apex-deck" push origin --delete <type>/<name>`. A "remote ref does not exist" error means it was already deleted and is fine.
   4. Update the dev checkout if Deck has not: in `$HOME/Downloads/apex-deck`, confirm it is on `main` with no modified tracked files (stop and report otherwise), then run `git -C "$HOME/Downloads/apex-deck" pull --ff-only`.
 
 ---
@@ -46,8 +46,8 @@
 ## Side projects stay out of this repo
 
 - This repo is only for Apex Deck's own code, tests, and docs.
-- Never commit personal tools or agent side work (for example a bug finder's brief, scripts, findings, logs, or screenshots) to this repo or its branches.
-- Never create files or folders directly in the user's home folder. Put throwaway review notes, patches, test output, and proof files in the system temp folder (`$TMPDIR`), and delete them when the task ends.
+- Never put personal tools or agent side work (for example a bug finder's brief, scripts, findings, logs, or screenshots) in this repo, its branches, or its worktrees, even uncommitted. Leftover files stop Deck from removing the worktree after a merge.
+- Never create files or folders directly in the user's home folder. Put throwaway review notes, patches, test output, and proof files in the system temp folder (`${TMPDIR:-/tmp}`), and delete them when the task ends.
 - Side work worth keeping gets its own project folder. Ask the user where it should go before creating it.
 - If it isn't clear whether something belongs here, ask the user before creating it.
 
