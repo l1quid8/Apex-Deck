@@ -1,4 +1,6 @@
-import { useEffect, useLayoutEffect, useRef, useState } from "react";
+import { useEffect, useLayoutEffect, useRef, useState, type MutableRefObject } from "react";
+import { createPortal } from "react-dom";
+import { useBackLayer } from "../backLayers";
 import type { AgentTool, ApiModel, ModelChoice, ParticipantConfig } from "../types";
 import type { ChatProfile } from "../chatCatalog";
 import { createAppearance } from "../identicon";
@@ -6,7 +8,7 @@ import { effortLabel } from "../models";
 import { SPEED_OPTIONS } from "../speed";
 import { profileLine } from "./ChatSheets";
 import { AgentRolesField } from "../AgentRolesField";
-import { agentAccessChoices, agentDraft, agentModels, agentPicksModel, agentPicksSpeed, agentProblem, agentReasoning, agentSources, agentStart, type AgentDraft, type AgentSave } from "./agentEdit";
+import { agentAccessChoices, agentDraft, agentModels, agentPicksModel, agentPicksSpeed, agentProblem, agentReasoning, agentSources, agentStart, sameAgentDraft, type AgentDraft, type AgentSave } from "./agentEdit";
 import type { PersonaDrafter, WriterOption } from "./personaDrafter";
 import { applyPersona, DraftRun } from "../personaDraft";
 
@@ -22,7 +24,12 @@ import { applyPersona, DraftRun } from "../personaDraft";
  * The Brief box can be filled by AI: Type a few words, tap ✨ Write with AI, pick which AI writes it,
  * see Writing… with Cancel, then Done with Undo · Try again, or an amber error line. Nothing is saved
  * until Save agent. (mockups/phone-agent-write-with-ai-v2.html, five steps)
+ *
+ * Closing a sheet that holds unsaved changes, or while AI is writing, asks first.
  */
+
+/** What PhoneApp asks the open sheet before closing it. */
+export type AgentCloseGuard = { atRisk: boolean; close(): void };
 
 export function AgentSheet(props: {
   /** The agent being changed, or null to make a new one. */
@@ -37,6 +44,10 @@ export function AgentSheet(props: {
   saving: boolean;
   onSave(change: AgentSave): void;
   onDelete(): void;
+  /** Closes the sheet, dropping the draft. */
+  onClose?(): void;
+  /** Filled in by the sheet: every way of closing it goes through here. */
+  guard?: MutableRefObject<AgentCloseGuard | null>;
   drafter?: PersonaDrafter;
   /** Ask the machine which models a tool offers its account. Without it the sheet shows the built-in names. */
   listModels?(tool: AgentTool): Promise<ModelChoice[]>;
@@ -47,6 +58,10 @@ export function AgentSheet(props: {
   const [opened] = useState<AgentDraft | null>(() => (props.agent ? agentDraft(props.agent) : null));
   const [initial, setInitial] = useState<AgentDraft | null>(opened);
   const [draft, setDraft] = useState<AgentDraft | null>(opened);
+  // The draft as first shown. Not `initial`: a copy is shown at its row's access, and `initial` holds
+  // the level it was copied from so that the shown one counts as chosen when it saves.
+  const [shown, setShown] = useState<AgentDraft | null>(opened);
+  const [asking, setAsking] = useState(false);
   const [confirm, setConfirm] = useState(false);
   const set = (change: Partial<AgentDraft>) => setDraft((now) => (now ? { ...now, ...change } : now));
 
@@ -106,7 +121,26 @@ export function AgentSheet(props: {
   useEffect(() => () => {
     runRef.current.cancel();
     props.drafter?.cancelDraft();
+    setBusy(false);
   }, [props.drafter]);
+
+  const atRisk = busy || Boolean(draft && shown && !sameAgentDraft(draft, shown));
+  useLayoutEffect(() => {
+    const guard = props.guard;
+    if (!guard) return;
+    guard.current = {
+      atRisk,
+      close: () => {
+        // A save or delete in progress keeps the sheet: it closes on success, and keeps the draft if not.
+        if (props.saving) return;
+        if (atRisk) setAsking(true);
+        else props.onClose?.();
+      },
+    };
+    return () => { guard.current = null; };
+  });
+  // AI can finish with nothing changed while the question is up: then there is nothing to ask about.
+  useEffect(() => { if (!atRisk) setAsking(false); }, [atRisk]);
 
   const activeWriter = writers.find((w) => w.key === writerKey) ?? writers[0] ?? null;
 
@@ -202,7 +236,7 @@ export function AgentSheet(props: {
       {waiting && props.templatesProblem && <p className="ph-sheet-text ph-amber">{props.templatesProblem}</p>}
       {props.templates && ready.length === 0 && <p className="ph-sheet-text">No agents are available on this machine. Set up or sign in to an agent tool there first.</p>}
       <div className="ph-list">{ready.map((item) => (
-        <button key={item.id} type="button" className="ph-srow ph-project-assistant" onClick={() => { const start = agentStart(item, props.others); setTemplate(start.template); setInitial(start.initial); setDraft(start.draft); }}>
+        <button key={item.id} type="button" className="ph-srow ph-project-assistant" onClick={() => { const start = agentStart(item, props.others); setTemplate(start.template); setInitial(start.initial); setShown(start.draft); setDraft(start.draft); }}>
           <span className="ph-grow"><strong>{item.display_name}</strong><small>{profileLine(item)}</small></span>
         </button>
       ))}</div>
@@ -373,5 +407,44 @@ export function AgentSheet(props: {
         <button type="button" className="ph-plain ph-wide" onClick={() => setConfirm(false)}>Keep it</button>
       </>
       : <button type="button" className="ph-plain ph-wide ph-danger" onClick={() => setConfirm(true)}>Delete agent…</button>)}
+    {asking && atRisk && <DiscardQuestion writing={busy} onKeep={() => setAsking(false)} onDiscard={() => props.onClose?.()} />}
+  </>;
+}
+
+/**
+ * "Discard your changes?" over the agent sheet. It is drawn beside the sheet, on its dimmed backdrop:
+ * inside the sheet, a theme that blurs the sheet would clip it to the sheet's own box.
+ */
+function DiscardQuestion({ writing, onKeep, onDiscard }: { writing: boolean; onKeep(): void; onDiscard(): void }) {
+  const anchor = useRef<HTMLSpanElement>(null);
+  const keep = useRef<HTMLButtonElement>(null);
+  const [backdrop, setBackdrop] = useState<Element | null>(null);
+  useBackLayer(onKeep);
+  useLayoutEffect(() => {
+    const sheet = anchor.current?.closest<HTMLElement>(".ph-sheet");
+    if (!sheet?.parentElement) return;
+    setBackdrop(sheet.parentElement);
+    sheet.inert = true;
+    return () => {
+      sheet.inert = false;
+      sheet.focus({ preventScroll: true });
+    };
+  }, []);
+  useLayoutEffect(() => { keep.current?.focus({ preventScroll: true }); }, [backdrop]);
+  return <>
+    <span ref={anchor} hidden />
+    {backdrop && createPortal(
+      // Focusable, so a tap beside the buttons leaves Escape working.
+      <div className="ph-discard-back" tabIndex={-1} onClick={(event) => event.stopPropagation()}
+        onKeyDown={(event) => { if (event.key === "Escape") { event.stopPropagation(); onKeep(); } }}>
+        <div className="ph-discard" role="alertdialog" aria-modal="true" aria-labelledby="ph-discard-title" aria-describedby="ph-discard-text">
+          <h3 id="ph-discard-title">Discard your changes?</h3>
+          <p id="ph-discard-text" className="ph-sheet-text">{writing ? "AI is still writing. Discarding stops it and closes the editor." : "What you changed here isn't saved."}</p>
+          <button ref={keep} type="button" className="primary ph-wide" onClick={onKeep}>Keep editing</button>
+          <button type="button" className="ph-plain ph-wide ph-danger" onClick={onDiscard}>Discard</button>
+        </div>
+      </div>,
+      backdrop,
+    )}
   </>;
 }

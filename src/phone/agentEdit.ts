@@ -75,6 +75,12 @@ export function agentDraft(config: ParticipantConfig): AgentDraft {
   };
 }
 
+/** Whether two drafts hold the same thing: closing the sheet asks first when they don't. */
+export function sameAgentDraft(a: AgentDraft, b: AgentDraft): boolean {
+  return a.name === b.name && a.brief === b.brief && a.access === b.access && a.model === b.model
+    && a.effort === b.effort && a.speed === b.speed && sameRoles(a.roles, b.roles);
+}
+
 /** A new agent starts from a bot its machine already knows, with the name left blank to fill in and no roles. */
 export function agentTemplateDraft(template: ParticipantConfig): AgentDraft {
   const { roles: _, ...draft } = agentDraft(template);
